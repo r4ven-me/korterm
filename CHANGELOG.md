@@ -4,6 +4,7 @@
 
 - Secondary windows (paste dialog, icon picker, saved conversations and prompt editor, About, password and progress prompts) clip their rounded bottom corners at the window border instead of inside the content margins.
 - Each Preferences page scrolls on its own and keeps the tab row visible. The tab row scrolls when it is wider than the window.
+- The pointer over the terminal tab rows is an arrow, not the text cursor.
 
 ## 0.9.1
 

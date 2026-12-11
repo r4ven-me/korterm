@@ -1918,6 +1918,8 @@ fn open_window(
                     Some(divider) if divider.vertical => "col-resize",
                     Some(_) => "row-resize",
                     None if on_bar => "pointer",
+                    // The tab rows cover the top of the area: an arrow there, not the I-beam.
+                    None if t.tab_row_at(px, py) => "default",
                     None if reported => "default",
                     None => "text",
                 };
@@ -4716,6 +4718,12 @@ impl Terminal {
             .map(|group| group.id)
     }
 
+    /// Whether the device-pixel point `(x, y)` is in the tab rows of a group. The rows are laid
+    /// over the terminal area, so motion there still reaches the terminal widget.
+    fn tab_row_at(&self, x: f32, y: f32) -> bool {
+        in_tab_rows(self.group_areas(), x, y)
+    }
+
     /// Takes tab `index` out of group `id`. A group left without tabs goes too, as long as the
     /// window keeps another group. Returns `None` for the last tab of the window: it closes then.
     fn take_tab(&mut self, id: usize, index: usize) -> Option<Tab> {
@@ -5335,6 +5343,14 @@ pub(crate) fn focus_pane(t: &mut Terminal, id: usize) {
     if tab.pane(id).is_some() {
         tab.active_pane = id;
     }
+}
+
+/// Whether the device-pixel point `(x, y)` lies in a group's area but not in its panes: that
+/// is the band of its tab rows.
+fn in_tab_rows(areas: impl IntoIterator<Item = GroupArea>, x: f32, y: f32) -> bool {
+    areas
+        .into_iter()
+        .any(|group| group.area.contains(x, y) && !group.panes.contains(x, y))
 }
 
 /// Moves the split `index` of the active tab to the pointer position and resizes the panes.
@@ -6074,6 +6090,43 @@ fn local_session_options(settings: &Settings) -> SessionOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_rows_are_the_group_area_above_the_panes() {
+        let rect = |y: f32, h: f32| layout::Rect {
+            x: 0.0,
+            y,
+            w: 800.0,
+            h,
+        };
+        let areas = [
+            GroupArea {
+                id: 0,
+                area: rect(0.0, 400.0),
+                panes: rect(36.0, 364.0),
+            },
+            GroupArea {
+                id: 1,
+                area: rect(400.0, 300.0),
+                panes: rect(436.0, 264.0),
+            },
+        ];
+        // Top edge, the pill band and the gap under it are the row of a group.
+        for (x, y) in [(1.0, 0.0), (400.0, 18.0), (799.0, 35.9), (401.0, 420.0)] {
+            assert!(in_tab_rows(areas, x, y), "{x},{y}");
+        }
+        // The panes and everything outside the groups are not.
+        for (x, y) in [
+            (1.0, 36.0),
+            (400.0, 200.0),
+            (401.0, 436.0),
+            (-1.0, 10.0),
+            (800.0, 10.0),
+            (400.0, 700.0),
+        ] {
+            assert!(!in_tab_rows(areas, x, y), "{x},{y}");
+        }
+    }
 
     #[test]
     fn ai_never_changes_shell_startup_options() {
