@@ -1,0 +1,27 @@
+[package]
+name = "korterm-ui"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "GTK4 front end for KorTerm"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+gdk4-x11 = { version = "0.11", features = ["xlib"] }
+gtk4 = { version = "0.11", features = ["v4_10"] }
+korterm-core = { path = "../korterm-core" }
+korterm-ai = { path = "../korterm-ai" }
+korterm-quick = { path = "../korterm-quick" }
+korterm-record = { path = "../korterm-record" }
+korterm-render = { path = "../korterm-render" }
+korterm-ssh = { path = "../korterm-ssh" }
+ksni = { version = "0.3.6", features = ["blocking"] }
+libc = "0.2"
+libloading = "0.9"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml_ng = "0.10"
+zeroize = "1"
+tempfile = "3"

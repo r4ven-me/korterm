@@ -1,0 +1,85 @@
+.TH KORTERM 1 "2026-12-08" "KorTerm 0.9.0" "User Commands"
+.SH NAME
+korterm \- Linux terminal emulator with GPU rendering, tabs, splits and plugins
+.SH SYNOPSIS
+.B korterm
+.RI [ OPTION ...]
+.SH DESCRIPTION
+.B KorTerm
+is a Linux terminal emulator written in Rust using GTK 4 and OpenGL rendering.
+It provides tabs, split panes, profiles, colour themes, an SSH host panel,
+a quick-command bar, session recording, and an optional AI assistant plugin.
+.PP
+When a primary instance is already running, invoking
+.B korterm
+communicates with it over the session bus. Passing
+.B \-\-profile
+selects a separate per-profile instance so multiple profiles can run side by side.
+.SH OPTIONS
+.TP
+.BI \-\-profile " NAME|PATH"
+Use a named global profile from
+.I $XDG_CONFIG_HOME/korterm/profiles/<NAME>.yaml
+(or
+.I Default
+for
+.IR config.yaml ),
+or load an explicit configuration file path. Runs in a separate instance;
+repeating the same
+.B \-\-profile
+with
+.BR \-\-toggle ,
+.BR \-\-hidden ,
+or
+.B \-\-quit
+targets that instance.
+.TP
+.B \-\-toggle
+Show or hide the primary window.
+.TP
+.B \-\-hidden
+Hide the primary window of a running instance.
+On startup, hide the window only if the system tray is available.
+.TP
+.B \-\-quit
+Stop the running instance.
+.TP
+.B \-\-version
+Print the KorTerm version and exit without opening a display.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage summary and exit without opening a display.
+.SH FILES
+.TP
+.I $XDG_CONFIG_HOME/korterm/config.yaml
+Configuration file for the
+.I Default
+profile (defaults to
+.IR ~/.config/korterm/config.yaml ).
+.TP
+.I $XDG_CONFIG_HOME/korterm/profiles/<NAME>.yaml
+Named global configuration profiles.
+.TP
+.I $XDG_CONFIG_HOME/korterm/active-profile
+Stores the name of the active profile used when
+.B \-\-profile
+is omitted.
+.TP
+.I $XDG_CONFIG_HOME/korterm/themes/
+User colour themes in YAML format.
+.TP
+.I $XDG_CONFIG_HOME/korterm/ai.yaml
+Optional AI assistant profiles and settings.
+.TP
+.I $XDG_CONFIG_HOME/korterm/ai-history.json.zst
+AI assistant history archive.
+.TP
+.I $XDG_DATA_HOME/korterm/recordings/
+Default session recordings directory (under
+.IR ~/.local/share/korterm/recordings/
+when XDG_DATA_HOME is unset).
+.SH LICENSE
+GNU General Public License v3.0 or later (GPL-3.0-or-later).
+.SH SEE ALSO
+Project home page:
+.I https://git.r4ven.me/ivan/korterm

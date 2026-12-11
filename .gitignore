@@ -1,0 +1,34 @@
+# Rust
+target/
+
+# Local Claude Code settings
+.claude/settings.local.json
+
+# Gemini
+skills/
+
+# Editors / OS
+.DS_Store
+
+# Secrets and local artifacts
+.env
+.env.*
+*.pem
+*.key
+*.log
+.idea/
+.serena/
+.vscode/
+data/korterm.png
+data/korterm_tray.png
+
+.claude/
+
+# Built packages
+dist/
+
+# Внутренние документы проекта, не публикуются
+docs/local/
+
+# Python byte code
+__pycache__/

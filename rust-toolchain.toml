@@ -1,0 +1,4 @@
+[toolchain]
+# The version the release is built and tested with; fmt and clippy come with it.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

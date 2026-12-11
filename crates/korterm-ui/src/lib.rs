@@ -1,0 +1,6670 @@
+//! GTK4 front end: one window, one terminal rendered through a `GLArea`.
+
+mod ai_highlight;
+mod ai_markdown;
+mod ai_panel;
+mod ai_settings;
+mod autostart;
+mod chrome;
+mod chrome_theme;
+mod confirm_overlay;
+mod file_manager;
+mod find;
+mod hosts_dialogs;
+mod hosts_panel;
+mod i18n;
+mod input;
+mod keyring;
+mod layout;
+mod modal;
+mod mouse;
+mod passwords;
+mod paste;
+mod paste_dialog;
+mod plugins;
+mod pointer;
+mod prefs;
+pub mod profiles;
+mod quick_bar;
+mod quick_dialogs;
+mod record;
+mod recordings;
+mod session_restore;
+mod settings;
+mod shortcut;
+mod tab_stacks;
+mod tab_title;
+mod tabler_icons;
+mod themes;
+mod tray;
+mod window_shape;
+mod x11;
+
+use korterm_render::scene::CursorKind;
+pub use korterm_render::Theme;
+pub use settings::{config_dir, default_path, Settings, SettingsError};
+use settings::{CopyOnSelect, CursorStyle};
+pub use themes::load as load_themes;
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::{Rc, Weak};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use gtk4::prelude::*;
+use gtk4::{gdk, gio, glib};
+
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+use korterm_core::{Session, SessionEvent, SessionOptions, TermSize};
+use korterm_render::atlas::Atlas;
+use korterm_render::scene::{self, build_vertices, grid_size, CellPaint, Frame};
+use korterm_render::{GlRenderer, Palette};
+
+pub(crate) const APP_ID: &str = "me.r4ven.KorTerm";
+/// The raven icon, compiled in for the About dialog.
+const APP_LOGO: &[u8] = include_bytes!("../../../data/me.r4ven.KorTerm.png");
+/// How often the UI drains terminal events, in milliseconds.
+/// How often pending output is drained. Short enough that echoed characters reach the screen
+/// within a frame or two of the key press; the poll itself does nothing when nothing is pending.
+const EVENT_POLL_MS: u64 = 4;
+/// Font size limits and step for zooming, in points as in the settings.
+const MIN_FONT_POINTS: f32 = 4.0;
+const MAX_FONT_POINTS: f32 = 72.0;
+const ZOOM_STEP_POINTS: f32 = 1.0;
+
+/// Most tabs one window may hold, and the longest title shown for a tab.
+const MAX_TABS: usize = 32;
+const MAX_TITLE_CHARS: usize = 64;
+
+/// Shortens a title from the shell so a long one cannot stretch the tab strip.
+/// File with the session names: one `id`, a tab and the name per line. Sessions are not restored
+/// between runs, but their numbers are counted again from 0, so a name goes to the session that
+/// takes the same number next time.
+fn session_names_path() -> Option<std::path::PathBuf> {
+    Some(settings::config_dir()?.join("sessions"))
+}
+
+fn load_session_names() -> std::collections::HashMap<usize, String> {
+    let Some(text) = session_names_path().and_then(|path| std::fs::read_to_string(path).ok())
+    else {
+        return std::collections::HashMap::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            let name = truncate_title(name.trim());
+            (!name.is_empty()).then_some((id.parse().ok()?, name))
+        })
+        .collect()
+}
+
+fn save_session_names(names: &std::collections::HashMap<usize, String>) {
+    let Some(path) = session_names_path() else {
+        return;
+    };
+    let mut entries: Vec<_> = names.iter().collect();
+    entries.sort();
+    let text: String = entries
+        .into_iter()
+        .map(|(id, name)| format!("{id}\t{}\n", name.replace(['\t', '\n', '\r'], " ")))
+        .collect();
+    let written = path
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(&path, text));
+    if let Err(err) = written {
+        eprintln!("korterm: cannot save session names: {err}");
+    }
+}
+
+fn truncate_title(title: &str) -> String {
+    title.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// Blank space around the grid, in logical pixels, so glyphs that overhang a cell stay visible.
+/// Font sizes are in points, as in every desktop terminal. 96 dpi is the GTK default.
+const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
+
+/// Pixel size for a point size at the given window scale.
+fn font_pixels(points: f32, scale: f32) -> f32 {
+    points * PIXELS_PER_POINT * scale
+}
+/// Half period of the cursor blink, in milliseconds.
+/// How often the cursor blink is checked; the phase length comes from the settings.
+const CURSOR_POLL_MS: u64 = 50;
+/// How often the directories shown in tab names are read, when a template uses them.
+const CWD_POLL: Duration = Duration::from_millis(500);
+/// Height of a tab group's tab row, in logical pixels.
+pub const ROW_HEIGHT: f32 = 34.0;
+/// Space between a tab row and the panes below it, in logical pixels.
+const ROW_GAP: f32 = 6.0;
+/// Lines scrolled per mouse wheel notch.
+const WHEEL_LINES: f64 = 3.0;
+const MAX_WHEEL_LINES: f64 = 10_000.0;
+
+/// Everything the GL callbacks need. Lives on the GTK main thread only.
+/// Per-window settings the input and drawing code reads on every event.
+#[derive(Clone, Copy)]
+struct Behavior {
+    copy_on_select: CopyOnSelect,
+    trim_trailing_spaces: bool,
+    hide_while_typing: bool,
+    cursor_blink: bool,
+    /// Half period of the cursor blink, in milliseconds.
+    cursor_blink_ms: u64,
+    link_url: bool,
+    /// Colour of the dividers between panes.
+    /// Width of the dividers between panes, in device pixels at 1x scale.
+    divider_width: f32,
+    /// Whether the pane under the pointer shows a scrollbar.
+    scrollbar: bool,
+    /// Blank space around the text, in logical pixels.
+    padding: f32,
+    scroll_on_keystroke: bool,
+    bell: settings::BellStyle,
+}
+
+impl Behavior {
+    fn from_settings(settings: &Settings) -> Self {
+        Behavior {
+            copy_on_select: settings.copy_on_select,
+            trim_trailing_spaces: settings.clipboard_trim_trailing_spaces,
+            hide_while_typing: settings.mouse_hide_while_typing,
+            cursor_blink: settings.cursor_style_blink,
+            cursor_blink_ms: u64::from(settings.cursor_blink_interval),
+            link_url: settings.link_url,
+            divider_width: settings.split_divider_width,
+            scrollbar: settings.scrollbar,
+            padding: settings.padding as f32,
+            scroll_on_keystroke: settings.scroll_on_keystroke,
+            bell: settings.bell,
+        }
+    }
+}
+
+/// One shell, identified by an id that stays fixed while other panes come and go.
+struct Pane {
+    id: usize,
+    session: Session,
+    /// Font size of this pane, in points. Zooming changes only the focused pane.
+    points: f32,
+    /// The recording of this pane's output, while it is recorded (see `record`).
+    recorder: Option<korterm_record::Recorder>,
+    /// Whether its recording failed to start or korec gave up on it; it is not tried again until
+    /// it stops being recorded.
+    record_failed: bool,
+    /// The exit code, once this pane's program has ended and the pane is kept open to show it
+    /// (see the `ChildExit` handling in `run`). `None` while the program still runs.
+    exited: Option<i32>,
+    /// Last shell-reported title, including when this pane was not focused.
+    reported_title: Option<String>,
+    /// SSH process that owned the reported title; local titles must not name a new SSH job.
+    reported_ssh: Option<u32>,
+}
+
+impl Pane {
+    fn new(id: usize, session: Session, points: f32) -> Self {
+        Self {
+            id,
+            session,
+            points,
+            recorder: None,
+            record_failed: false,
+            exited: None,
+            reported_title: None,
+            reported_ssh: None,
+        }
+    }
+
+    fn ssh_window_title(&self, pid: u32, destination: &str) -> String {
+        self.reported_title
+            .as_deref()
+            .filter(|title| !title.is_empty() && self.reported_ssh == Some(pid))
+            .unwrap_or(destination)
+            .to_string()
+    }
+}
+
+/// One tab: a set of panes laid out as a tree, with one of them focused.
+struct Tab {
+    /// Stable runtime identity; tab indices change during drag-and-drop.
+    id: u64,
+    panes: Vec<Pane>,
+    layout: layout::Node,
+    active_pane: usize,
+    next_pane: usize,
+    /// Title from the focused shell, as it last reported it.
+    title: String,
+    /// Name the user gave the tab. It wins over the template while set.
+    custom_title: Option<String>,
+    /// Directory of the focused pane's shell, as last polled.
+    cwd: Option<std::path::PathBuf>,
+    /// Where the focused pane's ssh is connected to, as last polled.
+    ssh: Option<String>,
+    /// Whether `ssh` was given when the tab was opened and is kept as it is, not polled.
+    ssh_pinned: bool,
+    /// Non-secret SSH panel lineage, independent of stack membership.
+    ssh_group: Option<String>,
+    ssh_alias: Option<String>,
+    pending_ssh: Option<String>,
+    ssh_host: Option<korterm_ssh::Host>,
+    /// Colour (`#rrggbb`) of the stripe along the bottom of the tab, for tabs that connect to a
+    /// host from the SSH panel: the colour of its group.
+    accent: Option<String>,
+    /// The saved password of the host this tab connects to, until ssh asks for it (or it is too
+    /// old to be the login's).
+    password: Option<passwords::PendingPassword>,
+    /// A key passphrase descriptor. It contains no secret; lookup starts only at an exact prompt.
+    identity_passphrase: Option<passwords::PendingIdentityPassphrase>,
+    /// A read-only recording rendered by the normal terminal emulator instead of a live shell.
+    playback: bool,
+    /// Whether the user switched recording on for this tab and its panes.
+    record: bool,
+}
+
+impl Tab {
+    fn new(id: u64, session: Session, points: f32) -> Self {
+        Self {
+            id,
+            panes: vec![Pane::new(0, session, points)],
+            layout: layout::Node::leaf(0),
+            active_pane: 0,
+            next_pane: 1,
+            // The local identity, so a tab never shows the application's own name before its
+            // shell sets a title.
+            title: tab_title::local_identity(),
+            custom_title: None,
+            cwd: None,
+            ssh: None,
+            ssh_pinned: false,
+            ssh_group: None,
+            ssh_alias: None,
+            pending_ssh: None,
+            ssh_host: None,
+            accent: None,
+            password: None,
+            identity_passphrase: None,
+            playback: false,
+            record: false,
+        }
+    }
+
+    /// Cache every pane's title; only the focused pane updates the tab's shared title.
+    fn report_title(&mut self, id: usize, title: Option<String>) -> bool {
+        let Some(pane) = self.panes.iter_mut().find(|pane| pane.id == id) else {
+            return false;
+        };
+        // An empty title (for example from binary output that sets one) means "no title".
+        let title = title.filter(|title| !title.trim().is_empty());
+        let ssh = title
+            .as_ref()
+            .and_then(|_| pane.session.ssh_process().map(|(pid, _)| pid));
+        let pane_changed = pane.reported_title != title || pane.reported_ssh != ssh;
+        pane.reported_title = title.clone();
+        pane.reported_ssh = ssh;
+        if self.active_pane != id {
+            return false;
+        }
+        let title = title.unwrap_or_else(tab_title::local_identity);
+        let changed = pane_changed || self.title != title;
+        self.title = title;
+        changed
+    }
+
+    /// The name the tab shows: the user's name if there is one, else the `tab-title` template
+    /// filled in from the shell's title and directory.
+    fn display_title(&self, names: &tab_title::Names) -> String {
+        let base = match &self.custom_title {
+            Some(name) => name.clone(),
+            // The remote shell's own title (`user@host: cwd` on most systems) is trusted as it
+            // is, with no guess of ours added to it: our own guess at the ssh login can be wrong
+            // (a `~/.ssh/config` alias may set a different user than the local account), and
+            // wrapping a title that already names the remote host is only noise. The destination
+            // is shown by itself only until the shell sends a title of its own.
+            None if self.ssh.is_some() && self.title == tab_title::local_identity() => {
+                self.ssh.clone().unwrap_or_default()
+            }
+            None => names.expand(&self.title, self.cwd.as_deref()),
+        };
+        // A failed ssh connection stays open to show its error (see the `ChildExit` handling in
+        // `run`); the title says so too, in case the error text has scrolled out of view.
+        match self
+            .panes
+            .iter()
+            .find(|p| p.id == self.active_pane)
+            .and_then(|p| p.exited)
+        {
+            Some(code) if i18n::is_russian() => {
+                format!("{base} — соединение завершено (код {code})")
+            }
+            Some(code) => format!("{base} — connection ended (exit {code})"),
+            None => base,
+        }
+    }
+
+    fn pane(&self, id: usize) -> Option<&Session> {
+        self.panes
+            .iter()
+            .find(|pane| pane.id == id)
+            .map(|pane| &pane.session)
+    }
+
+    /// The session of the focused pane. A tab always has at least one pane.
+    fn active(&self) -> &Session {
+        self.pane(self.active_pane)
+            .unwrap_or(&self.panes[0].session)
+    }
+}
+
+/// What a tab that is not an ordinary shell starts with.
+#[derive(Default)]
+struct NewTab {
+    target: tab_stacks::NewTabTarget,
+    ssh_host: Option<korterm_ssh::Host>,
+    ssh_group: Option<String>,
+    ssh_alias: Option<String>,
+    /// A name for the tab, as if the user had renamed it.
+    title: Option<String>,
+    /// Colour of the stripe along its bottom edge.
+    accent: Option<String>,
+    /// Where it connects to (`user@host`), which the tab keeps showing until ssh ends: for a tab
+    /// that was opened as ssh, the poll of the foreground process is no better at guessing the
+    /// login than the host's own entry is.
+    ssh: Option<String>,
+    /// The saved password of the host, to type when ssh asks for it.
+    password: Option<passwords::PendingPassword>,
+    /// Non-secret binding used for a lazy keyring lookup at an exact OpenSSH prompt.
+    identity_passphrase: Option<passwords::PendingIdentityPassphrase>,
+}
+
+struct Terminal {
+    behavior: Behavior,
+    bindings: shortcut::Bindings,
+    /// Values the `tab-title` template is filled in with.
+    tab_names: tab_title::Names,
+    /// When the directories of the tabs were last read from the kernel.
+    cwd_polled: Instant,
+    /// Settings as last applied, and the themes they refer to.
+    settings: Settings,
+    themes: Vec<Theme>,
+    font: settings::FontSettings,
+    tabs: Vec<Tab>,
+    /// Next stable runtime tab id; never reused in this window.
+    next_tab_id: u64,
+    tab_stacks: tab_stacks::StackStore,
+    /// Index of the tab shown and receiving input.
+    active: usize,
+    /// Every tab group except the focused one, whose tabs are in `tabs`.
+    groups: Vec<TabGroup>,
+    /// Id of the focused group. Keyboard input, search and the context menu act on it.
+    focus: usize,
+    /// How the groups are arranged over the terminal area. Leaves are group ids.
+    arrangement: layout::Node,
+    next_group: usize,
+    /// Every session of the window. The current one's entry holds only its id.
+    workspaces: Vec<Workspace>,
+    /// Names the user gave sessions, by session id.
+    session_names: std::collections::HashMap<usize, String>,
+    /// Sessions the user switched recording on for, by session id.
+    recorded_sessions: std::collections::HashSet<usize>,
+    /// Position of the current session in `workspaces`.
+    current: usize,
+    /// Whether a menu is open over the terminal. Its items take the keys, so the cursor is steady.
+    popup_open: bool,
+    /// Where the pointer is over the terminal area, in device pixels; `None` outside it.
+    pointer_at: Option<(f32, f32)>,
+    /// Options for opening new tabs, the same as the first one.
+    session_options: SessionOptions,
+    palette: Palette,
+    /// Glyph atlases by font size (see `atlas_key`). Each pane draws with the one for its size.
+    atlases: HashMap<u32, Atlas>,
+    renderer: Option<GlRenderer>,
+    scale: f32,
+    /// Font size from settings, restored by Ctrl+0.
+    default_points: f32,
+    /// Window size in device pixels.
+    viewport: [f32; 2],
+    /// Whether the blinking cursor is in its visible phase.
+    blink_on: bool,
+    /// When the current blink phase started.
+    blink_started: Instant,
+    /// Find-in-scrollback state of the active pane.
+    search: find::Search,
+    /// Pane under the pointer, which shows its scrollbar.
+    hovered_pane: Option<usize>,
+    /// Pane and edge where a dragged tab would be split in, shown while the drag hovers there.
+    /// Group and edge where a dragged tab would start a new group.
+    group_hint: Option<(usize, layout::Side)>,
+    /// Pane whose scrollbar is shown, kept while it fades out.
+    bar_pane: Option<usize>,
+    /// How visible the scrollbar is, from 0 (hidden) to 1 (full).
+    bar_alpha: f32,
+    /// Whether a fade step timer is running.
+    bar_fading: bool,
+    /// Whether the pointer is over the scrollbar itself, which brightens its thumb.
+    bar_hot: bool,
+    /// Whether the scrollbar thumb is being dragged. The bar then stays highlighted and the hand
+    /// cursor stays, wherever the pointer goes.
+    bar_dragging: Cell<bool>,
+    /// When the pointer last moved over a pane; the scrollbar fades out a while after that.
+    bar_motion_at: Instant,
+    /// Latency trace, written when `KORTERM_TRACE` is set: when the last key press reached the
+    /// PTY, and when output first arrived after it.
+    trace_key: Option<Instant>,
+    trace_wakeup: Option<Instant>,
+}
+
+/// Whether latency is traced to stderr; read once.
+fn trace_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("KORTERM_TRACE").is_some())
+}
+
+type Shared = Rc<RefCell<Terminal>>;
+
+/// A pane a paste goes to when it is not the focused one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PasteTarget {
+    group: usize,
+    tab: usize,
+    pane: usize,
+}
+
+/// Every open window of the process, in the order they were opened.
+type Windows = Rc<RefCell<Vec<Rc<Ui>>>>;
+
+impl Terminal {
+    /// The session of the visible tab.
+    fn session(&self) -> &Session {
+        self.tabs[self.active].active()
+    }
+
+    /// The pane under device-pixel point `(x, y)`, in whichever group it is, shown or not.
+    fn pane_target_at(&self, x: f32, y: f32) -> Option<PasteTarget> {
+        let group = self.group_at(x, y)?;
+        let (tabs, active) = self.tabs_of(group)?;
+        let tab = tabs.get(active)?;
+        let area = self
+            .group_areas()
+            .into_iter()
+            .find(|area| area.id == group)?;
+        let (panes, _) = tab.layout.layout(area.panes, self.behavior.divider_width);
+        let (pane, _) = panes.into_iter().find(|(_, rect)| rect.contains(x, y))?;
+        Some(PasteTarget {
+            group,
+            tab: active,
+            pane,
+        })
+    }
+
+    fn session_under(&self, x: f32, y: f32) -> Option<&Session> {
+        self.session_of(self.pane_target_at(x, y)?)
+    }
+
+    /// The session a paste is aimed at, or `None` if its tab or pane has gone since.
+    fn session_of(&self, target: PasteTarget) -> Option<&Session> {
+        self.tabs_ref(target.group)?
+            .get(target.tab)?
+            .pane(target.pane)
+    }
+}
+
+/// Exit status type returned by [`run`].
+pub use gtk4::glib::ExitCode;
+
+/// Configuration retained until the primary application creates its first terminal.
+struct Startup {
+    active_profile: Rc<RefCell<profiles::ActiveProfile>>,
+    behavior: Behavior,
+    font: settings::FontSettings,
+    palette: Palette,
+    options: SessionOptions,
+    settings: Settings,
+    themes: Vec<Theme>,
+}
+
+/// A toggle only hides or shows a window that already exists. On the first invocation it
+/// activates the application, which creates the first terminal lazily in the primary process.
+fn should_toggle(toggle_requested: bool, has_window: bool) -> bool {
+    toggle_requested && has_window
+}
+
+fn should_start_hidden(requested: bool, tray_available: bool) -> bool {
+    requested && tray_available
+}
+
+/// How long `--hidden` waits at startup for the tray to come online before giving up and
+/// showing a window instead.
+const TRAY_STARTUP_GRACE: Duration = Duration::from_secs(3);
+
+/// Polls `tray_manager` until it reports a tray, or `TRAY_STARTUP_GRACE` runs out, then activates
+/// with the window hidden or shown accordingly.
+fn wait_for_tray(
+    app: gtk4::Application,
+    tray_manager: Rc<tray::Manager>,
+    start_hidden: Rc<Cell<bool>>,
+) {
+    let deadline = Instant::now() + TRAY_STARTUP_GRACE;
+    glib::timeout_add_local(Duration::from_millis(100), move || {
+        let available = tray_manager.available();
+        if !available && Instant::now() < deadline {
+            return glib::ControlFlow::Continue;
+        }
+        if !available {
+            eprintln!("korterm: --hidden ignored because no tray icon is available");
+        }
+        start_hidden.set(available);
+        app.activate();
+        glib::ControlFlow::Break
+    });
+}
+
+fn should_confirm_exit(confirm_enabled: bool, session_count: usize) -> bool {
+    confirm_enabled && session_count > 1
+}
+
+/// Whether a pane whose program just exited should stay open to show its error, instead of
+/// closing at once like an ordinary shell. True only for a failed ssh connection: the tab's
+/// first pane (`pane_id == 0`, the one the tab was opened with), opened from the SSH panel
+/// (`ssh_pinned`), that exited with a non-zero code. A clean exit (code 0, e.g. logging out of
+/// the remote shell) closes the tab at once, as a local shell exiting always has.
+fn holds_open_on_exit(ssh_pinned: bool, pane_id: usize, code: i32) -> bool {
+    ssh_pinned && pane_id == 0 && code != 0
+}
+
+fn has_cli_flag(arguments: &[std::ffi::OsString], name: &str) -> bool {
+    let flag = format!("--{name}");
+    arguments
+        .iter()
+        .any(|argument| argument == std::ffi::OsStr::new(&flag))
+}
+
+fn register_cli_options(app: &gtk4::Application) {
+    app.add_main_option(
+        "profile",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::String,
+        i18n::text(
+            "Use a named profile or configuration file",
+            "Использовать именованный профиль или файл конфигурации",
+        ),
+        Some(i18n::text("NAME|PATH", "ИМЯ|ПУТЬ")),
+    );
+    app.add_main_option(
+        "toggle",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        i18n::text(
+            "Show or hide the running window",
+            "Показать или скрыть запущенное окно",
+        ),
+        None,
+    );
+    app.add_main_option(
+        "quit",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        i18n::text(
+            "Close every window and all terminal sessions of the running instance",
+            "Закрыть все окна и сеансы терминала запущенного экземпляра",
+        ),
+        None,
+    );
+    app.add_main_option(
+        "hidden",
+        glib::Char(0),
+        glib::OptionFlags::NONE,
+        glib::OptionArg::None,
+        i18n::text(
+            "Start without mapping the window (requires a working tray icon)",
+            "Запустить без показа окна (требуется работающий значок в трее)",
+        ),
+        None,
+    );
+}
+
+/// Forwards `--quit`, `--toggle`, or `--hidden` for an explicit `--profile` target when a primary
+/// instance is already running, even if its configuration file is no longer on disk.
+pub fn forward_profile_action(
+    target: &profiles::ProfileTarget,
+    quit_requested: bool,
+) -> Option<ExitCode> {
+    if gtk4::init().is_err() {
+        return None;
+    }
+    let app_id = profiles::application_id(Some(target));
+    let app = gtk4::Application::builder()
+        .application_id(&app_id)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    register_cli_options(&app);
+    match app.register(None::<&gio::Cancellable>) {
+        Ok(()) if app.is_remote() => Some(app.run()),
+        Ok(()) if quit_requested => Some(ExitCode::SUCCESS),
+        _ => None,
+    }
+}
+
+pub fn run(
+    active_profile: profiles::ActiveProfile,
+    mut settings: Settings,
+    extra_profiles: Vec<(String, Settings)>,
+    themes: &[Theme],
+) -> ExitCode {
+    // Language is fixed for the lifetime of this process. Preferences stores a new choice for the
+    // next launch, so open terminal windows and forms never become partially translated.
+    i18n::initialize(settings.language);
+    // A terminal emulator sets its own TERM rather than inheriting the ambient one: some
+    // terminfo entries (e.g. screen/tmux) define `clear` as "erase below", which alacritty_terminal
+    // does not scroll into history, unlike the "erase all" that xterm-like entries use. Inheriting
+    // such a TERM loses on-screen output to Ctrl+L.
+    // `setup_env` would pick TERM=alacritty when that terminfo is installed here, but ssh passes
+    // TERM on, and a host without that entry cannot clear the screen (Ctrl+L only prints a new
+    // line) and zsh complains "can't find terminal definition". xterm-256color exists everywhere
+    // and its `clear` erases all, so it is set after `setup_env`, which still sets COLORTERM.
+    alacritty_terminal::tty::setup_env();
+    std::env::set_var("TERM", "xterm-256color");
+    // Shortcut keys are parsed with GTK, which must be initialised first. app.run() would do
+    // it too, but activation needs the parsed keys when it creates the terminal state.
+    if gtk4::init().is_err() {
+        eprintln!("korterm: cannot open a display");
+        return ExitCode::FAILURE;
+    }
+    tabler_icons::init();
+    // Colours from an old config.yaml become themes first, so every later step sees them.
+    // An explicit external --profile file stays isolated from shared user profiles/themes.
+    let isolate_external_file = active_profile.explicit_cli
+        && matches!(active_profile.target, profiles::ProfileTarget::File(_));
+    let mut themes = themes.to_vec();
+    let themes_dir = (!isolate_external_file)
+        .then(settings::config_dir)
+        .flatten()
+        .map(|dir| dir.join("themes"));
+    match settings.migrate_legacy_colors(&mut themes) {
+        Ok(written) => {
+            if let Some(dir) = &themes_dir {
+                for theme in &written {
+                    if let Err(err) = themes::write_user_theme(dir, theme) {
+                        eprintln!("korterm: cannot write theme {:?}: {err}", theme.name);
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("korterm: colors in config.yaml cannot be moved to a theme: {err}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if !extra_profiles.is_empty() && !isolate_external_file {
+        if let Some(dir) = settings::config_dir() {
+            let written = profiles::materialize_legacy_profiles(&dir, extra_profiles, &mut themes);
+            if let Some(dir) = &themes_dir {
+                for theme in &written {
+                    if let Err(err) = themes::write_user_theme(dir, theme) {
+                        eprintln!("korterm: cannot write theme {:?}: {err}", theme.name);
+                    }
+                }
+            }
+        }
+    }
+    let behavior = Behavior::from_settings(&settings);
+    let palette = match settings.resolved_palette(&themes) {
+        Ok(palette) => palette,
+        Err(err) => {
+            eprintln!("korterm: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let font = settings.font.clone();
+    let options = local_session_options(&settings);
+    let app_id = profiles::application_id(
+        active_profile
+            .explicit_cli
+            .then_some(&active_profile.target),
+    );
+    let tray_profile_name = active_profile.display_name();
+    let active_profile = Rc::new(RefCell::new(active_profile));
+    let startup = Rc::new(Startup {
+        active_profile,
+        behavior,
+        font,
+        palette,
+        options,
+        settings: settings.clone(),
+        themes: themes.to_vec(),
+    });
+
+    // Register and forward command lines before activation can create a PTY. A remote invocation
+    // therefore never starts a shell or a second tray item in the forwarding process.
+    let app = gtk4::Application::builder()
+        .application_id(&app_id)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    register_cli_options(&app);
+
+    // The run stack is the sole strong owner of the current UI. GTK callbacks and tray commands
+    // retain only weak references, so they cannot keep terminal sessions alive after shutdown.
+    let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+    let startup_failed = Rc::new(Cell::new(false));
+    let start_hidden = Rc::new(Cell::new(false));
+    let (tray_tx, tray_rx) = mpsc::sync_channel(32);
+    let tray_manager = Rc::new(tray::Manager::new(tray_tx, &app_id, &tray_profile_name));
+
+    if settings.tray_icon {
+        let tray_manager = Rc::downgrade(&tray_manager);
+        app.connect_startup(move |_| {
+            let Some(tray_manager) = tray_manager.upgrade() else {
+                return;
+            };
+            if let Err(err) = tray_manager.set_enabled(true) {
+                eprintln!("korterm: system tray is unavailable: {err}");
+            }
+        });
+    }
+
+    {
+        let scale = settings.interface_scale;
+        app.connect_startup(move |_| {
+            settings::apply_interface_scale(scale);
+            tabler_icons::set_interface_scale(scale);
+        });
+    }
+
+    {
+        let startup = Rc::clone(&startup);
+        let windows = Rc::downgrade(&windows);
+        let startup_failed = Rc::clone(&startup_failed);
+        let start_hidden = Rc::clone(&start_hidden);
+        let tray_manager = Rc::clone(&tray_manager);
+        app.connect_activate(move |app| {
+            let Some(windows) = windows.upgrade() else {
+                return;
+            };
+            if !activate(
+                app,
+                &startup,
+                &windows,
+                start_hidden.replace(false),
+                Rc::clone(&tray_manager),
+            ) {
+                startup_failed.set(true);
+                app.quit();
+            }
+        });
+    }
+
+    // One process serves every invocation. --toggle changes visibility; --hidden only affects a
+    // new primary instance and is rejected when no StatusNotifier watcher is available.
+    {
+        let startup_failed = Rc::clone(&startup_failed);
+        let start_hidden = Rc::clone(&start_hidden);
+        let tray_manager = Rc::clone(&tray_manager);
+        let startup = Rc::clone(&startup);
+        let windows = Rc::downgrade(&windows);
+        app.connect_command_line(move |app, cmdline| {
+            let arguments = cmdline.arguments();
+            let requested = |name: &str| {
+                cmdline.options_dict().contains(name) || has_cli_flag(&arguments, name)
+            };
+            let toggle = requested("toggle");
+            let hidden = requested("hidden");
+            let quit = requested("quit");
+            let windows = windows.upgrade();
+            let has_window = windows
+                .as_ref()
+                .is_some_and(|windows| !windows.borrow().is_empty());
+
+            // Quitting needs no window: without a running instance this just ends the new one.
+            if quit {
+                app.quit();
+            } else if should_toggle(toggle, has_window) {
+                if let Some(windows) = windows.as_ref() {
+                    toggle_windows(windows);
+                }
+            } else if hidden && has_window {
+                if let Some(windows) = windows.as_ref() {
+                    hide_windows(windows);
+                }
+            } else if hidden && !tray_manager.available() && startup.settings.tray_icon {
+                // The desktop's own tray watcher can still be starting up at login, racing this
+                // autostart launch. Give it a little time before showing a window the user asked
+                // to keep hidden.
+                wait_for_tray(
+                    app.clone(),
+                    Rc::clone(&tray_manager),
+                    Rc::clone(&start_hidden),
+                );
+            } else {
+                let can_start_hidden = should_start_hidden(hidden, tray_manager.available());
+                if hidden && !can_start_hidden {
+                    eprintln!("korterm: --hidden ignored because no tray icon is available");
+                }
+                start_hidden.set(can_start_hidden);
+                app.activate();
+            }
+
+            if startup_failed.get() {
+                glib::ExitCode::FAILURE
+            } else {
+                glib::ExitCode::SUCCESS
+            }
+        });
+    }
+
+    // Tray callbacks run on ksni's D-Bus thread. Drain a bounded number of commands on GTK's main
+    // loop so no GTK object ever crosses a thread boundary.
+    {
+        let windows = Rc::downgrade(&windows);
+        glib::timeout_add_local(Duration::from_millis(25), move || {
+            let Some(windows) = windows.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            for _ in 0..16 {
+                let command = match tray_rx.try_recv() {
+                    Ok(command) => command,
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+                };
+                // Tray commands act on the first window.
+                let ui = windows.borrow().first().cloned();
+                if let Some(ui) = ui {
+                    ui.handle_tray(command);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let exit = app.run();
+    for ui in windows.borrow().iter() {
+        record::stop_all(&mut ui.terminal.borrow_mut());
+    }
+    windows.borrow_mut().clear();
+    // The writers of the recordings run on threads the exit would cut off mid-write.
+    if !korterm_record::wait_for_writers(Duration::from_secs(5)) {
+        eprintln!("korterm: some recordings were not written out in time");
+    }
+    tray_manager.stop();
+    if startup_failed.get() {
+        ExitCode::FAILURE
+    } else {
+        exit
+    }
+}
+
+/// Shows or hides the windows of the process. When any of them is on screen, all of those go.
+/// Otherwise the first window opened is shown. The order comes from our list: GTK reorders its
+/// own window list whenever a window is shown, which made the target change between presses.
+fn hide_windows(windows: &Windows) {
+    let all: Vec<Rc<Ui>> = primary_windows(windows);
+    for ui in all {
+        ui.hide_window();
+    }
+}
+
+/// The windows that toggling, hiding and the tray act on: the primary one. Other windows are
+/// independent of them.
+fn primary_windows(windows: &Windows) -> Vec<Rc<Ui>> {
+    windows
+        .borrow()
+        .iter()
+        .filter(|ui| ui.primary.get())
+        .cloned()
+        .collect()
+}
+
+/// Minimum time between two toggles. One key press can reach KorTerm and the desktop's custom
+/// shortcut at once, and the second toggle would undo the first.
+const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+thread_local! {
+    static LAST_TOGGLE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+fn toggle_windows(windows: &Windows) {
+    let now = Instant::now();
+    let recent = LAST_TOGGLE
+        .with(|last| last.get())
+        .is_some_and(|last| now.duration_since(last) < TOGGLE_DEBOUNCE);
+    if recent {
+        return;
+    }
+    LAST_TOGGLE.with(|last| last.set(Some(now)));
+
+    let all: Vec<Rc<Ui>> = primary_windows(windows);
+    let visible: Vec<&Rc<Ui>> = all
+        .iter()
+        .filter(|ui| on_screen(ui.window.upcast_ref()))
+        .collect();
+    let here: Vec<&Rc<Ui>> = visible
+        .iter()
+        .copied()
+        .filter(|ui| x11::on_current_desktop(ui.window.upcast_ref()))
+        .collect();
+    if here.is_empty() {
+        // Shown on another desktop: it is moved here first, because activating it there would
+        // make the window manager switch back to that desktop.
+        if let Some(ui) = visible.first() {
+            x11::move_to_current_desktop(ui.window.upcast_ref());
+            present_window(ui.window.upcast_ref());
+        } else if let Some(first) = all.first() {
+            first.show_window();
+        }
+    } else if here.iter().any(|ui| ui.window.is_active()) {
+        // Shown and focused: this press hides it.
+        for ui in here {
+            ui.hide_window();
+        }
+    } else {
+        // Shown but another window has the focus: this press brings it back first.
+        present_window(here[0].window.upcast_ref());
+    }
+}
+
+/// Edge of the logo in the About window, in pixels.
+const ABOUT_LOGO_SIZE: i32 = 220;
+
+/// The raven icon as a texture, decoded from the copy compiled into the binary, so the About
+/// dialog does not depend on the icon theme.
+fn app_logo() -> Option<gtk4::gdk::Texture> {
+    let stream =
+        gtk4::gio::MemoryInputStream::from_bytes(&gtk4::glib::Bytes::from_static(APP_LOGO));
+    let pixbuf =
+        gtk4::gdk_pixbuf::Pixbuf::from_stream(&stream, None::<&gtk4::gio::Cancellable>).ok()?;
+    Some(gtk4::gdk::Texture::for_pixbuf(&pixbuf))
+}
+
+/// Shows the window and gives it focus. Muffin only restores a minimized window for an
+/// activation that carries a user timestamp, so on X11 the current server time is passed.
+/// Without it (tray clicks arrive outside any GTK event) `present` would only flash the window.
+fn present_window(window: &gtk4::Window) {
+    use gtk4::prelude::*;
+
+    let server_time = window
+        .surface()
+        .and_then(|surface| surface.downcast::<gdk4_x11::X11Surface>().ok())
+        .map(|surface| gdk4_x11::x11_get_server_time(&surface))
+        .filter(|&time| time != 0);
+    // The window goes to the desktop the user is on before it is mapped, so the window manager
+    // shows it there rather than switching to the desktop it was hidden on.
+    x11::assign_current_desktop(window);
+    window.set_visible(true);
+    match server_time {
+        Some(time) => window.present_with_time(time),
+        None => window.present(),
+    }
+}
+
+/// Whether the window is shown to the user. A minimized window is still visible to GTK, so
+/// checking visibility alone would hide it on a tray click instead of restoring it.
+fn on_screen(window: &gtk4::Window) -> bool {
+    use gtk4::gdk;
+
+    let minimized = window
+        .surface()
+        .and_then(|surface| surface.downcast::<gdk::Toplevel>().ok())
+        .is_some_and(|toplevel| toplevel.state().contains(gdk::ToplevelState::MINIMIZED));
+    window.is_visible() && !minimized
+}
+
+fn activate(
+    app: &gtk4::Application,
+    startup: &Startup,
+    windows: &Windows,
+    start_hidden: bool,
+    tray_manager: Rc<tray::Manager>,
+) -> bool {
+    // A second activation shows a terminal window, not an auxiliary ApplicationWindow such as
+    // the recordings browser.
+    if let Some(ui) = windows.borrow().first() {
+        present_window(ui.window.upcast_ref());
+        return true;
+    }
+    open_window(app, startup, windows, tray_manager, true, start_hidden)
+}
+
+/// Creates a window with one tab and one session. `primary` marks the first window of the
+/// process: only it may start hidden.
+/// Makes the window's own parts (tab strip, panels, bars) follow the active profile's theme.
+fn follow_theme(themes: &[korterm_render::Theme], settings: &Settings) {
+    if let Some(theme) = korterm_render::Theme::find(themes, &settings.theme) {
+        chrome_theme::set_theme(theme, settings.interface_colors);
+    }
+}
+
+fn open_window(
+    app: &gtk4::Application,
+    startup: &Startup,
+    windows: &Windows,
+    tray_manager: Rc<tray::Manager>,
+    primary: bool,
+    start_hidden: bool,
+) -> bool {
+    follow_theme(&startup.themes, &startup.settings);
+    // This is deliberately the first Session creation: activate runs only in the registered
+    // primary application, after remote command lines have already been forwarded.
+    let allow_session_restore =
+        primary && startup.settings.restore_tabs && !startup.active_profile.borrow().explicit_cli;
+    let session =
+        match session_restore::initial_session(startup.options.clone(), allow_session_restore) {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("korterm: cannot start shell: {err}");
+                return false;
+            }
+        };
+    let terminal: Shared = Rc::new(RefCell::new(Terminal {
+        tabs: vec![Tab::new(0, session, startup.font.size)],
+        next_tab_id: 1,
+        tab_stacks: tab_stacks::StackStore::default(),
+        active: 0,
+        groups: vec![TabGroup {
+            id: 0,
+            tabs: Vec::new(),
+            active: 0,
+        }],
+        focus: 0,
+        arrangement: layout::Node::leaf(0),
+        next_group: 1,
+        workspaces: vec![Workspace::slot(0)],
+        session_names: load_session_names(),
+        recorded_sessions: std::collections::HashSet::new(),
+        current: 0,
+        popup_open: false,
+        pointer_at: None,
+        session_options: startup.options.clone(),
+        default_points: startup.font.size,
+        viewport: [0.0; 2],
+        font: startup.font.clone(),
+        palette: startup.palette.clone(),
+        atlases: HashMap::new(),
+        renderer: None,
+        scale: 1.0,
+        blink_on: true,
+        blink_started: Instant::now(),
+        search: find::Search::default(),
+        hovered_pane: None,
+        group_hint: None,
+        bar_pane: None,
+        bar_alpha: 0.0,
+        bar_fading: false,
+        bar_hot: false,
+        bar_dragging: Cell::new(false),
+        bar_motion_at: Instant::now(),
+        trace_key: None,
+        trace_wakeup: None,
+        behavior: startup.behavior,
+        bindings: shortcut::Bindings::from_settings(&startup.settings.shortcuts),
+        tab_names: tab_title::Names::new(&startup.settings.tab_title),
+        cwd_polled: Instant::now(),
+        settings: startup.settings.clone(),
+        themes: startup.themes.clone(),
+    }));
+
+    if primary && !startup.active_profile.borrow().explicit_cli {
+        terminal.borrow_mut().restore_saved_tabs();
+    }
+    let area = gtk4::GLArea::new();
+    area.set_hexpand(true);
+    area.set_vexpand(true);
+    area.set_focusable(true);
+    area.set_auto_render(false);
+    area.set_use_es(false);
+    area.set_required_version(3, 3);
+    area.set_cursor(pointer_cursor().as_ref());
+
+    let chrome = chrome::Chrome::new();
+    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let find_bar = find::Bar::new();
+    // The tab rows of the groups are laid over the terminal area.
+    chrome.rows_layer.set_child(Some(&area));
+    column.add_css_class("terminal-column");
+    column.append(&find_bar.widget);
+    column.append(&chrome.rows_layer);
+    // The quick commands bar runs under the terminal, not under the host panel.
+    let quick = quick_bar::QuickBar::new();
+    column.append(&quick.widget);
+
+    let root = gtk4::Overlay::new();
+    root.set_hexpand(true);
+    root.set_child(Some(&column));
+    root.add_overlay(&chrome.floating);
+    let hosts = hosts_panel::HostsPanel::new();
+    // The host panel and the terminal side by side, with a handle between them to drag.
+    let body = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+    body.add_css_class("terminal-column");
+    // While the host panel is open, the bars beside it keep a smaller margin on that side: the
+    // gap between the panel and the bars then equals the margin on the window's other edge.
+    {
+        let body = body.clone();
+        let sync = move |panel: &gtk4::Widget| {
+            if panel.is_visible() {
+                body.add_css_class("hosts-shown");
+            } else {
+                body.remove_css_class("hosts-shown");
+            }
+        };
+        sync(hosts.widget.upcast_ref());
+        hosts
+            .widget
+            .connect_visible_notify(move |panel| sync(panel.upcast_ref()));
+    }
+    body.set_start_child(Some(&hosts.widget));
+    body.set_end_child(Some(&root));
+    body.set_resize_start_child(false);
+    body.set_resize_end_child(true);
+    body.set_shrink_start_child(false);
+    body.set_shrink_end_child(false);
+    body.set_position(hosts_panel::DEFAULT_WIDTH);
+    body.set_wide_handle(true);
+
+    // The assistant occupies a separate right-hand pane and never overlays the terminal.
+    let ai = ai_panel::AiPanel::new();
+    let outer = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+    outer.add_css_class("terminal-column");
+    outer.set_start_child(Some(&body));
+    outer.set_end_child(Some(&ai.widget));
+    outer.set_resize_start_child(true);
+    outer.set_resize_end_child(false);
+    outer.set_shrink_start_child(false);
+    outer.set_shrink_end_child(false);
+    outer.set_wide_handle(true);
+    let window = gtk4::ApplicationWindow::builder()
+        .application(app)
+        .title("KorTerm")
+        .default_width(960)
+        .default_height(600)
+        .build();
+    let confirm_root = confirm_overlay::wrap_window_content(&window, &outer);
+    window.set_child(Some(&window_shape::content(&confirm_root)));
+    window.set_titlebar(Some(&chrome.header));
+    window_shape::install(&window, &chrome.header);
+    let ended_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    ended_bar.add_css_class("ended-bar");
+    ended_bar.set_halign(gtk4::Align::Center);
+    ended_bar.set_valign(gtk4::Align::End);
+    ended_bar.set_margin_bottom(16);
+    ended_bar.set_visible(false);
+    chrome.rows_layer.add_overlay(&ended_bar);
+    let ui = Rc::new_cyclic(|this| Ui {
+        this: this.clone(),
+        app: app.clone(),
+        terminal: Rc::clone(&terminal),
+        window: window.clone(),
+        area: area.clone(),
+        chrome: chrome.clone(),
+        tray_manager: Rc::clone(&tray_manager),
+        active_profile: Rc::clone(&startup.active_profile),
+        quitting: Cell::new(false),
+        exit_prompt_open: Cell::new(false),
+        primary: Cell::new(primary),
+        window_was_active: Cell::new(false),
+        refresh_pending: Cell::new(false),
+        find_bar: find_bar.clone(),
+        ended_bar: ended_bar.clone(),
+        hosts: hosts.clone(),
+        quick: quick.clone(),
+        ai: ai.clone(),
+        record_error: RefCell::new(None),
+        record_error_pending: RefCell::new(None),
+        prefs_window: RefCell::new(None),
+        windows: Rc::downgrade(windows),
+    });
+    windows.borrow_mut().push(Rc::clone(&ui));
+    ui.build_ended_bar();
+    session_restore::attach_restore_controls(&ui);
+    {
+        ai.attach(Rc::downgrade(&ui), &outer);
+        ui.show_ai(startup.settings.ai_assistant);
+
+        let weak = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("ai-save-selection-commands", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.ai.save_selection_as_commands();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        let click = gtk4::GestureClick::new();
+        click.set_button(1);
+        click.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&ui);
+        click.connect_pressed(move |_, _, x, y| {
+            if let Some(ui) = weak.upgrade() {
+                let picked = ui.window.pick(x, y, gtk4::PickFlags::DEFAULT);
+                let in_confirm = picked.as_ref().is_some_and(|w| {
+                    let mut cur = Some(w.clone());
+                    while let Some(node) = cur {
+                        if node.has_css_class("confirm-backdrop") {
+                            return true;
+                        }
+                        cur = node.parent();
+                    }
+                    false
+                });
+                if !in_confirm {
+                    ai_markdown::clear_selection_except(ui.ai.widget.upcast_ref(), picked.as_ref());
+                }
+            }
+        });
+        window.add_controller(click);
+    }
+    {
+        let action = gio::SimpleAction::new("toggle-ai-panel", None);
+        let weak = Rc::downgrade(&ui);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.toggle_ai();
+            }
+        });
+        window.add_action(&action);
+
+        let weak = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("ai-add-selection", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.ai.add_selection_to_draft();
+            }
+        });
+        window.add_action(&action);
+
+        for index in 0..korterm_ai::prompts::MAX_PROMPTS {
+            let weak = Rc::downgrade(&ui);
+            let action = gio::SimpleAction::new(&format!("ai-prompt-{index}"), None);
+            action.connect_activate(move |_, _| {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                let Some(path) =
+                    settings::config_dir().map(|dir| korterm_ai::prompts::default_path(&dir))
+                else {
+                    return;
+                };
+                let library = korterm_ai::prompts::Library::load(&path, i18n::is_russian())
+                    .unwrap_or_else(|_| korterm_ai::prompts::Library::defaults(i18n::is_russian()));
+                if let Some(prompt) = library.prompts.get(index) {
+                    ui.ai.draft_with_prompt(prompt);
+                }
+            });
+            window.add_action(&action);
+        }
+    }
+    {
+        hosts.attach(Rc::downgrade(&ui), &body);
+        ui.show_hosts_manager(startup.settings.ssh_manager);
+        let weak = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("toggle-hosts", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.toggle_hosts();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        quick.attach(Rc::downgrade(&ui));
+        let weak = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("toggle-quick-bar", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                ui.toggle_quick_bar();
+            }
+        });
+        window.add_action(&action);
+        quick.set_initially_visible(startup.settings.quick_commands_bar_visible);
+        ui.show_quick_bar(startup.settings.quick_commands);
+    }
+    {
+        // Toggles of the record button's menu. Their state is set from the focused tab and
+        // session (`show_record_state`).
+        for (name, run) in [("record-tab", 0), ("record-session", 1), ("record-all", 2)] {
+            let weak = Rc::downgrade(&ui);
+            let action = gio::SimpleAction::new_stateful(name, None, &false.to_variant());
+            action.connect_activate(move |_, _| {
+                if let Some(ui) = weak.upgrade() {
+                    match run {
+                        0 => ui.toggle_record_tab(),
+                        1 => ui.toggle_record_session(),
+                        _ => ui.toggle_record_all(),
+                    }
+                }
+            });
+            window.add_action(&action);
+        }
+        ui.show_recording(startup.settings.session_recording);
+    }
+    {
+        let weak = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("show-recordings", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = weak.upgrade() {
+                recordings::open(&ui);
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        // The desktop is also set when GTK creates the X window, which happens before it is mapped.
+        window.connect_realize(|window| x11::assign_current_desktop(window.upcast_ref()));
+    }
+    // Split and new-tab actions shared with the terminal's context menu.
+    for (name, run) in [("split-side", 0), ("split-stack", 1), ("new-tab", 2)] {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                match run {
+                    0 => ui.split(true),
+                    1 => ui.split(false),
+                    _ => ui.new_tab(),
+                }
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("kill-pane", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.kill_pane();
+            }
+        });
+        window.add_action(&action);
+    }
+    for (name, side) in [
+        ("swap-pane-up", layout::Side::Top),
+        ("swap-pane-down", layout::Side::Bottom),
+        ("swap-pane-left", layout::Side::Left),
+        ("swap-pane-right", layout::Side::Right),
+    ] {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new(name, None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.swap_pane(side);
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        // A focus change made by a press in the terminal area redraws the rows.
+        let action = gio::SimpleAction::new("refresh-rows", None);
+        let ui = Rc::downgrade(&ui);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.refresh_rows();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        // The tab rows follow the size of the terminal area. GTK also reports a resize when a
+        // popover opens and closes, with the same size; that must not rebuild anything.
+        let ui = Rc::downgrade(&ui);
+        let last = Cell::new((0, 0));
+        area.connect_resize(move |area, _, _| {
+            let size = (area.width(), area.height());
+            if last.replace(size) == size {
+                return;
+            }
+            if let Some(ui) = ui.upgrade() {
+                ui.request_refresh();
+            }
+        });
+    }
+    {
+        // Removed once GTK has finished with the window, not while it is still being destroyed.
+        let windows = Rc::downgrade(windows);
+        let id = window.as_ptr() as usize;
+        window.connect_destroy(move |_| {
+            let windows = windows.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(windows) = windows.upgrade() {
+                    let mut list = windows.borrow_mut();
+                    list.retain(|ui| ui.window.as_ptr() as usize != id);
+                    // The window that toggles hands the role to another window, if one is open.
+                    if !list.iter().any(|ui| ui.primary.get()) {
+                        if let Some(first) = list.first() {
+                            first.primary.set(true);
+                        }
+                    }
+                }
+            });
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        window.connect_close_request(move |_| {
+            let Some(ui) = ui.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            ui.handle_window_close()
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        chrome.connect_new_tab(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.new_tab();
+            }
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        chrome.connect_split_side(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.split(true);
+            }
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        chrome.connect_split_stack(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.split(false);
+            }
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        chrome.connect_new_window(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.new_window();
+            }
+        });
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        chrome.connect_find(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.toggle_find();
+            }
+        });
+    }
+    {
+        let on_query = {
+            let ui = Rc::downgrade(&ui);
+            move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.find_query();
+                }
+            }
+        };
+        let on_step = {
+            let ui = Rc::downgrade(&ui);
+            move |forward: bool| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.find_step(forward);
+                }
+            }
+        };
+        let on_close = {
+            let ui = Rc::downgrade(&ui);
+            move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.find_close();
+                }
+            }
+        };
+        find_bar.connect(on_query, on_step, on_close);
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("merge-groups", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.merge_groups();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("preferences", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                prefs::open(&ui);
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("about", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.show_about();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("quit", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.request_exit();
+            }
+        });
+        window.add_action(&action);
+    }
+    ui.refresh();
+
+    {
+        let terminal = Rc::clone(&terminal);
+        area.connect_realize(move |area| {
+            area.make_current();
+            let mut t = terminal.borrow_mut();
+            // A GLArea may be realized again with a different context. Drop all objects while
+            // the new context is current; the old renderer must never cross that boundary.
+            t.renderer.take();
+            t.scale = area.scale_factor() as f32;
+            // The default size's atlas is made here, paying the FreeType cost during realization
+            // instead of on the first keypress.
+            let size = t.font.size;
+            if ensure_atlas(&mut t, size) {
+                match GlRenderer::new() {
+                    Ok(renderer) => t.renderer = Some(renderer),
+                    Err(err) => eprintln!("korterm: {err}"),
+                }
+            }
+        });
+    }
+
+    {
+        let terminal = Rc::clone(&terminal);
+        area.connect_unrealize(move |area| {
+            area.make_current();
+            terminal.borrow_mut().renderer.take();
+        });
+    }
+
+    {
+        let terminal = Rc::clone(&terminal);
+        area.connect_resize(move |area, width, height| {
+            let mut t = terminal.borrow_mut();
+            t.viewport = [width as f32 * t.scale, height as f32 * t.scale];
+            fit_grid(&mut t);
+            drop(t);
+            area.queue_render();
+        });
+    }
+
+    let column_colour = Rc::new(Cell::new(None::<[u8; 3]>));
+    let column_style = gtk4::CssProvider::new();
+    if let Some(display) = gdk::Display::default() {
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &column_style,
+            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+    {
+        let column_style = Rc::new(RefCell::new(column_style));
+        let terminal = Rc::clone(&terminal);
+        area.connect_render(move |area, _context| {
+            let viewport = [
+                area.width() as f32 * area.scale_factor() as f32,
+                area.height() as f32 * area.scale_factor() as f32,
+            ];
+            let background = {
+                let mut t = terminal.borrow_mut();
+                draw(&mut t, viewport);
+                t.palette.background
+            };
+            // The column holding the terminal takes the terminal's background, so the rounded
+            // corners of the bars under it blend into the terminal.
+            let key = [background.r, background.g, background.b];
+            if column_colour.replace(Some(key)) != Some(key) {
+                let weak_area = area.downgrade();
+                let column_colour = Rc::clone(&column_colour);
+                let column_style = Rc::clone(&column_style);
+                // Render runs inside GTK's snapshot: defer style invalidation, and never
+                // reload a provider whose computed styles may still be used by that frame.
+                glib::idle_add_local_once(move || {
+                    let Some(area) = weak_area.upgrade() else {
+                        return;
+                    };
+                    if column_colour.get() != Some(key) {
+                        return;
+                    }
+                    let replacement = gtk4::CssProvider::new();
+                    replacement.load_from_data(&format!(
+                        ".terminal-column {{ background-color: #{:02x}{:02x}{:02x}; }}",
+                        key[0], key[1], key[2]
+                    ));
+                    let display = area.display();
+                    gtk4::style_context_add_provider_for_display(
+                        &display,
+                        &replacement,
+                        gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                    );
+                    gtk4::style_context_remove_provider_for_display(
+                        &display,
+                        &*column_style.borrow(),
+                    );
+                    *column_style.borrow_mut() = replacement;
+                });
+            }
+            glib::Propagation::Stop
+        });
+    }
+
+    // Frame-clock deltas advance hidden as well as visible playback tabs.
+    {
+        let weak = Rc::downgrade(&ui);
+        let previous = Cell::new(Instant::now());
+        area.add_tick_callback(move |_, _| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(previous.replace(now));
+            let t = ui.terminal.borrow();
+            for (_, _, tabs) in t.all_group_tabs() {
+                for tab in tabs {
+                    for pane in &tab.panes {
+                        if pane.session.is_replay() {
+                            let _ = pane.session.advance_replay(elapsed);
+                        }
+                    }
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    let keys = gtk4::EventControllerKey::new();
+    {
+        let ui = Rc::downgrade(&ui);
+        let terminal = Rc::clone(&terminal);
+        let area = area.clone();
+        let window = window.clone();
+        keys.connect_key_pressed(move |_, keyval, keycode, state| {
+            // A text field (the tab rename entry) takes its own keys.
+            let Some(ui) = ui.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            if confirm_overlay::is_active(&window) {
+                return glib::Propagation::Proceed;
+            }
+            // Function keys are the exception: they type nothing, and F2 must hide the host list
+            // even from its own search field.
+            let in_text_field = gtk4::prelude::GtkWindowExt::focus(&window)
+                .is_some_and(|w| w.is::<gtk4::Editable>());
+            if in_text_field && !shortcut::is_function_key(keyval) {
+                return glib::Propagation::Proceed;
+            }
+            if area.has_focus() && !ui.quick.interaction_active() && state.is_empty() {
+                let t = terminal.borrow();
+                let session = t.session();
+                if let Some(status) = session.replay_status() {
+                    if keyval == gdk::Key::space {
+                        let _ = session.pause_replay(!status.paused);
+                        return glib::Propagation::Stop;
+                    }
+                    if keyval == gdk::Key::r || keyval == gdk::Key::R {
+                        let _ = session.restart_replay();
+                        area.queue_render();
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
+            // A pane held open to show a failed connection's error (see the `ChildExit` handling
+            // in `run`) has nothing to send a key to, or to paste into. Typing must not close it:
+            // the connection can end while the user types. Enter reconnects, Escape closes the
+            // pane, and the buttons over the terminal do the same; other keys do nothing.
+            let active_exited = ui.active_ended_pane().is_some();
+            // Shortcuts and Ctrl+letter use the Latin key of the hardware key, so they work
+            // in every keyboard layout.
+            let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
+            let action = ui.terminal.borrow().bindings.lookup(latin, state);
+            // A shortcut that has nothing to do (the host list with its plugin off) leaves the
+            // key to whatever would get it otherwise.
+            if let Some(action) = action.filter(|action| ui.can_perform(*action)) {
+                if active_exited && matches!(action, shortcut::Action::Paste) {
+                    // Nothing to paste into.
+                } else {
+                    ui.perform(action);
+                }
+                return glib::Propagation::Stop;
+            }
+            // A function key that is not a shortcut belongs to the text field it was pressed in,
+            // not to the terminal behind it.
+            if in_text_field {
+                return glib::Propagation::Proceed;
+            }
+            if active_exited {
+                let no_mods = !state.intersects(
+                    gdk::ModifierType::SHIFT_MASK
+                        | gdk::ModifierType::CONTROL_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK,
+                );
+                if no_mods && (keyval == gdk::Key::Return || keyval == gdk::Key::KP_Enter) {
+                    ui.reconnect_active_ended_pane();
+                } else if no_mods && keyval == gdk::Key::Escape {
+                    ui.close_active_ended_pane();
+                }
+                return glib::Propagation::Stop;
+            }
+            // Typing shows the cursor at once, in its solid phase, as the other terminals do.
+            {
+                let mut t = terminal.borrow_mut();
+                t.blink_on = true;
+                t.blink_started = Instant::now();
+                if trace_enabled() {
+                    // Output that arrives after this key is the echo this trace measures.
+                    t.trace_key = Some(Instant::now());
+                    t.trace_wakeup = None;
+                }
+            }
+            let t = terminal.borrow();
+            let app_cursor = t
+                .session()
+                .with_term(|term| term.mode().contains(TermMode::APP_CURSOR));
+            if let Some(bytes) = input::key_bytes(keyval, latin, state, app_cursor) {
+                if let (true, Some(hidden)) = (
+                    t.behavior.hide_while_typing,
+                    gdk::Cursor::from_name("none", None),
+                ) {
+                    area.set_cursor(Some(&hidden));
+                }
+                // Typing jumps back to the live screen, as most terminals do.
+                if t.behavior.scroll_on_keystroke {
+                    t.session().scroll(Scroll::Bottom);
+                }
+                t.session().write(bytes);
+                area.queue_render();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    // On the window, not the area: keys must reach the terminal even while a tab button has focus.
+    window.add_controller(keys);
+
+    let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
+    {
+        let terminal = Rc::clone(&terminal);
+        let area = area.clone();
+        wheel.connect_scroll(move |controller, _dx, dy| {
+            if !dy.is_finite() {
+                return glib::Propagation::Stop;
+            }
+            let state = controller.current_event_state();
+            if state.contains(gdk::ModifierType::CONTROL_MASK) {
+                // Ctrl+wheel changes the font size: up enlarges, down shrinks.
+                if dy != 0.0 {
+                    let mut t = terminal.borrow_mut();
+                    let hovered_pane = t
+                        .pointer_at
+                        .and_then(|(px, py)| pane_at(&t, px, py).map(|(id, _)| id));
+                    let points = if dy < 0.0 {
+                        hovered_pane
+                            .and_then(|id| pane_points(&t, id))
+                            .unwrap_or_else(|| focused_points(&t))
+                            + ZOOM_STEP_POINTS
+                    } else {
+                        hovered_pane
+                            .and_then(|id| pane_points(&t, id))
+                            .unwrap_or_else(|| focused_points(&t))
+                            - ZOOM_STEP_POINTS
+                    };
+                    set_font_points_for_pane(&area, &mut t, points, hovered_pane);
+                }
+                return glib::Propagation::Stop;
+            }
+            if !state.contains(gdk::ModifierType::SHIFT_MASK) && dy != 0.0 {
+                let reported = {
+                    let t = terminal.borrow();
+                    t.pointer_at.and_then(|(px, py)| {
+                        if pointer::ui_chrome_at(&t, px, py) {
+                            return None;
+                        }
+                        pointer::mouse_cell_at(&t, px, py).and_then(|(target, row, col)| {
+                            let session = t.session_of(target)?;
+                            let button = if dy < 0.0 {
+                                mouse::Button::WheelUp
+                            } else {
+                                mouse::Button::WheelDown
+                            };
+                            mouse::press_bytes(
+                                session,
+                                button,
+                                pointer::mouse_modifiers(state),
+                                col,
+                                row,
+                            )
+                            .map(|bytes| (target, bytes))
+                        })
+                    })
+                };
+                if let Some((target, bytes)) = reported {
+                    if let Some(session) = terminal.borrow().session_of(target) {
+                        session.write(bytes);
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            // Three lines per wheel notch; positive dy scrolls down, toward newer output.
+            // The clamp keeps huge deltas from overflowing alacritty's offset arithmetic.
+            let lines = (-dy * WHEEL_LINES).clamp(-MAX_WHEEL_LINES, MAX_WHEEL_LINES) as i32;
+            if lines != 0 {
+                // The pane under the pointer scrolls, focused or not; focus does not move.
+                let t = terminal.borrow();
+                let session = t
+                    .pointer_at
+                    .and_then(|(x, y)| t.session_under(x, y))
+                    .unwrap_or_else(|| t.session());
+                session.scroll(Scroll::Delta(lines));
+                area.queue_render();
+            }
+            glib::Propagation::Stop
+        });
+    }
+    area.add_controller(wheel);
+
+    // Moving the mouse shows the pointer again after it was hidden while typing.
+    let motion = gtk4::EventControllerMotion::new();
+    // Last hover cell reported to a program in mode 1003, so motion inside one cell is not repeated.
+    let hover_cell = Rc::new(Cell::new(
+        None::<(PasteTarget, usize, usize, mouse::Modifiers)>,
+    ));
+    {
+        let area = area.clone();
+        let terminal = Rc::clone(&terminal);
+        let hover_cell = Rc::clone(&hover_cell);
+        motion.connect_motion(move |motion, x, y| {
+            // Events from an open menu bubble up here with popup coordinates; they would flip
+            // the hovered pane and make the scrollbar flicker.
+            if terminal.borrow().popup_open {
+                return;
+            }
+            {
+                let mut t = terminal.borrow_mut();
+                let scale = t.scale;
+                t.pointer_at = Some((x as f32 * scale, y as f32 * scale));
+            }
+            // Over a divider the pointer shows the direction it resizes in; over a scrollbar it is a
+            // hand. The pane under the pointer shows its scrollbar, faded in.
+            let (name, hovered, on_bar) = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                let hovered = pane_at(&t, px, py).map(|(id, _)| id);
+                let on_bar = t.behavior.scrollbar
+                    && hovered
+                        .and_then(|id| scrollbar_of(&t, id))
+                        .is_some_and(|bar| bar.strip.contains(px, py));
+                // A program that asked for mouse reporting (vim, tmux, htop) owns the pointer:
+                // an arrow, not the text I-beam. Shift bypasses reporting and selects text.
+                let reported = !motion
+                    .current_event_state()
+                    .contains(gdk::ModifierType::SHIFT_MASK)
+                    && t.session_under(px, py).is_some_and(|session| {
+                        mouse::reporting(session.with_term(|term| *term.mode()))
+                    });
+                let name = match divider_at(&t, px, py) {
+                    Some(divider) if divider.vertical => "col-resize",
+                    Some(_) => "row-resize",
+                    None if on_bar => "pointer",
+                    None if reported => "default",
+                    None => "text",
+                };
+                if t.bar_dragging.get() {
+                    ("grabbing", t.hovered_pane, true)
+                } else {
+                    (name, hovered, on_bar)
+                }
+            };
+            area.set_cursor(gdk::Cursor::from_name(name, None).as_ref());
+            let hover_changed = {
+                let mut t = terminal.borrow_mut();
+                t.bar_motion_at = Instant::now();
+                let hover_changed = t.hovered_pane != hovered;
+                if hover_changed {
+                    t.hovered_pane = hovered;
+                    if hovered.is_some() {
+                        t.bar_pane = hovered;
+                    }
+                }
+                if t.bar_hot != on_bar {
+                    t.bar_hot = on_bar;
+                    area.queue_render();
+                }
+                hover_changed
+            };
+            // Any movement over a pane shows its scrollbar, even when the pane stays the same.
+            let fade_needed = {
+                let t = terminal.borrow();
+                !t.bar_fading && bar_target(&t) != t.bar_alpha
+            };
+            if hover_changed || fade_needed {
+                start_bar_fade(&area, &terminal);
+            }
+            let state = motion.current_event_state();
+            if !state.intersects(
+                gdk::ModifierType::SHIFT_MASK
+                    | gdk::ModifierType::BUTTON1_MASK
+                    | gdk::ModifierType::BUTTON2_MASK
+                    | gdk::ModifierType::BUTTON3_MASK,
+            ) {
+                let modifiers = pointer::mouse_modifiers(state);
+                let cell = {
+                    let t = terminal.borrow();
+                    t.pointer_at.and_then(|(px, py)| {
+                        if pointer::ui_chrome_at(&t, px, py) {
+                            None
+                        } else {
+                            pointer::mouse_cell_at(&t, px, py)
+                        }
+                    })
+                };
+                match cell {
+                    Some((target, row, col)) => {
+                        let key = (target, row, col, modifiers);
+                        if hover_cell.get() != Some(key) {
+                            let bytes = {
+                                let t = terminal.borrow();
+                                t.session_of(target).and_then(|session| {
+                                    mouse::motion_bytes(session, None, modifiers, col, row)
+                                })
+                            };
+                            if let Some(bytes) = bytes {
+                                if let Some(session) = terminal.borrow().session_of(target) {
+                                    session.write(bytes);
+                                }
+                                hover_cell.set(Some(key));
+                            } else {
+                                hover_cell.set(None);
+                            }
+                        }
+                    }
+                    None => hover_cell.set(None),
+                }
+            }
+        });
+    }
+    {
+        let terminal = Rc::clone(&terminal);
+        let area = area.clone();
+        motion.connect_leave(move |_| {
+            if terminal.borrow().bar_dragging.get() || terminal.borrow().popup_open {
+                return;
+            }
+            {
+                let mut t = terminal.borrow_mut();
+                t.hovered_pane = None;
+                t.bar_hot = false;
+                t.pointer_at = None;
+            }
+            start_bar_fade(&area, &terminal);
+        });
+    }
+    area.add_controller(motion);
+
+    {
+        let ui = Rc::downgrade(&ui);
+        glib::timeout_add_local(Duration::from_millis(EVENT_POLL_MS), move || {
+            let Some(ui) = ui.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            // Every group and tab is polled, not just the visible ones, so hidden tabs keep their state.
+            let batch: Vec<(usize, usize, usize, usize, SessionEvent)> = {
+                let t = ui.terminal.borrow();
+                let mut batch = Vec::new();
+                for (ws, group, tabs) in t.all_group_tabs() {
+                    for (tab_index, tab) in tabs.iter().enumerate() {
+                        for pane in &tab.panes {
+                            for event in pane.session.try_events() {
+                                batch.push((ws, group, tab_index, pane.id, event));
+                            }
+                        }
+                    }
+                }
+                batch
+            };
+            let mut exited = Vec::new();
+            let mut retitled = false;
+            for (ws, group, tab, pane, event) in batch {
+                match event {
+                    SessionEvent::Wakeup => {
+                        if trace_enabled() {
+                            ui.terminal
+                                .borrow_mut()
+                                .trace_wakeup
+                                .get_or_insert_with(Instant::now);
+                        }
+                        ui.area.queue_render();
+                        ui.offer_saved_password(ws, group, tab, pane);
+                        ui.offer_identity_passphrase(ws, group, tab, pane);
+                    }
+                    SessionEvent::Title(title) => {
+                        let title = truncate_title(&title);
+                        let mut t = ui.terminal.borrow_mut();
+                        // Only the focused pane names its tab.
+                        if let Some(tab_ref) = t
+                            .tabs_of_ws_mut(ws, group)
+                            .and_then(|tabs| tabs.get_mut(tab))
+                        {
+                            retitled |= tab_ref.report_title(pane, Some(title));
+                        }
+                    }
+                    SessionEvent::ResetTitle => {
+                        let mut t = ui.terminal.borrow_mut();
+                        if let Some(tab_ref) = t
+                            .tabs_of_ws_mut(ws, group)
+                            .and_then(|tabs| tabs.get_mut(tab))
+                        {
+                            retitled |= tab_ref.report_title(pane, None);
+                        }
+                    }
+                    SessionEvent::PtyWrite(text) => {
+                        let t = ui.terminal.borrow();
+                        if let Some(session) = t
+                            .tabs_of_ws(ws, group)
+                            .and_then(|tabs| tabs.get(tab))
+                            .and_then(|tab| tab.pane(pane))
+                        {
+                            session.write(text.into_bytes());
+                        }
+                    }
+                    SessionEvent::ChildExit(code) => exited.push((ws, group, tab, pane, code)),
+                    SessionEvent::Bell => {
+                        if ui.terminal.borrow().behavior.bell == settings::BellStyle::Audible {
+                            ui.area.display().beep();
+                        }
+                    }
+                }
+            }
+            // Highest group, tab and pane first, so earlier indices stay valid.
+            exited.sort_by(|a, b| b.cmp(a));
+            for (ws, group, tab, pane, code) in exited {
+                // Its recording keeps how the program ended.
+                if let Some(recorder) = ui
+                    .terminal
+                    .borrow_mut()
+                    .tabs_of_ws_mut(ws, group)
+                    .and_then(|tabs| tabs.get_mut(tab))
+                    .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane))
+                    .and_then(|pane| pane.recorder.as_mut())
+                {
+                    recorder.set_exit_code(code);
+                }
+                let (ssh_pinned, playback) = ui
+                    .terminal
+                    .borrow()
+                    .tabs_of_ws(ws, group)
+                    .and_then(|tabs| tabs.get(tab))
+                    .map_or((false, false), |tab| (tab.ssh_pinned, tab.playback));
+                if playback && pane == 0 {
+                    // The helper has finished streaming, but its terminal state is the recording
+                    // the user opened. Keep it as a normal closable tab without an "exited" badge.
+                } else if holds_open_on_exit(ssh_pinned, pane, code) {
+                    let mut t = ui.terminal.borrow_mut();
+                    if let Some(pane_ref) = t
+                        .tabs_of_ws_mut(ws, group)
+                        .and_then(|tabs| tabs.get_mut(tab))
+                        .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane))
+                    {
+                        pane_ref.exited = Some(code);
+                    }
+                } else if !ui.remove_pane_of_session(ws, group, tab, pane) {
+                    // A shell that exits is not a user request to keep an empty hidden process.
+                    ui.close_without_prompt();
+                    return glib::ControlFlow::Break;
+                }
+                retitled = true;
+            }
+            if retitled {
+                ui.refresh();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    pointer::install(&area, &window, Rc::clone(&terminal));
+    {
+        // Checked often and always running, so the blink can be switched on or off and its speed
+        // changed while the window is open. The phase only changes after its full length.
+        let ui = Rc::downgrade(&ui);
+        glib::timeout_add_local(Duration::from_millis(CURSOR_POLL_MS), move || {
+            let Some(ui) = ui.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            // The scrollbar fades out once the pointer has been still for a while.
+            let fade_needed = {
+                let t = ui.terminal.borrow();
+                !t.bar_fading && bar_target(&t) != t.bar_alpha
+            };
+            if fade_needed {
+                start_bar_fade(&ui.area, &ui.terminal);
+            }
+            match poll_tab_directories(&ui.terminal) {
+                Some(true) => ui.refresh(),
+                // The SSH process may change without changing its destination or cwd.
+                Some(false) => ui.refresh_window_title(),
+                None => {}
+            }
+            ui.poll_recording();
+            let changed = {
+                // A window in the background keeps its cursor steady, as other terminals do.
+                let active = ui.window.is_active();
+                let mut terminal = ui.terminal.borrow_mut();
+                // Becoming active starts a new phase: the cursor is solid, then blinks. Without
+                // this an old phase ended at once, and a window that flips its activity (a
+                // popover opening, or the pointer over its items) made the cursor flicker.
+                if active && !ui.window_was_active.get() {
+                    terminal.blink_started = Instant::now();
+                    terminal.blink_on = true;
+                }
+                ui.window_was_active.set(active);
+                let phase = Duration::from_millis(terminal.behavior.cursor_blink_ms);
+                let was = terminal.blink_on;
+                if !active
+                    || !terminal.behavior.cursor_blink
+                    || terminal.popup_open
+                    || ui.quick.interaction_active()
+                {
+                    terminal.blink_on = true;
+                } else if terminal.blink_started.elapsed() >= phase {
+                    terminal.blink_on = !terminal.blink_on;
+                    terminal.blink_started = Instant::now();
+                }
+                terminal.blink_on != was
+            };
+            if changed {
+                ui.area.queue_render();
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+    // Realizing creates the GL context and pre-rasterizes common glyphs without mapping the
+    // native window. This keeps --hidden flicker-free while making its first reveal responsive.
+    gtk4::prelude::WidgetExt::realize(&area);
+    if primary && start_hidden && tray_manager.available() {
+        window.set_visible(false);
+    } else {
+        present_window(window.upcast_ref());
+        area.grab_focus();
+    }
+    true
+}
+
+/// Everything a tab action needs: the shared state and the widgets to refresh.
+#[derive(Clone)]
+struct Ui {
+    /// Weak self-reference used by callbacks owned by this UI's widgets.
+    this: Weak<Ui>,
+    app: gtk4::Application,
+    terminal: Shared,
+    window: gtk4::ApplicationWindow,
+    area: gtk4::GLArea,
+    chrome: chrome::Chrome,
+    tray_manager: Rc<tray::Manager>,
+    active_profile: Rc<RefCell<profiles::ActiveProfile>>,
+    quitting: Cell<bool>,
+    exit_prompt_open: Cell<bool>,
+    /// Whether this is the window that `--toggle`, the tray and autostart show and hide. Other
+    /// windows are not touched by them.
+    primary: Cell<bool>,
+    /// Whether the window was active at the last cursor check.
+    window_was_active: Cell<bool>,
+    /// Set while a `request_refresh` is waiting for the main loop to be free of GTK's own
+    /// layout pass; coalesces the many resize signals of one drag into a single rebuild.
+    refresh_pending: Cell<bool>,
+    find_bar: find::Bar,
+    /// Buttons over the terminal for a pane whose ssh ended (see `Pane::exited`).
+    ended_bar: gtk4::Box,
+    /// The SSH hosts side panel.
+    hosts: hosts_panel::HostsPanel,
+    /// The quick commands bar under the terminal.
+    quick: quick_bar::QuickBar,
+    /// Completed command records for optional AI attachment.
+    ai: ai_panel::AiPanel,
+    /// The last recording error shown, so the same one is not shown again at every refresh.
+    record_error: RefCell<Option<String>>,
+    /// A recording error waiting for the window to be shown, such as at a hidden start.
+    record_error_pending: RefCell<Option<String>>,
+    /// Currently open Preferences window owned for this `Ui`, if any.
+    prefs_window: RefCell<Option<glib::WeakRef<gtk4::Window>>>,
+    /// The list this window belongs to. Weak: the run stack owns the list.
+    windows: Weak<RefCell<Vec<Rc<Ui>>>>,
+}
+
+impl Ui {
+    fn tray_available(&self) -> bool {
+        self.tray_manager.available()
+    }
+
+    fn show_window(&self) {
+        present_window(self.window.upcast_ref());
+        self.area.grab_focus();
+    }
+
+    /// Returns keyboard input to the terminal unless another interactive control owns it.
+    fn restore_terminal_focus_if_allowed(&self) {
+        if !self.window.is_active()
+            || self.find_bar.is_open()
+            || self.chrome.is_editing()
+            || self.quick.interaction_active()
+        {
+            return;
+        }
+        if gtk4::prelude::RootExt::focus(&self.window)
+            .is_some_and(|widget| widget.is::<gtk4::Editable>())
+        {
+            return;
+        }
+        self.area.grab_focus();
+    }
+
+    fn hide_window(&self) {
+        self.window.set_visible(false);
+    }
+
+    fn toggle_window(&self) {
+        if let Some(windows) = self.windows.upgrade() {
+            toggle_windows(&windows);
+        }
+    }
+
+    /// Toggles visibility regardless of focus: clicking the toolbar button takes focus
+    /// away from the search entry before this handler runs.
+    fn toggle_find(&self) {
+        if self.find_bar.is_open() {
+            self.find_close();
+        } else {
+            self.find_open();
+        }
+    }
+
+    fn find_open(&self) {
+        self.find_bar.open();
+        self.find_query();
+    }
+
+    /// Searches the active pane again after the text or a switch changed.
+    fn find_query(&self) {
+        let text = self.find_bar.text();
+        let options = self.find_bar.options();
+        let outcome = {
+            let t = &mut *self.terminal.borrow_mut();
+            let owner = owner_of(t);
+            let session = t.tabs[t.active].active();
+            t.search.query(session, owner, &text, options)
+        };
+        self.find_bar.show(&outcome);
+        self.area.queue_render();
+    }
+
+    fn find_step(&self, forward: bool) {
+        if !self.find_bar.is_open() {
+            return;
+        }
+        let outcome = {
+            let t = &mut *self.terminal.borrow_mut();
+            let owner = owner_of(t);
+            let session = t.tabs[t.active].active();
+            t.search.step(session, owner, forward)
+        };
+        self.find_bar.show(&outcome);
+        self.area.queue_render();
+    }
+
+    fn find_close(&self) {
+        self.find_bar.close();
+        self.terminal.borrow_mut().search.clear();
+        self.area.queue_render();
+        self.area.grab_focus();
+    }
+
+    fn handle_tray(&self, command: tray::Command) {
+        match command {
+            tray::Command::Toggle => self.toggle_window(),
+            tray::Command::Show => self.show_window(),
+            tray::Command::Hide => {
+                if let Some(windows) = self.windows.upgrade() {
+                    hide_windows(&windows);
+                }
+            }
+            tray::Command::Preferences => {
+                self.show_window();
+                prefs::open(self);
+            }
+            tray::Command::About => {
+                self.show_window();
+                self.show_about();
+            }
+            tray::Command::Quit => self.request_exit(),
+        }
+    }
+
+    fn handle_window_close(&self) -> glib::Propagation {
+        if self.quitting.get() {
+            return glib::Propagation::Proceed;
+        }
+        if self.tray_available() {
+            self.hide_window();
+            return glib::Propagation::Stop;
+        }
+        if !self.other_windows() {
+            self.request_exit();
+            return glib::Propagation::Stop;
+        }
+        // Another window stays open, so this one closes on its own, after its own confirmation.
+        if should_confirm_exit(
+            self.terminal.borrow().settings.confirm_close,
+            self.window_session_count(),
+        ) {
+            self.ask(
+                i18n::text("Close this window?", "Закрыть это окно?"),
+                i18n::text(
+                    "Its terminal sessions will be closed.",
+                    "Все сеансы терминала в нём будут закрыты.",
+                ),
+                i18n::text("Close", "Закрыть"),
+                Rc::new(Ui::close_window_now),
+            );
+            return glib::Propagation::Stop;
+        }
+        session_restore::save_windows_without(self);
+        glib::Propagation::Proceed
+    }
+
+    /// Terminal sessions in this window.
+    fn window_session_count(&self) -> usize {
+        self.terminal
+            .borrow()
+            .all_group_tabs()
+            .iter()
+            .flat_map(|(_, _, tabs)| tabs.iter())
+            .filter(|tab| !tab.playback)
+            .map(|tab| tab.panes.len())
+            .sum()
+    }
+
+    /// Terminal sessions in every window.
+    fn session_count(&self) -> usize {
+        self.windows.upgrade().map_or(0, |windows| {
+            windows
+                .borrow()
+                .iter()
+                .map(|ui| ui.window_session_count())
+                .sum()
+        })
+    }
+
+    /// Whether another window is open besides this one.
+    fn other_windows(&self) -> bool {
+        self.windows
+            .upgrade()
+            .is_some_and(|windows| windows.borrow().len() > 1)
+    }
+
+    /// Quits KorTerm, closing every window, after confirmation when sessions would be lost.
+    fn request_exit(&self) {
+        let confirm = self.terminal.borrow().settings.confirm_close;
+        if !should_confirm_exit(confirm, self.session_count()) {
+            self.quit_now();
+            return;
+        }
+        self.ask(
+            i18n::text("Exit KorTerm?", "Выйти из KorTerm?"),
+            i18n::text(
+                "All active terminal sessions will be closed.",
+                "Все активные сеансы терминала будут закрыты.",
+            ),
+            i18n::text("Exit", "Выйти"),
+            Rc::new(Ui::quit_now),
+        );
+    }
+
+    /// Closes the window of a shell that exited. Nothing is asked: the session is already gone.
+    fn close_without_prompt(&self) {
+        if self.other_windows() {
+            self.close_window_now();
+        } else {
+            self.quit_now();
+        }
+    }
+
+    fn close_window_now(&self) {
+        session_restore::save_windows_without(self);
+        self.quitting.set(true);
+        self.window.close();
+    }
+
+    fn quit_now(&self) {
+        session_restore::save_windows(self);
+        self.quitting.set(true);
+        self.app.quit();
+    }
+
+    /// Asks a question with Cancel and `accept` buttons, and runs `on_accept` on accept.
+    fn ask(&self, text: &str, detail: &str, accept: &str, on_accept: Rc<dyn Fn(&Ui)>) {
+        if self.exit_prompt_open.replace(true) {
+            return;
+        }
+        let ui = self.this.clone();
+        // Cancel, Escape and closing the dialog all pass `false`.
+        modal::confirm(
+            Some(self.window.upcast_ref()),
+            text,
+            detail,
+            i18n::text("Cancel", "Отмена"),
+            accept,
+            modal::ConfirmStyle::Primary,
+            move |accepted| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.exit_prompt_open.set(false);
+                    if accepted {
+                        on_accept(&ui);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Opens another window. It starts from this window's settings and profile, with its own
+    /// session and tabs.
+    fn new_window(&self) {
+        let Some(windows) = self.windows.upgrade() else {
+            return;
+        };
+        let startup = {
+            let t = self.terminal.borrow();
+            Startup {
+                active_profile: Rc::clone(&self.active_profile),
+                behavior: t.behavior,
+                // The default size, not the current zoom: that is what a new window starts from.
+                font: settings::FontSettings {
+                    family: t.font.family.clone(),
+                    size: t.default_points,
+                    line_spacing: t.font.line_spacing,
+                    letter_spacing: t.font.letter_spacing,
+                },
+                palette: t.palette.clone(),
+                options: t.session_options.clone(),
+                settings: t.settings.clone(),
+                themes: t.themes.clone(),
+            }
+        };
+        open_window(
+            &self.app,
+            &startup,
+            &windows,
+            Rc::clone(&self.tray_manager),
+            false,
+            false,
+        );
+    }
+
+    /// A small window with the logo, the name, the links and the license. Its own layout keeps the
+    /// logo large and makes the links clickable, which the stock AboutDialog cannot do here.
+    fn show_about(&self) {
+        // A picture keeps the logo's proportions by default, so it fits the square box.
+        let logo = gtk4::Picture::new();
+        logo.set_paintable(app_logo().as_ref());
+        logo.set_size_request(ABOUT_LOGO_SIZE, ABOUT_LOGO_SIZE);
+
+        let name = gtk4::Label::new(Some("Korvus Terminal"));
+        name.add_css_class("title-2");
+        let version = gtk4::Label::new(Some(&format!(
+            "{} {}",
+            i18n::text("Version", "Версия"),
+            env!("CARGO_PKG_VERSION")
+        )));
+        version.add_css_class("dim-label");
+        let description = gtk4::Label::new(Some(i18n::text(
+            "A Linux terminal emulator with GPU rendering, tabs, splits, profiles and themes.",
+            "Эмулятор терминала Linux с GPU-рендерингом, вкладками, разделением, профилями и темами.",
+        )));
+        description.set_wrap(true);
+        description.set_justify(gtk4::Justification::Center);
+        description.set_max_width_chars(46);
+
+        let links = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        links.set_halign(gtk4::Align::Center);
+        links.append(&gtk4::LinkButton::with_label(
+            "https://git.r4ven.me/ivan/korterm",
+            "Git",
+        ));
+        links.append(&gtk4::LinkButton::with_label(
+            "https://r4ven.me",
+            "r4ven.me",
+        ));
+        links.append(&gtk4::LinkButton::with_label(
+            "https://www.gnu.org/licenses/gpl-3.0.html",
+            "GPL-3.0-or-later",
+        ));
+
+        let copyright = gtk4::Label::new(Some("Copyright \u{a9} 2026 Ivan Cherniy"));
+        copyright.add_css_class("dim-label");
+
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        column.set_margin_top(20);
+        column.set_margin_bottom(20);
+        column.set_margin_start(32);
+        column.set_margin_end(32);
+        column.set_halign(gtk4::Align::Center);
+        for child in [
+            logo.upcast_ref::<gtk4::Widget>(),
+            name.upcast_ref(),
+            version.upcast_ref(),
+            description.upcast_ref(),
+            links.upcast_ref(),
+            copyright.upcast_ref(),
+        ] {
+            column.append(child);
+        }
+
+        let window = gtk4::Window::builder()
+            .transient_for(&self.window)
+            .modal(true)
+            .title(i18n::text(
+                "About Korvus Terminal",
+                "О программе Korvus Terminal",
+            ))
+            .resizable(false)
+            .child(&column)
+            .build();
+        modal::style_window(&window, false);
+        modal::install_escape(&window);
+        window.present();
+    }
+
+    /// Asks for `refresh` once GTK is done with whatever layout pass is running now. The area's
+    /// `resize` signal fires from inside the window's own size-allocate, and moving or resizing
+    /// a row then (`refresh` → `Chrome::set_rows`) touches a sibling widget before it has an
+    /// allocation of its own; GTK skips drawing it for that frame, which is the row blinking out
+    /// during a drag. Running from the next idle turn is still before the frame is painted, so
+    /// nothing visible is lost, and many resize signals in one drag coalesce into one rebuild.
+    fn request_refresh(&self) {
+        if self.refresh_pending.replace(true) {
+            return;
+        }
+        let ui = self.this.clone();
+        glib::idle_add_local_once(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.refresh_pending.set(false);
+                ui.refresh();
+            }
+        });
+    }
+
+    /// Redraws the tab strip and the titles from the current tab list.
+    fn refresh(&self) {
+        // Every change of panes, tabs and sessions ends here, so recordings follow them.
+        self.sync_recording();
+        let (title, placements) = {
+            let mut t = self.terminal.borrow_mut();
+            // The rows are laid out from the area's size as GTK has it now, which may be newer
+            // than the size the terminal last saw.
+            let (width, height) = (self.area.width(), self.area.height());
+            if width > 0 && height > 0 {
+                t.viewport = [width as f32 * t.scale, height as f32 * t.scale];
+            }
+            let areas: Vec<Vec<u64>> = t
+                .all_group_tabs()
+                .iter()
+                .map(|(_, _, tabs)| tabs.iter().map(|tab| tab.id).collect())
+                .collect();
+            t.tab_stacks.prune(&areas);
+            let selected: Vec<u64> = t
+                .groups
+                .iter()
+                .filter_map(|group| {
+                    t.tabs_of(group.id)
+                        .and_then(|(tabs, active)| tabs.get(active))
+                        .map(|tab| tab.id)
+                })
+                .collect();
+            for id in selected {
+                t.tab_stacks.activate(id);
+            }
+            fit_grid(&mut t);
+            let t = &*t;
+            let scale = t.scale;
+            let title = t.window_title();
+            let placements: Vec<chrome::RowPlacement> = t
+                .group_areas()
+                .into_iter()
+                .flat_map(|area| {
+                    let Some((tabs, active)) = t.tabs_of(area.id) else {
+                        return Vec::new();
+                    };
+                    let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+                    let active_stack = tabs
+                        .get(active)
+                        .and_then(|tab| t.tab_stacks.stack_of(tab.id));
+                    let top = t.tab_stacks.top_row(&ids);
+                    let make_row = |entries: Vec<(usize, Option<u64>)>, level: Option<u64>| {
+                        let visual_active = entries
+                            .iter()
+                            .position(|(index, stack)| {
+                                *index == active || (stack.is_some() && *stack == active_stack)
+                            })
+                            .unwrap_or(usize::MAX);
+                        chrome::RowPlacement {
+                            session: t.current_id(),
+                            group: area.id,
+                            focused: area.id == t.focus,
+                            titles: entries
+                                .iter()
+                                .map(|(index, stack)| {
+                                    stack.and_then(|id| t.tab_stacks.get(id)).map_or_else(
+                                        || tabs[*index].display_title(&t.tab_names),
+                                        |stack| stack.name.clone(),
+                                    )
+                                })
+                                .collect(),
+                            accents: entries
+                                .iter()
+                                .map(|(index, stack)| {
+                                    stack.and_then(|id| t.tab_stacks.get(id)).map_or_else(
+                                        || tabs[*index].accent.clone(),
+                                        |stack| Some(stack.color.clone()),
+                                    )
+                                })
+                                .collect(),
+                            indices: entries.iter().map(|(index, _)| *index).collect(),
+                            boundaries: entries
+                                .iter()
+                                .enumerate()
+                                .map(|(visual, (index, stack))| {
+                                    let first_member = |index: usize, stack: Option<u64>| {
+                                        stack
+                                            .and_then(|id| t.tab_stacks.get(id))
+                                            .and_then(|stack| {
+                                                tabs.iter()
+                                                    .position(|tab| stack.members.contains(&tab.id))
+                                            })
+                                            .unwrap_or(index)
+                                    };
+                                    let before = first_member(*index, *stack);
+                                    let after = if level.is_some() {
+                                        index + 1
+                                    } else {
+                                        entries
+                                            .get(visual + 1)
+                                            .map_or(tabs.len(), |(index, stack)| {
+                                                first_member(*index, *stack)
+                                            })
+                                    };
+                                    (before, after)
+                                })
+                                .collect(),
+                            stacks: entries.iter().map(|(_, stack)| *stack).collect(),
+                            counts: entries
+                                .iter()
+                                .map(|(_, stack)| {
+                                    stack
+                                        .and_then(|id| t.tab_stacks.get(id))
+                                        .map_or(1, |stack| stack.members.len())
+                                })
+                                .collect(),
+                            level,
+                            active: visual_active,
+                            x: f64::from(area.area.x / scale),
+                            y: f64::from(area.area.y / scale)
+                                + if level.is_some() {
+                                    f64::from(chrome::tab_row_height(scale))
+                                } else {
+                                    0.0
+                                },
+                            width: f64::from(area.area.w / scale),
+                            height: f64::from(chrome::tab_row_height(scale)),
+                        }
+                    };
+                    let mut rows = vec![make_row(top, None)];
+                    if let Some(id) = active_stack {
+                        let members = ids
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, tab)| t.tab_stacks.stack_of(**tab) == Some(id))
+                            .map(|(index, _)| (index, None))
+                            .collect();
+                        rows.push(make_row(members, Some(id)));
+                    }
+                    rows
+                })
+                .collect();
+            (title, placements)
+        };
+        self.window.set_title(Some(&title));
+        self.chrome.set_terminal_title(&title);
+        self.sync_ended_bar();
+        let actions = chrome::TabActions {
+            rename_stack: {
+                let ui = self.this.clone();
+                Rc::new(move |group, id, name: String| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.update_stack(group, id, Some(name), None);
+                    }
+                })
+            },
+            color_stack: {
+                let ui = self.this.clone();
+                Rc::new(move |group, id, color: String| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.update_stack(group, id, None, Some(color));
+                    }
+                })
+            },
+            ungroup_stack: {
+                let ui = self.this.clone();
+                Rc::new(move |group, id| {
+                    if let Some(ui) = ui.upgrade() {
+                        {
+                            let mut t = ui.terminal.borrow_mut();
+                            if t.stack_in_group(group, id) {
+                                t.tab_stacks.dissolve(id);
+                            }
+                            fit_grid(&mut t);
+                        }
+                        ui.refresh();
+                    }
+                })
+            },
+            detach: {
+                let ui = self.this.clone();
+                Rc::new(move |group, index| {
+                    if let Some(ui) = ui.upgrade() {
+                        {
+                            let mut t = ui.terminal.borrow_mut();
+                            if let Some(id) = t
+                                .tabs_ref(group)
+                                .and_then(|tabs| tabs.get(index))
+                                .map(|tab| tab.id)
+                            {
+                                t.tab_stacks.detach(id);
+                            }
+                            fit_grid(&mut t);
+                        }
+                        ui.refresh();
+                    }
+                })
+            },
+            double_click_empty_new_tab: self
+                .terminal
+                .borrow()
+                .settings
+                .double_click_empty_tab_bar_new_tab,
+            middle_click_tab_close: self.terminal.borrow().settings.middle_click_tab_close,
+            select: {
+                let ui = self.this.clone();
+                Rc::new(move |group, index| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.select_tab(group, index);
+                    }
+                })
+            },
+            close: {
+                let ui = self.this.clone();
+                Rc::new(move |group, index| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.close_tab(group, index);
+                    }
+                })
+            },
+            rename: {
+                let ui = self.this.clone();
+                Rc::new(move |group, index, name: String| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.rename_tab(group, index, &name);
+                    }
+                })
+            },
+            drop: {
+                let ui = self.this.clone();
+                // Rows stay mounted during a drag. A child can exit and change their indices meanwhile.
+                let (workspace, snapshot, stacks) = {
+                    let t = self.terminal.borrow();
+                    (
+                        t.current_id(),
+                        t.groups
+                            .iter()
+                            .filter_map(|group| {
+                                t.tabs_ref(group.id).map(|tabs| {
+                                    (group.id, tabs.iter().map(|tab| tab.id).collect::<Vec<_>>())
+                                })
+                            })
+                            .collect::<HashMap<_, _>>(),
+                        t.tab_stacks.stacks.clone(),
+                    )
+                };
+                Rc::new(move |group, index, drop| {
+                    if let Some(ui) = ui.upgrade() {
+                        let unchanged = {
+                            let t = ui.terminal.borrow();
+                            t.current_id() == workspace
+                                && t.tab_stacks.stacks == stacks
+                                && t.groups.len() == snapshot.len()
+                                && snapshot.iter().all(|(group, ids)| {
+                                    t.tabs_ref(*group).is_some_and(|tabs| {
+                                        tabs.iter().map(|tab| tab.id).eq(ids.iter().copied())
+                                    })
+                                })
+                        };
+                        if !unchanged {
+                            ui.terminal.borrow_mut().group_hint = None;
+                            ui.refresh();
+                            return;
+                        }
+                        ui.tab_dropped(group, index, drop);
+                    }
+                })
+            },
+            drag_over: {
+                let ui = self.this.clone();
+                Rc::new(move |group, index, x, y| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.drag_hint(group, index, x, y);
+                    }
+                })
+            },
+            focus: {
+                let ui = self.this.clone();
+                Rc::new(move |group| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.focus_quiet(group);
+                    }
+                })
+            },
+            new_tab: {
+                let ui = self.this.clone();
+                Rc::new(move |group, stack| {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.new_tab_in(group, stack);
+                    }
+                })
+            },
+            refresh: {
+                let ui = self.this.clone();
+                Rc::new(move || {
+                    if let Some(ui) = ui.upgrade() {
+                        ui.refresh();
+                    }
+                })
+            },
+        };
+        // Focus moves to the terminal before the rows are rebuilt. Rebuilding removes the focused
+        // button and GTK keeps a pointer to it, which later hangs the main loop. Interactive text
+        // fields and modal windows keep their focus.
+        self.restore_terminal_focus_if_allowed();
+        let (sessions, names, current) = {
+            let t = self.terminal.borrow();
+            (
+                t.workspaces.iter().map(|ws| ws.id).collect::<Vec<_>>(),
+                t.workspaces
+                    .iter()
+                    .map(|ws| t.session_names.get(&ws.id).cloned())
+                    .collect::<Vec<_>>(),
+                t.current_id(),
+            )
+        };
+        let select_session = {
+            let ui = self.this.clone();
+            Rc::new(move |id: usize| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.select_session(id);
+                }
+            }) as Rc<dyn Fn(usize)>
+        };
+        let new_session = {
+            let ui = self.this.clone();
+            Rc::new(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.new_session();
+                }
+            }) as Rc<dyn Fn()>
+        };
+        let rename_session = {
+            let ui = self.this.clone();
+            Rc::new(move |id: usize, name: String| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.rename_session(id, &name);
+                }
+            }) as Rc<dyn Fn(usize, String)>
+        };
+        let refresh_sessions = {
+            let ui = self.this.clone();
+            Rc::new(move || {
+                if let Some(ui) = ui.upgrade() {
+                    ui.refresh();
+                }
+            }) as Rc<dyn Fn()>
+        };
+        let close_session = {
+            let ui = self.this.clone();
+            Rc::new(move |id: usize| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.close_session(id);
+                }
+            }) as Rc<dyn Fn(usize)>
+        };
+        self.chrome.set_sessions(
+            &sessions,
+            &names,
+            current,
+            chrome::SessionActions {
+                select: select_session,
+                new: new_session,
+                rename: rename_session,
+                refresh: refresh_sessions,
+                close: close_session,
+            },
+        );
+        self.chrome.set_rows(placements, actions);
+        self.refresh_restored_tabs();
+        self.ai.focused_changed();
+        self.area.queue_render();
+    }
+
+    /// Moves to the next or previous tab, wrapping around.
+    fn step(&self, delta: isize) {
+        let next = {
+            let t = self.terminal.borrow();
+            let len = t.tabs.len() as isize;
+            (t.active as isize + delta).rem_euclid(len) as usize
+        };
+        let focus = self.terminal.borrow().focus;
+        self.select_tab(focus, next);
+    }
+
+    /// Opens a new shell in a tab after the existing ones and shows it.
+    fn new_tab(&self) {
+        self.new_tab_with(None, NewTab::default());
+    }
+
+    /// Opens recorded VT output as a read-only tab rendered by the regular terminal emulator.
+    pub(crate) fn open_recording(
+        &self,
+        title: String,
+        cast: recordings::ParsedCast,
+    ) -> Result<(), String> {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if t.tabs.len() >= MAX_TABS {
+                return Err(if i18n::is_russian() {
+                    format!("можно открыть не более {MAX_TABS} вкладок")
+                } else {
+                    format!("at most {MAX_TABS} tabs can be open")
+                });
+            }
+            let mut options = t.session_options.clone();
+            options.size = Some(cast.size);
+            let mut events = Vec::with_capacity(cast.events.len());
+            for event in &cast.events {
+                let action = match event.kind.as_str() {
+                    "o" => korterm_core::ReplayAction::Output(event.data.as_bytes().to_vec()),
+                    "r" => {
+                        let (columns, lines) = event.data.split_once('x').ok_or(i18n::text(
+                            "Invalid resize",
+                            "Некорректное изменение размера",
+                        ))?;
+                        korterm_core::ReplayAction::Resize(TermSize::new(
+                            columns.parse().map_err(|_| {
+                                i18n::text("Invalid resize columns", "Некорректное число столбцов")
+                            })?,
+                            lines.parse().map_err(|_| {
+                                i18n::text("Invalid resize lines", "Некорректное число строк")
+                            })?,
+                        ))
+                    }
+                    _ => continue,
+                };
+                events.push(korterm_core::ReplayEvent {
+                    at: Duration::try_from_secs_f64(event.time).map_err(|_| {
+                        i18n::text("Invalid event time", "Некорректное время события")
+                    })?,
+                    action,
+                });
+            }
+            let session = Session::replay_events(options, events).map_err(|err| {
+                format!(
+                    "{}: {err}",
+                    i18n::text(
+                        "could not start the recording player",
+                        "не удалось запустить проигрыватель записи"
+                    )
+                )
+            })?;
+            let id = t.next_tab_id;
+            t.next_tab_id = t.next_tab_id.saturating_add(1);
+            let mut tab = Tab::new(id, session, t.default_points);
+            tab.custom_title = Some(title);
+            tab.playback = true;
+            t.tabs.push(tab);
+            t.active = t.tabs.len() - 1;
+            fit_grid(&mut t);
+        }
+        self.refresh();
+        self.window.present();
+        Ok(())
+    }
+
+    /// Types the saved password of an ssh tab when ssh asks for it: once, and only if the tab
+    /// still holds one, ssh is in the foreground of the pane it was opened with, and the line at
+    /// the cursor is a prompt for a password. A password that was never asked for goes stale and
+    /// is dropped. The prompt for a host key (`yes/no`) is not a password prompt, and is left to
+    /// the user; so is a second prompt after a wrong password.
+    fn offer_saved_password(&self, ws: usize, group: usize, tab: usize, pane: usize) {
+        let mut t = self.terminal.borrow_mut();
+        let Some(tab) = t
+            .tabs_of_ws_mut(ws, group)
+            .and_then(|tabs| tabs.get_mut(tab))
+        else {
+            return;
+        };
+        if tab.playback {
+            return;
+        }
+        let Some(pending) = tab.password.as_ref() else {
+            return;
+        };
+        if pending.expired(Instant::now()) {
+            tab.password = None;
+            return;
+        }
+        // The text must be a prompt for this host's password, and the terminal must be set the way
+        // ssh sets it for one (echo off, a line at a time): text that only looks like a prompt,
+        // printed by the remote side into an interactive session, is not answered.
+        let ready = tab.pane(pane).is_some_and(|session| {
+            pending.fits(pane, &session.cursor_line_text())
+                && session.echo_off_line_input()
+                && session.ssh_destination().is_some()
+        });
+        if !ready {
+            return;
+        }
+        if let (Some(pending), Some(session)) = (tab.password.take(), tab.pane(pane)) {
+            session.write(pending.keystrokes().to_vec());
+        }
+    }
+
+    /// Lazily reads and types a key passphrase for one exact OpenSSH prompt. The descriptor is
+    /// consumed before the asynchronous keyring lookup, so a wrong passphrase is never retried.
+    fn offer_identity_passphrase(&self, ws: usize, group: usize, tab_index: usize, pane: usize) {
+        let pending = {
+            let mut terminal = self.terminal.borrow_mut();
+            if terminal.current_id() != ws
+                || terminal.focus != group
+                || terminal.active != tab_index
+            {
+                return;
+            }
+            let Some(tab) = terminal.tabs.get_mut(tab_index) else {
+                return;
+            };
+            if tab.playback {
+                return;
+            }
+            let Some(candidate) = tab.identity_passphrase.as_ref() else {
+                return;
+            };
+            if candidate.expired(Instant::now()) {
+                tab.identity_passphrase = None;
+                return;
+            }
+            let ready = tab.active_pane == pane
+                && tab.ssh_pinned
+                && tab.pane(pane).is_some_and(|session| {
+                    candidate.fits(pane, &session.cursor_line_text())
+                        && session.echo_off_line_input()
+                        && session.ssh_destination().is_some()
+                });
+            if !ready {
+                return;
+            }
+            let id = tab.id;
+            let session = tab.pane(pane).expect("ready pane exists");
+            let output_generation = session.output_generation();
+            let input_generation = session.input_generation();
+            (
+                id,
+                output_generation,
+                input_generation,
+                tab.identity_passphrase.take().expect("checked above"),
+            )
+        };
+
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let (tab_id, output_generation, input_generation, pending) = pending;
+            let secret =
+                match keyring::lookup_identity_passphrase(pending.host(), pending.identity_file())
+                    .await
+                {
+                    Ok(Some(secret)) => secret,
+                    Ok(None) => return,
+                    Err(err) => {
+                        eprintln!(
+                            "korterm: cannot read the SSH key passphrase of {}: {err}",
+                            pending.host()
+                        );
+                        return;
+                    }
+                };
+            if pending.expired(Instant::now()) {
+                return;
+            }
+            let mut terminal = ui.terminal.borrow_mut();
+            let active = terminal.active;
+            let Some(tab) = terminal.tabs.get_mut(active) else {
+                return;
+            };
+            if tab.playback || tab.id != tab_id || tab.active_pane != pane || !tab.ssh_pinned {
+                return;
+            }
+            let Some(session) = tab.pane(pane) else {
+                return;
+            };
+            if session.output_generation() != output_generation
+                || session.input_generation() != input_generation
+                || !pending.fits(pane, &session.cursor_line_text())
+                || !session.echo_off_line_input()
+                || session.ssh_destination().is_none()
+            {
+                return;
+            }
+            let mut bytes = zeroize::Zeroizing::new(secret.as_bytes().to_vec());
+            bytes.push(b'\r');
+            session.write_if_unchanged(
+                std::mem::take(&mut *bytes),
+                output_generation,
+                input_generation,
+            );
+        });
+    }
+
+    /// Opens a tab that connects to `host`.
+    ///
+    /// The tab is not given a name of its own: it shows `user@host` while ssh connects, and what
+    /// the remote shell calls itself afterwards, as any ssh tab does. `accent` is the colour of
+    /// the stripe that marks it as an ssh tab.
+    fn open_host(
+        &self,
+        host: &korterm_ssh::Host,
+        command: (String, Vec<String>),
+        accent: String,
+        password: Option<zeroize::Zeroizing<String>>,
+        identity_passphrase: Option<korterm_ssh::meta::IdentityPassphrase>,
+        resolved: Option<korterm_ssh::Resolved>,
+    ) {
+        // What ssh will really use, when it was asked; else what the host's entry says.
+        let user = resolved
+            .as_ref()
+            .and_then(|r| r.user.clone())
+            .or_else(|| host.user.clone())
+            .unwrap_or_else(tab_title::local_user);
+        let address = resolved
+            .as_ref()
+            .and_then(|r| r.host.clone())
+            .unwrap_or_else(|| host.host.clone());
+        let through_proxy = match &resolved {
+            Some(r) => r.through_proxy,
+            None => host.jump.is_some(),
+        };
+        self.new_tab_with(
+            Some(command),
+            NewTab {
+                ssh_group: host.group.clone(),
+                ssh_host: Some(host.clone()),
+                ssh_alias: Some(host.name.clone()),
+                accent: Some(accent),
+                ssh: Some(format!("{user}@{address}")),
+                // The tab starts with one pane, number 0: the password is for that one, and for
+                // the prompt of this account on this host.
+                password: password.map(|secret| {
+                    passwords::PendingPassword::new(secret, 0, &user, &address, through_proxy)
+                }),
+                identity_passphrase: identity_passphrase.map(|binding| {
+                    passwords::PendingIdentityPassphrase::new(&host.name, binding.identity_file, 0)
+                }),
+                ..NewTab::default()
+            },
+        );
+        self.area.grab_focus();
+    }
+
+    /// Like `new_tab`, but runs `command` instead of the default profile's shell, and gives the
+    /// tab what `extra` holds.
+    fn new_tab_with(&self, command: Option<(String, Vec<String>)>, extra: NewTab) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if t.tabs.len() >= MAX_TABS {
+                eprintln!("korterm: at most {MAX_TABS} tabs");
+                return;
+            }
+            let ids: Vec<_> = t.tabs.iter().map(|tab| tab.id).collect();
+            let Some(inherited_stack) = extra.target.resolve(&t.tab_stacks, &ids, t.active) else {
+                return;
+            };
+            let inherited_stack = if extra.ssh_alias.is_none() {
+                inherited_stack
+            } else {
+                None
+            };
+            let mut options = t.session_options.clone();
+            if command.is_some() {
+                options.shell = command;
+            }
+            match Session::spawn(options) {
+                Ok(session) => {
+                    let points = t.default_points;
+                    let id = t.next_tab_id;
+                    t.next_tab_id = t.next_tab_id.saturating_add(1);
+                    let mut tab = Tab::new(id, session, points);
+                    tab.custom_title = extra.title;
+                    tab.accent = extra.accent;
+                    tab.ssh_pinned = extra.ssh.is_some();
+                    tab.ssh = extra.ssh;
+                    tab.ssh_group = extra.ssh_group;
+                    tab.ssh_alias = extra.ssh_alias;
+                    tab.ssh_host = extra.ssh_host;
+                    tab.password = extra.password;
+                    tab.identity_passphrase = extra.identity_passphrase;
+                    t.tabs.push(tab);
+                    t.active = t.tabs.len() - 1;
+                    if let Some(stack) = inherited_stack {
+                        t.tab_stacks.add(stack, id);
+                    } else if t.settings.ssh_auto_group {
+                        t.autogroup_ssh(id);
+                    }
+                    fit_grid(&mut t);
+                }
+                Err(err) => {
+                    eprintln!("korterm: cannot open a tab: {err}");
+                    return;
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// The focused group, tab and pane, when that pane's program ended and it is kept open.
+    fn active_ended_pane(&self) -> Option<(usize, usize, usize)> {
+        let t = self.terminal.borrow();
+        let tab = t.tabs.get(t.active)?;
+        tab.panes
+            .iter()
+            .any(|p| p.id == tab.active_pane && p.exited.is_some())
+            .then_some((t.focus, t.active, tab.active_pane))
+    }
+
+    /// Closes the ended pane only, not the whole tab: a split tab may have a live pane beside it.
+    fn close_active_ended_pane(&self) {
+        if let Some((group, tab, pane)) = self.active_ended_pane() {
+            if !self.remove_pane(group, tab, pane) {
+                self.close_without_prompt();
+                return;
+            }
+            self.refresh();
+        }
+    }
+
+    fn reconnect_active_ended_pane(&self) {
+        if let Some((group, tab, pane)) = self.active_ended_pane() {
+            self.reconnect_exited_pane(group, tab, pane);
+        }
+    }
+
+    /// Fills the bar over the terminal. Its buttons never take keyboard focus from the terminal.
+    fn build_ended_bar(&self) {
+        chrome_theme::register(
+            ".ended-bar { background-color: #3b4252; border: 1px solid #4c566a; \
+             border-radius: 10px; padding: 6px 10px; } \
+             .ended-bar label, .ended-bar label:backdrop { color: #eceff4; } \
+             .ended-bar button, .ended-bar button:backdrop { background-image: none; \
+             border-image: none; box-shadow: none; background-color: #434c5e; color: #eceff4; \
+             border: 1px solid #4c566a; border-radius: 7px; min-height: 28px; min-width: 26px; \
+             padding: 4px 12px; } \
+             .ended-bar button:hover { background-color: #4c566a; border-color: #88c0d0; } \
+             .ended-bar button:active { background-color: #2e3440; border-color: #88c0d0; } \
+             .ended-bar button label, .ended-bar button label:backdrop { color: #eceff4; }",
+        );
+        let text = gtk4::Label::new(Some(i18n::text("Connection ended", "Соединение завершено")));
+        self.ended_bar.append(&text);
+        for (label, reconnect) in [
+            (i18n::text("Reconnect", "Подключиться снова"), true),
+            (i18n::text("Close tab", "Закрыть вкладку"), false),
+        ] {
+            let button = gtk4::Button::with_label(label);
+            button.set_focusable(false);
+            button.set_focus_on_click(false);
+            let weak = self.this.clone();
+            button.connect_clicked(move |_| {
+                if let Some(ui) = weak.upgrade() {
+                    if reconnect {
+                        ui.reconnect_active_ended_pane();
+                    } else {
+                        ui.close_active_ended_pane();
+                    }
+                    if !ui.quitting.get() {
+                        ui.area.grab_focus();
+                    }
+                }
+            });
+            self.ended_bar.append(&button);
+        }
+    }
+
+    /// Shows the bar while the focused pane has ended.
+    fn sync_ended_bar(&self) {
+        let show = self.active_ended_pane().is_some();
+        if self.ended_bar.is_visible() != show {
+            self.ended_bar.set_visible(show);
+        }
+    }
+
+    /// Does what a shortcut asks for.
+    fn perform(&self, action: shortcut::Action) {
+        use shortcut::Action;
+        match action {
+            Action::NewTab => self.new_tab(),
+            Action::CloseTab => {
+                let active = self.terminal.borrow().active;
+                self.close(active);
+            }
+            Action::NextTab => self.step(1),
+            Action::PreviousTab => self.step(-1),
+            Action::SplitSide => self.split(true),
+            Action::SplitStack => self.split(false),
+            Action::ClosePane => self.close_pane(),
+            Action::Copy => copy_selection_from_key(&self.area, &self.terminal.borrow()),
+            Action::Paste => paste(&self.area, Rc::clone(&self.terminal)),
+            Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
+                let mut t = self.terminal.borrow_mut();
+                let points = match action {
+                    Action::ZoomIn => focused_points(&t) + ZOOM_STEP_POINTS,
+                    Action::ZoomOut => focused_points(&t) - ZOOM_STEP_POINTS,
+                    _ => t.default_points,
+                };
+                set_font_points(&self.area, &mut t, points);
+            }
+            Action::ScrollPageUp => {
+                self.terminal.borrow().session().scroll(Scroll::PageUp);
+                self.area.queue_render();
+            }
+            Action::ScrollPageDown => {
+                self.terminal.borrow().session().scroll(Scroll::PageDown);
+                self.area.queue_render();
+            }
+            Action::NewWindow => self.new_window(),
+            Action::Find => self.toggle_find(),
+            Action::FindNext => self.find_step(true),
+            Action::FindPrevious => self.find_step(false),
+            Action::ToggleWindow => self.toggle_window(),
+            Action::ToggleHosts => self.toggle_hosts(),
+            Action::ToggleQuickBar => self.toggle_quick_bar(),
+            Action::ToggleAiPanel => self.toggle_ai(),
+            Action::QuickCommandsList => self.quick.open_list(),
+            Action::RecordTab => self.toggle_record_tab(),
+            Action::About => self.show_about(),
+        }
+    }
+
+    /// Whether the action has something to do now: the host list and the quick commands have
+    /// not, with their plugin off.
+    fn can_perform(&self, action: shortcut::Action) -> bool {
+        match action {
+            shortcut::Action::ToggleHosts => self.terminal.borrow().settings.ssh_manager,
+            shortcut::Action::ToggleQuickBar | shortcut::Action::QuickCommandsList => {
+                self.terminal.borrow().settings.quick_commands
+            }
+            shortcut::Action::RecordTab => self.terminal.borrow().settings.session_recording,
+            shortcut::Action::ToggleAiPanel => self.terminal.borrow().settings.ai_assistant,
+            _ => true,
+        }
+    }
+
+    /// Shows or hides the SSH host list, as its header button does; nothing when the SSH hosts
+    /// plugin is off. Hiding hands the keyboard back to the terminal.
+    fn toggle_hosts(&self) {
+        if !self.terminal.borrow().settings.ssh_manager {
+            return;
+        }
+        self.hosts.toggle();
+        if !self.hosts.widget.is_visible() {
+            self.area.grab_focus();
+        }
+    }
+
+    /// Shows or hides the AI panel; nothing when its plugin is off.
+    fn toggle_ai(&self) {
+        if !self.terminal.borrow().settings.ai_assistant {
+            return;
+        }
+        self.ai.toggle();
+    }
+
+    /// Makes the AI panel available or not.
+    fn show_ai(&self, on: bool) {
+        self.ai.set_enabled(on);
+        self.chrome.set_ai_button(on);
+        if let Some(action) = self
+            .window
+            .lookup_action("toggle-ai-panel")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(on);
+        }
+    }
+
+    /// Shows or hides the quick commands bar; nothing when its plugin is off. The keyboard stays
+    /// with the terminal.
+    fn toggle_quick_bar(&self) {
+        if !self.terminal.borrow().settings.quick_commands {
+            return;
+        }
+        self.quick.toggle();
+        self.restore_terminal_focus_if_allowed();
+    }
+
+    /// Makes the quick commands bar available or not, with its menu item.
+    fn show_quick_bar(&self, on: bool) {
+        self.quick.set_enabled(on);
+        self.chrome.set_quick_button(on);
+        if let Some(action) = self
+            .window
+            .lookup_action("toggle-quick-bar")
+            .and_downcast::<gio::SimpleAction>()
+        {
+            action.set_enabled(on);
+        }
+    }
+
+    /// Sends a quick command to the focused pane, after asking when the command wants that and
+    /// it is about to run.
+    fn send_quick(&self, command: &korterm_quick::Command, how: korterm_quick::Send) {
+        if self.terminal.borrow().session().is_replay() {
+            return;
+        }
+        let run = command.runs_as(how);
+        if command.confirm && run {
+            let text = command.text.clone();
+            self.ask(
+                &if i18n::is_russian() {
+                    format!("Выполнить «{}»?", command.name)
+                } else {
+                    format!("Run “{}”?", command.name)
+                },
+                &quick_dialogs::preview(&command.text, 10),
+                i18n::text("Run", "Выполнить"),
+                Rc::new(move |ui: &Ui| ui.write_quick(&text, run)),
+            );
+        } else {
+            self.write_quick(&command.text, run);
+        }
+    }
+
+    /// Types `text` into the focused pane as a paste (see `input::quick_bytes`), with Enter
+    /// after it when `run`.
+    fn write_quick(&self, text: &str, run: bool) {
+        {
+            let t = self.terminal.borrow();
+            let session = t.session();
+            if session.is_replay() {
+                return;
+            }
+            let bracketed =
+                session.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
+            if t.behavior.scroll_on_keystroke {
+                session.scroll(Scroll::Bottom);
+            }
+            session.write(input::quick_bytes(text, bracketed, run));
+        }
+        self.area.queue_render();
+        self.area.grab_focus();
+    }
+
+    /// Applies a changed settings value to the running window and remembers it. Returns the
+    /// reason when the settings cannot be applied, and then changes nothing.
+    fn apply_settings(&self, settings: Settings) -> Result<(), String> {
+        settings.validate().map_err(|err| err.to_string())?;
+        let themes = self.terminal.borrow().themes.clone();
+        let palette = settings
+            .resolved_palette(&themes)
+            .map_err(|err| err.to_string())?;
+        let font = settings.font.clone();
+        let command = settings.resolved_command();
+        let scrollback = settings.resolved_scrollback();
+
+        let font_changed = {
+            let t = self.terminal.borrow();
+            font != t.font
+        };
+        if font_changed {
+            // The new font must load before anything changes.
+            let scale = self.terminal.borrow().scale;
+            load_atlas(&font, font.size, scale).map_err(|err| err.to_string())?;
+        }
+
+        // Change the actual tray runtime only after all other fallible preparation succeeded.
+        self.tray_manager
+            .set_enabled(settings.tray_icon)
+            .map_err(|err| {
+                format!(
+                    "{}: {err}",
+                    i18n::text(
+                        "cannot update system tray",
+                        "не удалось обновить значок в области уведомлений"
+                    )
+                )
+            })?;
+
+        settings::apply_interface_scale(settings.interface_scale);
+        tabler_icons::set_interface_scale(settings.interface_scale);
+        // The tabs grow with the interface scale, and so do the buttons of the quick commands bar.
+        self.quick.sync_tab_height();
+
+        {
+            let mut t = self.terminal.borrow_mut();
+            if font_changed {
+                // Every pane takes the new default size, and the atlases are made again.
+                t.font = font.clone();
+                t.atlases.clear();
+                if let Some(renderer) = t.renderer.as_mut() {
+                    renderer.forget_atlases();
+                }
+                for tab in &mut t.tabs {
+                    for pane in &mut tab.panes {
+                        pane.points = font.size;
+                    }
+                }
+                for group in &mut t.groups {
+                    for tab in &mut group.tabs {
+                        for pane in &mut tab.panes {
+                            pane.points = font.size;
+                        }
+                    }
+                }
+                for ws in &mut t.workspaces {
+                    for tab in &mut ws.tabs {
+                        for pane in &mut tab.panes {
+                            pane.points = font.size;
+                        }
+                    }
+                    for group in &mut ws.groups {
+                        for tab in &mut group.tabs {
+                            for pane in &mut tab.panes {
+                                pane.points = font.size;
+                            }
+                        }
+                    }
+                }
+            }
+            t.behavior = Behavior::from_settings(&settings);
+            t.tab_names = tab_title::Names::new(&settings.tab_title);
+            t.bindings = shortcut::Bindings::from_settings(&settings.shortcuts);
+            t.palette = palette;
+            t.default_points = font.size;
+            t.session_options.shell = command;
+            t.session_options.working_directory = settings.working_directory.clone();
+            t.session_options.scrollback_lines = Some(scrollback);
+            t.session_options.word_chars = Some(settings.selection_word_chars.clone());
+            t.session_options.cursor_shape = cursor_shape_of(settings.cursor_style);
+            t.settings = settings;
+            fit_grid(&mut t);
+        }
+        {
+            let t = self.terminal.borrow();
+            follow_theme(&t.themes, &t.settings);
+        }
+        self.show_hosts_manager(self.terminal.borrow().settings.ssh_manager);
+        self.show_quick_bar(self.terminal.borrow().settings.quick_commands);
+        self.show_ai(self.terminal.borrow().settings.ai_assistant);
+        self.show_recording(self.terminal.borrow().settings.session_recording);
+        self.retry_recording();
+        self.refresh();
+        self.area.queue_render();
+        Ok(())
+    }
+
+    /// Makes the SSH host list available or not; turning it off also closes the panel.
+    fn show_hosts_manager(&self, on: bool) {
+        self.chrome.set_hosts_button(on);
+        if !on && self.hosts.widget.is_visible() {
+            self.hosts.hide();
+            self.area.grab_focus();
+        }
+    }
+
+    /// Makes session recording available or not: its header button. Turning it off ends every
+    /// recording, at the next refresh.
+    fn show_recording(&self, on: bool) {
+        self.chrome.set_record_button(on);
+    }
+
+    /// Switches recording of the focused tab and its panes on or off. Nothing while a recorded
+    /// session or everything covers the tab, as its menu item is then fixed on.
+    fn toggle_record_tab(&self) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            let covered = t.recorded_sessions.contains(&t.current_id())
+                || t.settings.record_always
+                || record::record_all();
+            if !t.settings.session_recording || covered {
+                return;
+            }
+            let active = t.active;
+            let tab = &mut t.tabs[active];
+            tab.record = !tab.record;
+        }
+        self.retry_recording();
+        self.refresh();
+    }
+
+    /// After the user changed what is recorded or how: recordings that failed are tried again,
+    /// and their errors are worth showing again.
+    fn retry_recording(&self) {
+        record::retry(&mut self.terminal.borrow_mut());
+        self.record_error.replace(None);
+    }
+
+    /// Switches recording of the session shown, every tab in it, on or off.
+    fn toggle_record_session(&self) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if !t.settings.session_recording {
+                return;
+            }
+            let id = t.current_id();
+            if !t.recorded_sessions.remove(&id) {
+                t.recorded_sessions.insert(id);
+            }
+        }
+        self.retry_recording();
+        self.refresh();
+    }
+
+    /// Switches recording of every pane of every window on or off.
+    fn toggle_record_all(&self) {
+        if !self.terminal.borrow().settings.session_recording {
+            return;
+        }
+        record::set_record_all(!record::record_all());
+        let windows: Vec<Rc<Ui>> = self
+            .windows
+            .upgrade()
+            .map(|windows| windows.borrow().clone())
+            .unwrap_or_default();
+        for ui in windows {
+            ui.retry_recording();
+            ui.refresh();
+        }
+    }
+
+    /// Starts and stops recordings to match what is switched on.
+    fn sync_recording(&self) {
+        let errors = record::sync(&mut self.terminal.borrow_mut());
+        self.show_record_errors(errors);
+        self.show_record_state();
+    }
+
+    /// Run often: ends the recordings korec gave up on, and keeps the record button in step
+    /// with the focused pane, which can change without a refresh.
+    fn poll_recording(&self) {
+        let errors = record::failures(&mut self.terminal.borrow_mut());
+        self.show_record_errors(errors);
+        self.show_record_state();
+    }
+
+    /// The checks of the record menu, and the mark on its button. A wider switch that is on
+    /// covers the narrower ones, which then show as on and cannot be changed.
+    fn show_record_state(&self) {
+        let (enabled, always, tab, session, recording) = {
+            let t = self.terminal.borrow();
+            let tab = &t.tabs[t.active];
+            (
+                t.settings.session_recording,
+                t.settings.record_always,
+                tab.record,
+                t.recorded_sessions.contains(&t.current_id()),
+                tab.panes
+                    .iter()
+                    .any(|pane| pane.id == tab.active_pane && pane.recorder.is_some()),
+            )
+        };
+        let all = enabled && (always || record::record_all());
+        let states = [
+            ("record-tab", tab || session || all, !session && !all),
+            ("record-session", session || all, !all),
+            ("record-all", all, !always),
+        ];
+        for (name, on, changeable) in states {
+            if let Some(action) = self
+                .window
+                .lookup_action(name)
+                .and_downcast::<gio::SimpleAction>()
+            {
+                action.set_enabled(enabled && changeable);
+                action.set_state(&on.to_variant());
+            }
+        }
+        self.chrome.set_recording(enabled && recording);
+    }
+
+    /// Tells the user why recording failed, once for each new reason. A window that is not shown
+    /// yet (a start to the tray) keeps it until it is.
+    fn show_record_errors(&self, errors: Vec<String>) {
+        if let Some(error) = errors.into_iter().next() {
+            self.record_error_pending.replace(Some(error));
+        }
+        if !self.window.is_visible() {
+            return;
+        }
+        let Some(error) = self.record_error_pending.take() else {
+            return;
+        };
+        if self.record_error.borrow().as_deref() == Some(error.as_str()) {
+            return;
+        }
+        self.record_error.replace(Some(error.clone()));
+        modal::alert(
+            Some(self.window.upcast_ref()),
+            i18n::text("Session recording failed", "Не удалось записать сеанс"),
+            &error,
+        );
+    }
+
+    /// Applies settings to every window, so a change in Preferences shows in all of them.
+    fn apply_settings_everywhere(&self, settings: Settings) -> Result<(), String> {
+        self.apply_settings(settings.clone())?;
+        let Some(windows) = self.windows.upgrade() else {
+            return Ok(());
+        };
+        let others: Vec<Rc<Ui>> = windows
+            .borrow()
+            .iter()
+            .filter(|ui| !std::ptr::eq(ui.as_ref(), self))
+            .cloned()
+            .collect();
+        for ui in others {
+            if let Err(err) = ui.apply_settings(settings.clone()) {
+                eprintln!("korterm: settings not applied to a window: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The theme with this name as this window has it. The old name "Nord" finds Kornord Dark.
+    pub(crate) fn theme_named(&self, name: &str) -> Option<korterm_render::Theme> {
+        korterm_render::Theme::find(&self.terminal.borrow().themes, name).cloned()
+    }
+
+    fn all_window_uis(&self) -> Vec<Rc<Ui>> {
+        let mut windows: Vec<Rc<Ui>> = self
+            .windows
+            .upgrade()
+            .map(|list| list.borrow().clone())
+            .unwrap_or_default();
+        if !windows.iter().any(|ui| std::ptr::eq(ui.as_ref(), self)) {
+            if let Some(me) = self.this.upgrade() {
+                windows.push(me);
+            }
+        }
+        windows
+    }
+
+    pub(crate) fn snapshot_themes_everywhere(&self) -> Vec<(usize, Vec<korterm_render::Theme>)> {
+        self.all_window_uis()
+            .into_iter()
+            .map(|ui| {
+                (
+                    ui.window.as_ptr() as usize,
+                    ui.terminal.borrow().themes.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn restore_themes_everywhere(
+        &self,
+        snapshot: Vec<(usize, Vec<korterm_render::Theme>)>,
+    ) {
+        let windows = self.all_window_uis();
+        for (ptr, themes) in snapshot {
+            if let Some(ui) = windows.iter().find(|ui| ui.window.as_ptr() as usize == ptr) {
+                ui.terminal.borrow_mut().themes = themes;
+            }
+        }
+    }
+
+    /// Inserts or updates themes in every open window without applying settings yet.
+    pub(crate) fn merge_themes_everywhere(&self, extra_themes: &[korterm_render::Theme]) {
+        if extra_themes.is_empty() {
+            return;
+        }
+        for ui in self.all_window_uis() {
+            let mut t = ui.terminal.borrow_mut();
+            for theme in extra_themes {
+                match t.themes.iter_mut().find(|slot| slot.name == theme.name) {
+                    Some(slot) => *slot = theme.clone(),
+                    None => t.themes.push(theme.clone()),
+                }
+            }
+        }
+    }
+
+    /// Puts `theme` in place of the theme of the same name, or adds it, in every window, then
+    /// applies the settings again so the profiles that use it redraw.
+    pub(crate) fn replace_theme_everywhere(
+        &self,
+        theme: korterm_render::Theme,
+    ) -> Result<(), String> {
+        let mut windows: Vec<Rc<Ui>> = self
+            .windows
+            .upgrade()
+            .map(|list| list.borrow().clone())
+            .unwrap_or_default();
+        if !windows.iter().any(|ui| std::ptr::eq(ui.as_ref(), self)) {
+            windows.push(
+                self.this
+                    .upgrade()
+                    .ok_or(i18n::text("window is closing", "окно закрывается"))?,
+            );
+        }
+        for ui in &windows {
+            let mut t = ui.terminal.borrow_mut();
+            match t.themes.iter_mut().find(|slot| slot.name == theme.name) {
+                Some(slot) => *slot = theme.clone(),
+                None => t.themes.push(theme.clone()),
+            }
+        }
+        let settings = self.terminal.borrow().settings.clone();
+        self.apply_settings_everywhere(settings)
+    }
+
+    /// Splits the focused pane. The new pane gets the focus.
+    fn split(&self, vertical: bool) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if t.tabs[t.active].playback {
+                return;
+            }
+            let session = match Session::spawn(t.session_options.clone()) {
+                Ok(session) => session,
+                Err(err) => {
+                    eprintln!("korterm: cannot split: {err}");
+                    return;
+                }
+            };
+            let points = t.default_points;
+            let active = t.active;
+            let tab = &mut t.tabs[active];
+            let id = tab.next_pane;
+            let focused = tab.active_pane;
+            if !tab.layout.split(focused, vertical, id) {
+                return;
+            }
+            tab.next_pane += 1;
+            tab.panes.push(Pane::new(id, session, points));
+            tab.active_pane = id;
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    /// Swaps the focused pane with its neighbour on `side`. The focus stays with the pane.
+    fn swap_pane(&self, side: layout::Side) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            let active = t.active;
+            let area = viewport_rect(&t);
+            let divider = t.behavior.divider_width;
+            let tab = &mut t.tabs[active];
+            let (panes, _) = tab.layout.layout(area, divider);
+            let Some(other) = layout::neighbor(&panes, tab.active_pane, side) else {
+                return;
+            };
+            let focused = tab.active_pane;
+            tab.layout.swap(focused, other);
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    /// Closes the focused pane. Closing the last pane of the last tab closes the window.
+    fn close_pane(&self) {
+        let (group, tab, pane) = {
+            let t = self.terminal.borrow();
+            (t.focus, t.active, t.tabs[t.active].active_pane)
+        };
+        if !self.remove_pane(group, tab, pane) {
+            self.window.close();
+            return;
+        }
+        self.refresh();
+    }
+
+    /// Kills the process of the focused pane and closes the pane, for a shell that hangs. A tab's
+    /// only pane is left alone: closing it is closing the tab, which has its own button.
+    fn kill_pane(&self) {
+        let (group, tab, pane) = {
+            let t = self.terminal.borrow();
+            let tab = &t.tabs[t.active];
+            if tab.panes.len() < 2 {
+                return;
+            }
+            tab.active().kill();
+            (t.focus, t.active, tab.active_pane)
+        };
+        if self.remove_pane(group, tab, pane) {
+            self.refresh();
+        }
+    }
+
+    /// Closes tab `index`. Closing the last tab closes the window.
+    fn close(&self, index: usize) {
+        if !self.remove_tab(index) {
+            self.window.close();
+            return;
+        }
+        self.refresh();
+    }
+
+    /// Removes one pane. When it was the tab's last pane, the tab goes too. Returns false when
+    /// no tab is left, and the window should close.
+    /// Opens a new tab in group `group`, which becomes the focused group.
+    fn new_tab_in(&self, group: usize, stack: Option<u64>) {
+        let target = tab_stacks::NewTabTarget::from_row(stack);
+        {
+            let mut t = self.terminal.borrow_mut();
+            let Some((tabs, active)) = t.tabs_of(group) else {
+                return;
+            };
+            let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+            if target.resolve(&t.tab_stacks, &ids, active).is_none() {
+                return;
+            }
+            t.focus_group(group);
+        }
+        self.new_tab_with(
+            None,
+            NewTab {
+                target,
+                ..NewTab::default()
+            },
+        );
+    }
+
+    /// Focuses group `group` without rebuilding the rows.
+    fn focus_quiet(&self, group: usize) {
+        self.terminal.borrow_mut().focus_group(group);
+        self.chrome.mark_focus(group);
+        self.refresh_window_title();
+        self.sync_ended_bar();
+        self.ai.focused_changed();
+        self.area.queue_render();
+    }
+
+    /// Shows which group has the focus, after a press in the terminal area.
+    fn refresh_rows(&self) {
+        let focus = self.terminal.borrow().focus;
+        self.chrome.mark_focus(focus);
+        self.refresh_window_title();
+        self.sync_ended_bar();
+        self.ai.focused_changed();
+    }
+
+    /// Focus changes update the title without rebuilding tab widgets during pointer gestures.
+    fn refresh_window_title(&self) {
+        let title = self.terminal.borrow().window_title();
+        if self.window.title().as_deref() != Some(title.as_str()) {
+            self.window.set_title(Some(&title));
+            self.chrome.set_terminal_title(&title);
+        }
+    }
+
+    /// Focuses group `group` and makes its tab `index` the active one.
+    fn select_tab(&self, group: usize, index: usize) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            t.focus_group(group);
+            if index < t.tabs_ref(group).map_or(0, Vec::len) {
+                t.set_active_of(group, index);
+            }
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    /// Closes tab `index` of `group`. A tab with several panes asks first, when the settings ask
+    /// before closing sessions.
+    fn close_tab(&self, group: usize, index: usize) {
+        let (panes, confirm) = {
+            let t = self.terminal.borrow();
+            let panes = t
+                .tabs_ref(group)
+                .and_then(|tabs| tabs.get(index))
+                .map_or(0, |tab| tab.panes.len());
+            (panes, t.settings.confirm_close)
+        };
+        if confirm && panes > 1 {
+            self.ask(
+                i18n::text("Close this tab?", "Закрыть эту вкладку?"),
+                &if i18n::is_russian() {
+                    let word = i18n::russian_plural(panes, "панель", "панели", "панелей");
+                    format!("В ней {panes} {word}; их оболочки будут закрыты.")
+                } else {
+                    format!("It has {panes} panes, and their shells will be closed.")
+                },
+                i18n::text("Close", "Закрыть"),
+                Rc::new(move |ui: &Ui| ui.close_tab_now(group, index)),
+            );
+            return;
+        }
+        self.close_tab_now(group, index);
+    }
+
+    fn close_tab_now(&self, group: usize, index: usize) {
+        if !self.remove_tab_of(group, index) {
+            self.window.close();
+            return;
+        }
+        self.refresh();
+    }
+
+    /// Closes session `id` with all its tabs, after asking when it holds more than one tab.
+    fn close_session(&self, id: usize) {
+        let (tabs, confirm, sessions) = {
+            let t = self.terminal.borrow();
+            let tabs: usize = t
+                .all_group_tabs()
+                .iter()
+                .filter(|(ws, _, _)| *ws == id)
+                .map(|(_, _, tabs)| tabs.len())
+                .sum();
+            (tabs, t.settings.confirm_close, t.workspaces.len())
+        };
+        // The only session is the window: closing it asks by the window's own rules.
+        if sessions < 2 {
+            self.window.close();
+            return;
+        }
+        if confirm && tabs > 1 {
+            self.ask(
+                i18n::text("Close this session?", "Закрыть этот сеанс?"),
+                &if i18n::is_russian() {
+                    let word = i18n::russian_plural(tabs, "вкладка", "вкладки", "вкладок");
+                    format!("В нём {tabs} {word}; их оболочки будут закрыты.")
+                } else {
+                    format!("It has {tabs} tabs, and their shells will be closed.")
+                },
+                i18n::text("Close", "Закрыть"),
+                Rc::new(move |ui: &Ui| ui.close_session_now(id)),
+            );
+            return;
+        }
+        self.close_session_now(id);
+    }
+
+    fn close_session_now(&self, id: usize) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if t.workspaces.len() < 2 || t.workspace_pos(id).is_none() {
+                return;
+            }
+            t.switch_workspace(id);
+            let mut doomed = std::mem::take(&mut t.tabs);
+            for group in &mut t.groups {
+                doomed.append(&mut group.tabs);
+            }
+            if t.session_names.remove(&id).is_some() {
+                save_session_names(&t.session_names);
+            }
+            t.drop_current_workspace();
+            fit_grid(&mut t);
+            // Dropping a session waits for its shell to exit, which must not block the UI.
+            std::thread::spawn(move || drop(doomed));
+        }
+        self.refresh();
+    }
+
+    /// Gives session `id` a name; an empty one removes it, so the session shows its number again.
+    fn rename_session(&self, id: usize, name: &str) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            let name = name.trim();
+            if name.is_empty() {
+                t.session_names.remove(&id);
+            } else {
+                t.session_names.insert(id, truncate_title(name));
+            }
+            save_session_names(&t.session_names);
+        }
+        self.refresh();
+    }
+
+    /// Gives tab `index` of `group` a name. An empty name goes back to the shell's title.
+    fn rename_tab(&self, group: usize, index: usize, name: &str) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            let name = name.trim();
+            if let Some(tab) = t.tabs_mut(group).and_then(|tabs| tabs.get_mut(index)) {
+                tab.custom_title = (!name.is_empty()).then(|| truncate_title(name));
+            }
+        }
+        self.refresh();
+    }
+
+    fn update_stack(&self, group: usize, id: u64, name: Option<String>, color: Option<String>) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            if !t.stack_in_group(group, id) {
+                return;
+            }
+            if let Some(stack) = t.tab_stacks.get_mut(id) {
+                if let Some(name) = name {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        stack.name = truncate_title(name);
+                    }
+                }
+                if let Some(color) = color {
+                    if color.len() == 7
+                        && color.starts_with('#')
+                        && color[1..].bytes().all(|c| c.is_ascii_hexdigit())
+                    {
+                        stack.color = color;
+                    }
+                }
+            }
+        }
+        self.refresh();
+    }
+
+    /// The group and edge of the terminal area at window position `(x, y)`, if the position is on
+    /// an edge of a group. The middle of a group is not an edge.
+    fn group_edge_at(&self, x: f64, y: f64) -> Option<(usize, layout::Side)> {
+        let point = self
+            .window
+            .compute_point(&self.area, &gtk4::graphene::Point::new(x as f32, y as f32))?;
+        let (w, h) = (f64::from(self.area.width()), f64::from(self.area.height()));
+        let (lx, ly) = (f64::from(point.x()), f64::from(point.y()));
+        if lx < 0.0 || ly < 0.0 || lx >= w || ly >= h {
+            return None;
+        }
+        let scale = self.terminal.borrow().scale;
+        let (px, py) = (point.x() * scale, point.y() * scale);
+        let t = self.terminal.borrow();
+        let area = t
+            .group_areas()
+            .into_iter()
+            .find(|area| area.area.contains(px, py))?;
+        Some((area.id, layout::side_at(area.area, px, py)?))
+    }
+
+    /// Shows where a dragged tab would start a new group, while it is over the area.
+    fn drag_hint(&self, group: usize, index: usize, x: f64, y: f64) {
+        let hint = self.group_edge_at(x, y).filter(|(target, _)| {
+            // The only tab of a group would only move onto its own edge: nothing to show.
+            let t = self.terminal.borrow();
+            *target != group || t.tabs_ref(group).map_or(0, Vec::len) > 1 || index > 0
+        });
+        let changed = {
+            let mut t = self.terminal.borrow_mut();
+            let changed = t.group_hint != hint;
+            t.group_hint = hint;
+            changed
+        };
+        if changed {
+            self.area.queue_render();
+        }
+    }
+
+    /// Puts a released tab where it was dropped: into a row, or at an edge of the area as a new
+    /// group. A drop anywhere else does nothing.
+    fn tab_dropped(&self, group: usize, index: usize, drop: chrome::Drop) {
+        let edge = match drop {
+            chrome::Drop::Window { x, y } => self.group_edge_at(x, y),
+            chrome::Drop::Row { .. }
+            | chrome::Drop::Stack { .. }
+            | chrome::Drop::ReorderStack { .. } => None,
+        };
+        {
+            let mut t = self.terminal.borrow_mut();
+            t.group_hint = None;
+            match drop {
+                chrome::Drop::ReorderStack {
+                    group: target,
+                    stack,
+                    index: boundary,
+                } => {
+                    t.reorder_stack(group, target, stack, boundary);
+                }
+                chrome::Drop::Row {
+                    group: target,
+                    index: position,
+                    stack,
+                } => {
+                    let id = t
+                        .tabs_ref(group)
+                        .and_then(|tabs| tabs.get(index))
+                        .map(|tab| tab.id);
+                    if stack.is_none_or(|id| t.stack_in_group(target, id)) {
+                        let moved = if target == group {
+                            let len = t.tabs_ref(group).map_or(0, Vec::len);
+                            if index < len {
+                                let at = position
+                                    .min(len)
+                                    .saturating_sub(usize::from(position > index))
+                                    .min(len - 1);
+                                t.reorder_tab(group, index, at);
+                                t.set_active_of(group, at);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            t.move_tab(group, index, target, position)
+                        };
+                        if moved {
+                            if let Some(id) = id {
+                                if let Some(stack) = stack {
+                                    t.tab_stacks.add(stack, id);
+                                } else {
+                                    t.tab_stacks.detach(id);
+                                }
+                            }
+                        }
+                    }
+                }
+                chrome::Drop::Stack {
+                    group: target,
+                    index: target_index,
+                } => {
+                    let source = t
+                        .tabs_ref(group)
+                        .and_then(|tabs| tabs.get(index))
+                        .map(|tab| tab.id);
+                    let destination = t
+                        .tabs_ref(target)
+                        .and_then(|tabs| tabs.get(target_index))
+                        .map(|tab| (tab.id, tab.display_title(&t.tab_names)));
+                    if let (Some(source), Some((destination, title))) = (source, destination) {
+                        if source != destination {
+                            let existing = t.tab_stacks.stack_of(destination);
+                            let moved = group == target
+                                || t.move_tab(group, index, target, target_index + 1);
+                            if moved {
+                                if let Some(stack) = existing {
+                                    t.tab_stacks.add(stack, source);
+                                } else {
+                                    t.tab_stacks.create(
+                                        vec![destination, source],
+                                        title,
+                                        "#88c0d0".into(),
+                                        None,
+                                    );
+                                }
+                                if let Some(at) = t
+                                    .tabs_ref(target)
+                                    .and_then(|tabs| tabs.iter().position(|tab| tab.id == source))
+                                {
+                                    t.set_active_of(target, at);
+                                }
+                                t.focus_group(target);
+                            }
+                        }
+                    }
+                }
+                chrome::Drop::Window { .. } => {
+                    if let Some((target, side)) = edge {
+                        t.split_tab(group, index, target, side);
+                    }
+                }
+            }
+            fit_grid(&mut t);
+        }
+        self.area.queue_render();
+        self.refresh();
+    }
+
+    /// Removes a pane of session `ws`. A background session is shown just for the removal.
+    fn remove_pane_of_session(&self, ws: usize, group: usize, tab: usize, pane: usize) -> bool {
+        let home = self.terminal.borrow().current_id();
+        if ws == home {
+            return self.remove_pane(group, tab, pane);
+        }
+        self.terminal.borrow_mut().switch_workspace(ws);
+        let open = self.remove_pane(group, tab, pane);
+        self.terminal.borrow_mut().switch_workspace(home);
+        open
+    }
+
+    /// Shows session `id`, with its own tab groups.
+    fn select_session(&self, id: usize) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            t.switch_workspace(id);
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    /// Starts a session with one tab, shown over the whole window.
+    fn new_session(&self) {
+        let workspace = {
+            let mut t = self.terminal.borrow_mut();
+            let session = match Session::spawn(t.session_options.clone()) {
+                Ok(session) => session,
+                Err(err) => {
+                    eprintln!("korterm: cannot start a session: {err}");
+                    return;
+                }
+            };
+            let tab_id = t.next_tab_id;
+            t.next_tab_id = t.next_tab_id.saturating_add(1);
+            Workspace {
+                id: t.next_workspace_id(),
+                tabs: vec![Tab::new(tab_id, session, t.default_points)],
+                active: 0,
+                groups: vec![TabGroup {
+                    id: 0,
+                    tabs: Vec::new(),
+                    active: 0,
+                }],
+                focus: 0,
+                arrangement: layout::Node::leaf(0),
+                next_group: 1,
+            }
+        };
+        let id = workspace.id;
+        {
+            let mut t = self.terminal.borrow_mut();
+            t.add_workspace(workspace);
+            t.switch_workspace(id);
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    /// Joins every tab group into one.
+    fn merge_groups(&self) {
+        {
+            let mut t = self.terminal.borrow_mut();
+            t.merge_groups();
+            fit_grid(&mut t);
+        }
+        self.refresh();
+    }
+
+    fn remove_pane(&self, group: usize, tab: usize, pane: usize) -> bool {
+        // A stale exit for a pane that is already gone changes nothing.
+        let (known, last_pane) = {
+            let mut t = self.terminal.borrow_mut();
+            match t.tabs_mut(group).and_then(|tabs| tabs.get(tab)) {
+                Some(tab_ref) => (
+                    tab_ref.panes.iter().any(|p| p.id == pane),
+                    tab_ref.panes.len() == 1,
+                ),
+                None => (false, false),
+            }
+        };
+        if !known {
+            return true;
+        }
+        if last_pane {
+            return self.remove_tab_of(group, tab);
+        }
+        let mut t = self.terminal.borrow_mut();
+        let removed = {
+            let Some(tab_ref) = t.tabs_mut(group).and_then(|tabs| tabs.get_mut(tab)) else {
+                return true;
+            };
+            let Some(position) = tab_ref.panes.iter().position(|p| p.id == pane) else {
+                return true;
+            };
+            let removed = tab_ref.panes.remove(position);
+            tab_ref.layout.remove(pane);
+            if tab_ref.active_pane == pane {
+                tab_ref.active_pane = tab_ref.layout.leaves()[0];
+            }
+            removed
+        };
+        // The panes left behind take the freed space.
+        fit_grid(&mut t);
+        // Dropping a session waits for its shell to exit, which must not block the UI.
+        std::thread::spawn(move || drop(removed));
+        true
+    }
+
+    /// Drops tab `index` of the visible group and keeps the active index valid. Returns false
+    /// when no tab is left, and the window should close.
+    fn remove_tab(&self, index: usize) -> bool {
+        let group = self.terminal.borrow().focus;
+        self.remove_tab_of(group, index)
+    }
+
+    fn remove_tab_of(&self, group: usize, index: usize) -> bool {
+        let mut t = self.terminal.borrow_mut();
+        let Some(tab) = t.take_tab(group, index) else {
+            // Nothing could be taken: an index past the end is ignored, the last tab is kept by
+            // the window closing, which the caller does on false.
+            return t.tabs_ref(group).is_some_and(|tabs| index >= tabs.len());
+        };
+        fit_grid(&mut t);
+        // Dropping a session waits for its shell to exit, which must not block the UI.
+        std::thread::spawn(move || drop(tab));
+        true
+    }
+}
+
+/// A tab group: a set of tabs with its own active tab. The focused group's tabs live in
+/// `Terminal::tabs` instead, and its entry here keeps only the id.
+#[derive(Default)]
+struct TabGroup {
+    id: usize,
+    tabs: Vec<Tab>,
+    active: usize,
+}
+
+/// The tabs of group `id` and their active index. The focused group's are passed in directly.
+fn group_tabs<'a>(
+    focus: usize,
+    focus_tabs: &'a Vec<Tab>,
+    focus_active: usize,
+    groups: &'a [TabGroup],
+    id: usize,
+) -> Option<(&'a Vec<Tab>, usize)> {
+    if id == focus {
+        return Some((focus_tabs, focus_active));
+    }
+    let group = groups.iter().find(|group| group.id == id)?;
+    Some((&group.tabs, group.active))
+}
+
+/// A group's area in device pixels: the whole area, and the part below its tab row where its
+/// panes are drawn.
+#[derive(Debug, Clone, Copy)]
+struct GroupArea {
+    id: usize,
+    area: layout::Rect,
+    panes: layout::Rect,
+}
+
+impl Terminal {
+    fn window_title(&self) -> String {
+        let tab = &self.tabs[self.active];
+        let fallback = tab.display_title(&self.tab_names);
+        let session = self.session();
+        // /proc reports the local SSH process directory, not the remote shell directory.
+        if let Some((pid, destination)) = session.ssh_process() {
+            return tab
+                .panes
+                .iter()
+                .find(|p| p.id == tab.active_pane)
+                .map_or(destination.clone(), |pane| {
+                    pane.ssh_window_title(pid, &destination)
+                });
+        }
+        let cwd = session.working_directory();
+        self.tab_names.window_title(cwd.as_deref(), &fallback)
+    }
+
+    fn group_pos(&self, id: usize) -> Option<usize> {
+        self.groups.iter().position(|group| group.id == id)
+    }
+
+    fn stack_in_group(&self, group: usize, stack: u64) -> bool {
+        self.tabs_ref(group).is_some_and(|tabs| {
+            tabs.iter()
+                .any(|tab| self.tab_stacks.stack_of(tab.id) == Some(stack))
+        })
+    }
+
+    fn reorder_stack(&mut self, source: usize, target: usize, stack: u64, boundary: usize) {
+        if source != target || !self.stack_in_group(source, stack) {
+            return;
+        }
+        let Some((tabs, active)) = self.tabs_of(source) else {
+            return;
+        };
+        let ids: Vec<_> = tabs.iter().map(|tab| tab.id).collect();
+        let Some(active_id) = ids.get(active).copied() else {
+            return;
+        };
+        let Some(stack) = self.tab_stacks.get(stack) else {
+            return;
+        };
+        let Some(order) = tab_stacks::relocation_plan(&ids, &stack.members, boundary) else {
+            return;
+        };
+        let new_active = order
+            .iter()
+            .position(|index| ids[*index] == active_id)
+            .unwrap();
+        let tabs = self.tabs_mut(source).unwrap();
+        let mut old: Vec<_> = std::mem::take(tabs).into_iter().map(Some).collect();
+        *tabs = order
+            .into_iter()
+            .map(|index| old[index].take().unwrap())
+            .collect();
+        // Do not activate the representative: retain the previous last_active metadata.
+        if source == self.focus {
+            self.active = new_active;
+        } else if let Some(position) = self.group_pos(source) {
+            self.groups[position].active = new_active;
+        }
+    }
+
+    fn autogroup_ssh(&mut self, id: u64) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return;
+        };
+        let Some(group) = tab
+            .ssh_group
+            .clone()
+            .filter(|group| !group.trim().is_empty())
+        else {
+            return;
+        };
+        let color = tab.accent.clone().unwrap_or_else(|| "#88c0d0".into());
+        let existing = self
+            .tab_stacks
+            .stacks
+            .iter()
+            .find(|stack| {
+                stack.ssh_group.as_ref() == Some(&group)
+                    && self.tabs.iter().any(|tab| stack.members.contains(&tab.id))
+            })
+            .map(|stack| stack.id);
+        if let Some(stack) = existing {
+            self.tab_stacks.add(stack, id);
+        } else {
+            let other = self
+                .tabs
+                .iter()
+                .find(|tab| {
+                    tab.id != id
+                        && tab.ssh_group.as_ref() == Some(&group)
+                        && self.tab_stacks.stack_of(tab.id).is_none()
+                })
+                .map(|tab| tab.id);
+            if let Some(other) = other {
+                self.tab_stacks
+                    .create(vec![other, id], group.clone(), color, Some(group));
+                self.tab_stacks.activate(id);
+            }
+        }
+    }
+
+    fn tabs_of(&self, id: usize) -> Option<(&Vec<Tab>, usize)> {
+        group_tabs(self.focus, &self.tabs, self.active, &self.groups, id)
+    }
+
+    fn tabs_ref(&self, id: usize) -> Option<&Vec<Tab>> {
+        self.tabs_of(id).map(|(tabs, _)| tabs)
+    }
+
+    fn tabs_mut(&mut self, id: usize) -> Option<&mut Vec<Tab>> {
+        if id == self.focus {
+            return Some(&mut self.tabs);
+        }
+        let pos = self.group_pos(id)?;
+        Some(&mut self.groups[pos].tabs)
+    }
+
+    fn set_active_of(&mut self, id: usize, index: usize) {
+        if let Some(tab) = self
+            .tabs_ref(id)
+            .and_then(|tabs| tabs.get(index))
+            .map(|tab| tab.id)
+        {
+            self.tab_stacks.activate(tab);
+        }
+        if id == self.focus {
+            self.active = index;
+        } else if let Some(pos) = self.group_pos(id) {
+            self.groups[pos].active = index;
+        }
+    }
+
+    /// Takes the tabs and active index of the group at `pos` out, leaving its id in place.
+    fn swap_out_group(&mut self, pos: usize) -> (Vec<Tab>, usize) {
+        let group = &mut self.groups[pos];
+        (std::mem::take(&mut group.tabs), group.active)
+    }
+
+    /// Makes group `id` the focused one: its tabs become the visible ones.
+    fn focus_group(&mut self, id: usize) {
+        if id == self.focus || self.group_pos(id).is_none() {
+            return;
+        }
+        let old = self.focus;
+        if let Some(pos) = self.group_pos(old) {
+            self.groups[pos].tabs = std::mem::take(&mut self.tabs);
+            self.groups[pos].active = self.active;
+        }
+        if let Some(pos) = self.group_pos(id) {
+            let (tabs, active) = self.swap_out_group(pos);
+            self.tabs = tabs;
+            self.active = active;
+        }
+        self.focus = id;
+    }
+
+    /// Pane areas of every group, in device pixels.
+    fn group_areas(&self) -> Vec<GroupArea> {
+        let full = layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: self.viewport[0],
+            h: self.viewport[1],
+        };
+        let row_height = chrome::tab_row_height(self.scale);
+        let row = ((row_height + ROW_GAP) * self.scale).round();
+        let (leaves, _) = self.arrangement.layout(full, self.behavior.divider_width);
+        leaves
+            .into_iter()
+            .map(|(id, area)| {
+                let extra = self
+                    .tabs_of(id)
+                    .and_then(|(tabs, active)| tabs.get(active))
+                    .and_then(|tab| self.tab_stacks.stack_of(tab.id))
+                    .map_or(0.0, |_| row_height * self.scale);
+                let row = row + extra;
+                GroupArea {
+                    id,
+                    area,
+                    panes: layout::Rect {
+                        x: area.x,
+                        y: area.y + row,
+                        w: area.w,
+                        h: (area.h - row).max(0.0),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// The pane area of the focused group, where its panes are laid out.
+    fn focus_panes(&self) -> layout::Rect {
+        self.group_areas()
+            .into_iter()
+            .find(|group| group.id == self.focus)
+            .map_or(
+                layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.viewport[0],
+                    h: self.viewport[1],
+                },
+                |group| group.panes,
+            )
+    }
+
+    /// The group whose pane area holds the device-pixel point `(x, y)`.
+    fn group_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.group_areas()
+            .into_iter()
+            .find(|group| group.panes.contains(x, y))
+            .map(|group| group.id)
+    }
+
+    /// Takes tab `index` out of group `id`. A group left without tabs goes too, as long as the
+    /// window keeps another group. Returns `None` for the last tab of the window: it closes then.
+    fn take_tab(&mut self, id: usize, index: usize) -> Option<Tab> {
+        let len = self.tabs_ref(id)?.len();
+        if index >= len {
+            return None;
+        }
+        if len == 1 {
+            if self.arrangement.leaves().len() == 1 {
+                if self.workspaces.len() > 1 {
+                    let tab = self.tabs.remove(0);
+                    self.drop_current_workspace();
+                    return Some(tab);
+                }
+                return None;
+            }
+            let tab = self.tabs_mut(id)?.remove(0);
+            self.remove_group(id);
+            return Some(tab);
+        }
+        let tab = self.tabs_mut(id)?.remove(index);
+        let active = self.tabs_of(id).map_or(0, |(_, active)| active);
+        let new_active = if active >= len - 1 {
+            len - 2
+        } else if index < active {
+            active - 1
+        } else {
+            active
+        };
+        self.set_active_of(id, new_active);
+        Some(tab)
+    }
+
+    /// Removes group `id`, which has no tabs left, from the arrangement. If it was the focused
+    /// group, another one takes the focus.
+    fn remove_group(&mut self, id: usize) {
+        let was_focus = id == self.focus;
+        self.arrangement.remove(id);
+        if let Some(pos) = self.group_pos(id) {
+            self.groups.remove(pos);
+        }
+        if was_focus {
+            let next = self.arrangement.leaves()[0];
+            self.focus = usize::MAX;
+            if let Some(pos) = self.group_pos(next) {
+                let (tabs, active) = self.swap_out_group(pos);
+                self.tabs = tabs;
+                self.active = active;
+            }
+            self.focus = next;
+        }
+    }
+
+    /// Moves tab `index` of group `from` into group `to`, at `position` among its tabs.
+    fn move_tab(&mut self, from: usize, index: usize, to: usize, position: usize) -> bool {
+        if from == to || self.group_pos(to).is_none() {
+            return false;
+        }
+        let Some(tab) = self.take_tab(from, index) else {
+            return false;
+        };
+        self.tab_stacks.detach(tab.id);
+        let Some(tabs) = self.tabs_mut(to) else {
+            return false;
+        };
+        let at = position.min(tabs.len());
+        tabs.insert(at, tab);
+        self.set_active_of(to, at);
+        true
+    }
+
+    /// Moves tab `from` to position `to` within group `id`, and makes it the active tab.
+    fn reorder_tab(&mut self, id: usize, from: usize, to: usize) {
+        let Some(tabs) = self.tabs_mut(id) else {
+            return;
+        };
+        if from >= tabs.len() || to >= tabs.len() || from == to {
+            return;
+        }
+        let tab = tabs.remove(from);
+        tabs.insert(to, tab);
+        self.set_active_of(id, to);
+    }
+
+    /// Puts tab `index` of group `from` into a new group beside group `target`, on `side`, and
+    /// focuses the new group. The new group is inserted first, so it takes the part of the target
+    /// the drop hint showed; then the source group is removed if it has no tabs left.
+    fn split_tab(&mut self, from: usize, index: usize, target: usize, side: layout::Side) -> bool {
+        if self.group_pos(target).is_none() {
+            return false;
+        }
+        let len = self.tabs_ref(from).map_or(0, Vec::len);
+        if index >= len || (from == target && len == 1) {
+            return false;
+        }
+        let Some(tab) = self.detach_tab(from, index) else {
+            return false;
+        };
+        self.tab_stacks.detach(tab.id);
+        let id = self.next_group;
+        self.next_group += 1;
+        self.groups.push(TabGroup {
+            id,
+            tabs: vec![tab],
+            active: 0,
+        });
+        self.arrangement.graft(target, side, layout::Node::Leaf(id));
+        if self.tabs_ref(from).is_some_and(Vec::is_empty) {
+            self.remove_group(from);
+        }
+        self.focus_group(id);
+        true
+    }
+
+    /// Takes tab `index` out of group `id`, leaving the group in place even when it is empty.
+    fn detach_tab(&mut self, id: usize, index: usize) -> Option<Tab> {
+        let len = self.tabs_ref(id)?.len();
+        if index >= len {
+            return None;
+        }
+        let tab = self.tabs_mut(id)?.remove(index);
+        let active = self.tabs_of(id).map_or(0, |(_, active)| active);
+        let new_active = if active >= len - 1 {
+            len.saturating_sub(2)
+        } else if index < active {
+            active - 1
+        } else {
+            active
+        };
+        self.set_active_of(id, new_active);
+        Some(tab)
+    }
+
+    /// Joins every group into the focused one.
+    fn merge_groups(&mut self) {
+        if self.arrangement.leaves().len() < 2 {
+            return;
+        }
+        let focus = self.focus;
+        let mut others = Vec::new();
+        let mut kept = Vec::new();
+        for group in self.groups.drain(..) {
+            if group.id == focus {
+                kept.push(group);
+            } else {
+                others.push(group);
+            }
+        }
+        self.groups = kept;
+        for group in others {
+            self.tabs.extend(group.tabs);
+        }
+        self.arrangement = layout::Node::leaf(focus);
+    }
+}
+
+/// A session: one arrangement of tab groups over the whole window, with its own tabs. The
+/// current session's state lives in `Terminal`'s fields; the others are kept here.
+struct Workspace {
+    id: usize,
+    tabs: Vec<Tab>,
+    active: usize,
+    groups: Vec<TabGroup>,
+    focus: usize,
+    arrangement: layout::Node,
+    next_group: usize,
+}
+
+impl Workspace {
+    /// A slot with only an id, which stands for the current session while it is shown.
+    fn slot(id: usize) -> Self {
+        Self {
+            id,
+            tabs: Vec::new(),
+            active: 0,
+            groups: Vec::new(),
+            focus: 0,
+            arrangement: layout::Node::leaf(0),
+            next_group: 1,
+        }
+    }
+}
+
+impl Terminal {
+    fn workspace_pos(&self, id: usize) -> Option<usize> {
+        self.workspaces.iter().position(|ws| ws.id == id)
+    }
+
+    /// Id of the session shown.
+    fn current_id(&self) -> usize {
+        self.workspaces[self.current].id
+    }
+
+    /// Shows session `id`. The session shown is kept as it is.
+    fn switch_workspace(&mut self, id: usize) {
+        let Some(pos) = self.workspace_pos(id) else {
+            return;
+        };
+        if pos == self.current {
+            return;
+        }
+        let current_id = self.current_id();
+        let stored = Workspace {
+            id: current_id,
+            tabs: std::mem::take(&mut self.tabs),
+            active: self.active,
+            groups: std::mem::take(&mut self.groups),
+            focus: self.focus,
+            arrangement: std::mem::replace(&mut self.arrangement, layout::Node::leaf(0)),
+            next_group: self.next_group,
+        };
+        self.workspaces[self.current] = stored;
+        let next = std::mem::replace(&mut self.workspaces[pos], Workspace::slot(id));
+        self.tabs = next.tabs;
+        self.active = next.active;
+        self.groups = next.groups;
+        self.focus = next.focus;
+        self.arrangement = next.arrangement;
+        self.next_group = next.next_group;
+        self.current = pos;
+    }
+
+    /// Adds a session, made of `workspace`, after the existing ones.
+    fn add_workspace(&mut self, workspace: Workspace) {
+        self.workspaces.push(workspace);
+    }
+
+    /// The id a new session takes: one higher than every session's.
+    fn next_workspace_id(&self) -> usize {
+        self.workspaces
+            .iter()
+            .map(|ws| ws.id)
+            .max()
+            .map_or(0, |id| id + 1)
+    }
+
+    /// Ends the session shown, whose last tab has gone, and shows a neighbour.
+    fn drop_current_workspace(&mut self) {
+        let removed = self.current;
+        let gone = self.workspaces.remove(removed);
+        // A later session can take the same id; it starts unrecorded.
+        self.recorded_sessions.remove(&gone.id);
+        if self.session_names.remove(&gone.id).is_some() {
+            save_session_names(&self.session_names);
+        }
+        let next = removed.min(self.workspaces.len() - 1);
+        let id = self.workspaces[next].id;
+        let target = std::mem::replace(&mut self.workspaces[next], Workspace::slot(id));
+        self.tabs = target.tabs;
+        self.active = target.active;
+        self.groups = target.groups;
+        self.focus = target.focus;
+        self.arrangement = target.arrangement;
+        self.next_group = target.next_group;
+        self.current = next;
+    }
+
+    /// The tabs of group `group` in session `ws`, shown or not.
+    fn tabs_of_ws(&self, ws: usize, group: usize) -> Option<&Vec<Tab>> {
+        let pos = self.workspace_pos(ws)?;
+        if pos == self.current {
+            return self.tabs_ref(group);
+        }
+        let stored = &self.workspaces[pos];
+        group_tabs(
+            stored.focus,
+            &stored.tabs,
+            stored.active,
+            &stored.groups,
+            group,
+        )
+        .map(|(tabs, _)| tabs)
+    }
+
+    fn tabs_of_ws_mut(&mut self, ws: usize, group: usize) -> Option<&mut Vec<Tab>> {
+        let pos = self.workspace_pos(ws)?;
+        if pos == self.current {
+            return self.tabs_mut(group);
+        }
+        let stored = &mut self.workspaces[pos];
+        if group == stored.focus {
+            return Some(&mut stored.tabs);
+        }
+        stored
+            .groups
+            .iter_mut()
+            .find(|g| g.id == group)
+            .map(|g| &mut g.tabs)
+    }
+
+    /// Every group of every session, with its tabs, for the event loop.
+    fn all_group_tabs(&self) -> Vec<(usize, usize, &Vec<Tab>)> {
+        let mut out = Vec::new();
+        for (pos, ws) in self.workspaces.iter().enumerate() {
+            if pos == self.current {
+                out.push((ws.id, self.focus, &self.tabs));
+                for group in self.groups.iter().filter(|g| g.id != self.focus) {
+                    out.push((ws.id, group.id, &group.tabs));
+                }
+            } else {
+                out.push((ws.id, ws.focus, &ws.tabs));
+                for group in ws.groups.iter().filter(|g| g.id != ws.focus) {
+                    out.push((ws.id, group.id, &group.tabs));
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Resizes the VT grid so it fits the viewport, leaving room for the padding.
+/// Key of the glyph atlas for a font size: sizes are kept to a tenth of a point.
+fn atlas_key(points: f32) -> u32 {
+    (points * 10.0).round() as u32
+}
+
+/// Makes sure the glyph atlas for `points` exists, so its cell metrics can be read and it can be
+/// drawn. Returns `false` when the font cannot be loaded at that size.
+fn ensure_atlas(t: &mut Terminal, points: f32) -> bool {
+    let key = atlas_key(points);
+    if t.atlases.contains_key(&key) {
+        return true;
+    }
+    match load_atlas(&t.font, points, t.scale) {
+        Ok(mut atlas) => {
+            atlas.pre_rasterize_common();
+            t.atlases.insert(key, atlas);
+            true
+        }
+        Err(err) => {
+            eprintln!("korterm: cannot load the font at {points} pt: {err}");
+            false
+        }
+    }
+}
+
+/// Cell metrics of the atlas for `points`, if it was made (see `ensure_atlas`).
+pub(crate) fn metrics_at(t: &Terminal, points: f32) -> Option<korterm_render::CellMetrics> {
+    t.atlases
+        .get(&atlas_key(points))
+        .map(|atlas| atlas.metrics())
+}
+
+/// Font size of pane `id` in the active tab.
+pub(crate) fn pane_points(t: &Terminal, id: usize) -> Option<f32> {
+    t.tabs[t.active]
+        .panes
+        .iter()
+        .find(|pane| pane.id == id)
+        .map(|pane| pane.points)
+}
+
+/// Font size of the focused pane, which is what zooming changes.
+fn focused_points(t: &Terminal) -> f32 {
+    let tab = &t.tabs[t.active];
+    tab.panes
+        .iter()
+        .find(|pane| pane.id == tab.active_pane)
+        .map_or(t.default_points, |pane| pane.points)
+}
+
+/// Sizes every pane's grid to its rectangle, using the metrics of its own font size.
+fn fit_grid(t: &mut Terminal) {
+    ensure_tab_atlases(t);
+    let t: &Terminal = t;
+    let pad = (t.behavior.padding * t.scale).round() * 2.0;
+    // The scrollbar floats over the right edge, shown only while the pointer is over the pane,
+    // so it takes no column from the grid: the text uses the whole width.
+    for group in t.group_areas() {
+        let Some(tabs) = t.tabs_ref(group.id) else {
+            continue;
+        };
+        for tab in tabs {
+            let (panes, _) = tab.layout.layout(group.panes, t.behavior.divider_width);
+            for (id, rect) in panes {
+                let Some(pane) = tab.panes.iter().find(|pane| pane.id == id) else {
+                    continue;
+                };
+                let Some(metrics) = metrics_at(t, pane.points) else {
+                    continue;
+                };
+                let cell = (
+                    metrics.width.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+                    metrics.height.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+                );
+                let (columns, lines) = grid_size(metrics, rect.w - pad, rect.h - pad);
+                if !pane.session.is_replay() {
+                    pane.session.resize(TermSize::new(columns, lines), cell);
+                }
+            }
+        }
+    }
+}
+
+/// The whole drawing area of the window, in device pixels.
+/// Always polls the active directory for the window title, and other tabs when their template
+/// needs it. None means polling is not due; Some(true) means tab labels also changed.
+fn poll_tab_directories(terminal: &RefCell<Terminal>) -> Option<bool> {
+    let mut guard = terminal.borrow_mut();
+    let t = &mut *guard;
+    if t.cwd_polled.elapsed() < CWD_POLL {
+        return None;
+    }
+    t.cwd_polled = Instant::now();
+    let uses_cwd = t.tab_names.uses_cwd();
+    let active = t.active;
+    let mut changed = false;
+    let now = Instant::now();
+    for (index, tab) in t.tabs.iter_mut().enumerate() {
+        // A restored SSH placeholder has no process to poll until Connect is pressed.
+        if tab.pending_ssh.is_some() {
+            continue;
+        }
+        // A saved password that was never asked for does not wait forever (nor for the next
+        // bit of output, which is when `offer_saved_password` looks).
+        if tab.password.as_ref().is_some_and(|p| p.expired(now)) {
+            tab.password = None;
+        }
+        let ssh = tab.pane(tab.active_pane).and_then(Session::ssh_destination);
+        if tab.ssh_pinned {
+            // The login it was opened with stays while ssh runs in the pane it was opened with
+            // (pane 0, which stays that pane when the tab is split); once that ssh is gone it is
+            // no longer true, and the tab is an ordinary one.
+            if tab.pane(0).and_then(Session::ssh_destination).is_none() {
+                tab.ssh_pinned = false;
+                tab.ssh = None;
+                changed = true;
+            }
+        } else if tab.ssh != ssh {
+            tab.ssh = ssh;
+            changed = true;
+        }
+        if !uses_cwd && index != active {
+            continue;
+        }
+        let cwd = tab
+            .pane(tab.active_pane)
+            .and_then(Session::working_directory);
+        if tab.cwd != cwd {
+            tab.cwd = cwd;
+            changed = true;
+        }
+    }
+    Some(changed)
+}
+
+fn viewport_rect(t: &Terminal) -> layout::Rect {
+    t.focus_panes()
+}
+
+/// The pane under a point in device pixels, with its rectangle.
+pub(crate) fn pane_at(t: &Terminal, x: f32, y: f32) -> Option<(usize, layout::Rect)> {
+    let tab = &t.tabs[t.active];
+    let (panes, _) = tab
+        .layout
+        .layout(viewport_rect(t), t.behavior.divider_width);
+    panes.into_iter().find(|(_, rect)| rect.contains(x, y))
+}
+
+/// Width of a pane's scrollbar strip and of its thumb, in pixels at 1x scale.
+const SCROLLBAR_STRIP: f32 = 12.0;
+/// Thumb width when idle, and the track and thumb width when hovered, at 1x scale.
+const SCROLLBAR_THIN: f32 = 4.0;
+const SCROLLBAR_WIDE: f32 = 8.0;
+const SCROLLBAR_MIN_THUMB: f32 = 24.0;
+
+/// A pane's scrollbar in device pixels: the strip along its right edge, the thumb inside it, and
+/// the numbers needed to turn a pointer position into a scroll position.
+#[derive(Clone, Copy)]
+pub(crate) struct Scrollbar {
+    pub strip: layout::Rect,
+    pub thumb: layout::Rect,
+    /// The scroll position: rows of history above the top of the screen.
+    pub offset: i32,
+    track_top: f32,
+    track_h: f32,
+    history: i32,
+}
+
+impl Scrollbar {
+    /// Converts window coordinates to pane-local coordinates for region rendering.
+    fn relative_to(mut self, pane: layout::Rect) -> Self {
+        self.strip.x -= pane.x;
+        self.strip.y -= pane.y;
+        self.thumb.x -= pane.x;
+        self.thumb.y -= pane.y;
+        self.track_top -= pane.y;
+        self
+    }
+
+    /// The scroll position for a thumb whose top edge is at device pixel `top`.
+    pub fn offset_for_top(&self, top: f32) -> i32 {
+        let usable = self.track_h - self.thumb.h;
+        if usable <= 0.0 || self.history <= 0 {
+            return self.offset;
+        }
+        let fraction = ((top - self.track_top) / usable).clamp(0.0, 1.0);
+        ((1.0 - fraction) * self.history as f32).round() as i32
+    }
+}
+
+/// The scrollbar of pane `id` in the active tab, or `None` when the pane has no scrollback.
+pub(crate) fn scrollbar_of(t: &Terminal, id: usize) -> Option<Scrollbar> {
+    scrollbar_in(t, t.focus, id)
+}
+
+/// The scrollbar of pane `id` of group `group`, or `None` when the pane has no scrollback.
+fn scrollbar_in(t: &Terminal, group: usize, id: usize) -> Option<Scrollbar> {
+    let (tabs, active) = t.tabs_of(group)?;
+    let tab = tabs.get(active)?;
+    let session = tab.pane(id)?;
+    let area = t
+        .group_areas()
+        .into_iter()
+        .find(|area| area.id == group)?
+        .panes;
+    let (panes, _) = tab.layout.layout(area, t.behavior.divider_width);
+    let rect = panes.into_iter().find(|(pane, _)| *pane == id)?.1;
+    let (history, offset, lines) = session.with_term(|term| {
+        (
+            term.grid().history_size() as i32,
+            term.grid().display_offset() as i32,
+            term.screen_lines() as f32,
+        )
+    });
+    if history <= 0 {
+        return None;
+    }
+    let scale = t.scale;
+    let strip_w = SCROLLBAR_STRIP * scale;
+    let strip = layout::Rect {
+        x: rect.x + rect.w - strip_w - SCROLLBAR_MARGIN * scale,
+        y: rect.y,
+        w: strip_w,
+        h: rect.h,
+    };
+    let inset = 4.0 * scale;
+    let track_top = rect.y + inset;
+    let track_h = (rect.h - 2.0 * inset).max(0.0);
+    let thumb_h = (track_h * lines / (history as f32 + lines))
+        .clamp((SCROLLBAR_MIN_THUMB * scale).min(track_h), track_h);
+    let thumb_w = SCROLLBAR_THIN * scale;
+    let top_fraction = (history - offset) as f32 / history as f32;
+    let thumb = layout::Rect {
+        x: strip.x + (strip_w - thumb_w) / 2.0,
+        y: track_top + (track_h - thumb_h) * top_fraction,
+        w: thumb_w,
+        h: thumb_h,
+    };
+    Some(Scrollbar {
+        strip,
+        thumb,
+        offset,
+        track_top,
+        track_h,
+        history,
+    })
+}
+
+/// The divider under a point in device pixels, with a few pixels of slack for the pointer.
+pub(crate) fn divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
+    const SLACK: f32 = 3.0;
+    let tab = &t.tabs[t.active];
+    let (_, dividers) = tab
+        .layout
+        .layout(viewport_rect(t), t.behavior.divider_width);
+    dividers.into_iter().find(|d| {
+        let r = d.rect;
+        x >= r.x - SLACK && x < r.x + r.w + SLACK && y >= r.y - SLACK && y < r.y + r.h + SLACK
+    })
+}
+
+/// Focuses the group under device-pixel point `(x, y)`, and the pane under it in that group.
+/// Returns true when the focused group or pane changed, so titles can follow it.
+pub(crate) fn focus_at(t: &mut Terminal, x: f32, y: f32) -> bool {
+    let Some(group) = t.group_at(x, y) else {
+        return false;
+    };
+    let mut changed = group != t.focus;
+    if changed {
+        t.focus_group(group);
+    }
+    let pane = {
+        let tab = &t.tabs[t.active];
+        let (panes, _) = tab
+            .layout
+            .layout(viewport_rect(t), t.behavior.divider_width);
+        panes
+            .into_iter()
+            .find(|(_, rect)| rect.contains(x, y))
+            .map(|(id, _)| id)
+    };
+    if let Some(id) = pane {
+        changed |= t.tabs[t.active].active_pane != id;
+        focus_pane(t, id);
+    }
+    changed
+}
+
+/// Whether the active tab is split into several panes.
+pub(crate) fn has_several_panes(t: &Terminal) -> bool {
+    t.tabs[t.active].panes.len() > 1
+}
+
+/// Whether the focused pane has another pane next to it on `side`.
+pub(crate) fn has_pane_beside(t: &Terminal, side: layout::Side) -> bool {
+    let tab = &t.tabs[t.active];
+    let (panes, _) = tab
+        .layout
+        .layout(viewport_rect(t), t.behavior.divider_width);
+    layout::neighbor(&panes, tab.active_pane, side).is_some()
+}
+
+/// Makes pane `id` the focused one of the active tab.
+pub(crate) fn focus_pane(t: &mut Terminal, id: usize) {
+    let tab = &mut t.tabs[t.active];
+    if tab.pane(id).is_some() {
+        tab.active_pane = id;
+    }
+}
+
+/// Moves the split `index` of the active tab to the pointer position and resizes the panes.
+/// The line between two groups under device-pixel point `(x, y)`, if there is one.
+pub(crate) fn group_divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
+    const SLACK: f32 = 3.0;
+    let full = layout::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: t.viewport[0],
+        h: t.viewport[1],
+    };
+    let (_, dividers) = t.arrangement.layout(full, t.behavior.divider_width);
+    dividers.into_iter().find(|d| {
+        let r = d.rect;
+        x >= r.x - SLACK && x < r.x + r.w + SLACK && y >= r.y - SLACK && y < r.y + r.h + SLACK
+    })
+}
+
+/// Moves the line between two groups to the pointer, and resizes the panes of each group.
+pub(crate) fn drag_group_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
+    let full = layout::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: t.viewport[0],
+        h: t.viewport[1],
+    };
+    let (_, dividers) = t.arrangement.layout(full, t.behavior.divider_width);
+    let Some(divider) = dividers.into_iter().find(|d| d.index == index) else {
+        return;
+    };
+    let ratio = layout::ratio_for_drag(&divider, x, y);
+    t.arrangement.set_ratio(index, ratio);
+    fit_grid(t);
+}
+
+pub(crate) fn drag_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
+    let Some(divider) = t.tabs[t.active]
+        .layout
+        .layout(viewport_rect(t), t.behavior.divider_width)
+        .1
+        .into_iter()
+        .find(|d| d.index == index)
+    else {
+        return;
+    };
+    let ratio = layout::ratio_for_drag(&divider, x, y);
+    t.tabs[t.active].layout.set_ratio(index, ratio);
+    fit_grid(t);
+}
+
+/// The glyph atlas for `font` at `points`, with the configured spacing added to the cells.
+fn load_atlas(
+    font: &settings::FontSettings,
+    points: f32,
+    scale: f32,
+) -> Result<Atlas, korterm_render::atlas::AtlasError> {
+    Ok(
+        Atlas::from_family(&font.family, font_pixels(points, scale))?
+            .with_spacing(font.line_spacing * scale, font.letter_spacing * scale),
+    )
+}
+
+/// Changes the font size of the focused pane and the grid it shows. The other panes keep theirs.
+/// If the font cannot be loaded at the new size, the current size stays in use.
+fn set_font_points(area: &gtk4::GLArea, t: &mut Terminal, points: f32) {
+    set_font_points_for_pane(area, t, points, None);
+}
+
+/// Changes the font size of the pane under the pointer, or the focused pane when no target is
+/// provided. Pointer targeting keeps Ctrl+wheel consistent with scrolling and middle-click paste.
+fn set_font_points_for_pane(
+    area: &gtk4::GLArea,
+    t: &mut Terminal,
+    points: f32,
+    target: Option<usize>,
+) {
+    let points = points.clamp(MIN_FONT_POINTS, MAX_FONT_POINTS);
+    let active = t.active;
+    let focused = target.unwrap_or(t.tabs[active].active_pane);
+    let Some(index) = t.tabs[active]
+        .panes
+        .iter()
+        .position(|pane| pane.id == focused)
+    else {
+        return;
+    };
+    if (points - t.tabs[active].panes[index].points).abs() < f32::EPSILON {
+        return;
+    }
+    if !ensure_atlas(t, points) {
+        return;
+    }
+    t.tabs[active].panes[index].points = points;
+    fit_grid(t);
+    area.queue_render();
+}
+
+fn copy_selection_from_key(area: &gtk4::GLArea, t: &Terminal) {
+    pointer::copy_selection(area, t, false);
+}
+
+fn paste(area: &gtk4::GLArea, terminal: Shared) {
+    read_into_terminal(area.clipboard(), None, terminal, area_window(area), None);
+}
+
+/// The window the area is in, which parents the Advanced Paste dialog.
+fn area_window(area: &gtk4::GLArea) -> Option<gtk4::Window> {
+    area.root()?.downcast::<gtk4::Window>().ok()
+}
+
+/// Pastes the primary selection, as middle click does on X11. If no application owns PRIMARY,
+/// fall back to the regular clipboard so `copy-on-select: clipboard` remains pasteable by wheel.
+pub(crate) fn paste_primary(area: &gtk4::GLArea, terminal: Shared, x: f64, y: f64) {
+    // The pane under the pointer takes the paste, whether or not it has the focus.
+    let target = {
+        let t = terminal.borrow();
+        t.pane_target_at(x as f32 * t.scale, y as f32 * t.scale)
+    };
+    read_into_terminal(
+        area.display().primary_clipboard(),
+        Some(area.clipboard()),
+        terminal,
+        area_window(area),
+        target,
+    );
+}
+
+fn read_into_terminal(
+    clipboard: gdk::Clipboard,
+    fallback: Option<gdk::Clipboard>,
+    terminal: Shared,
+    parent: Option<gtk4::Window>,
+    target: Option<PasteTarget>,
+) {
+    clipboard.read_text_async(None::<&gio::Cancellable>, move |result| match result {
+        Ok(Some(text)) if !text.is_empty() => {
+            deliver_paste(&terminal, parent, text.to_string(), target);
+        }
+        _ => {
+            if let Some(fallback) = fallback {
+                read_into_terminal(fallback, None, terminal, parent, target);
+            }
+        }
+    });
+}
+
+/// Pastes `text`. With `paste-confirm` on, multi-line text is first shown in the Advanced Paste
+/// dialog, where it can be edited and transformed.
+fn deliver_paste(
+    terminal: &Shared,
+    parent: Option<gtk4::Window>,
+    text: String,
+    target: Option<PasteTarget>,
+) {
+    {
+        let t = terminal.borrow();
+        let session = target.map_or_else(|| Some(t.session()), |target| t.session_of(target));
+        if session.is_none_or(Session::is_replay) {
+            return;
+        }
+    }
+    let confirm = terminal.borrow().settings.paste_confirm;
+    let multiline = text.contains(['\n', '\r']);
+    match parent {
+        Some(parent) if confirm && multiline => {
+            let (settings, family, points) = {
+                let t = terminal.borrow();
+                (
+                    t.settings.clone(),
+                    t.font.family.clone(),
+                    focused_points(&t),
+                )
+            };
+            let shared = Rc::clone(terminal);
+            paste_dialog::open(
+                &parent,
+                &text,
+                &settings,
+                &family,
+                points,
+                Rc::new(move |text| write_paste(&shared.borrow(), &text, target)),
+            );
+        }
+        _ => write_paste(&terminal.borrow(), &text, target),
+    }
+}
+
+/// Writes `text` to the pane `target`, or to the focused pane when there is none.
+fn write_paste(t: &Terminal, text: &str, target: Option<PasteTarget>) {
+    let session = match target {
+        Some(target) => match t.session_of(target) {
+            Some(session) => session,
+            None => return,
+        },
+        None => t.session(),
+    };
+    if session.is_replay() {
+        return;
+    }
+    let bracketed = session.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
+    // A paste jumps back to the live screen like typing does, so its output is not left off screen.
+    if t.behavior.scroll_on_keystroke {
+        session.scroll(Scroll::Bottom);
+    }
+    session.write(input::paste_bytes(text, bracketed));
+}
+
+/// Builds the frame from the VT state and draws it into a `viewport` of device pixels.
+fn draw(t: &mut Terminal, viewport: [f32; 2]) {
+    // A frame that shows output after a key press closes the trace for that key.
+    if let (Some(key), Some(wakeup)) = (t.trace_key, t.trace_wakeup) {
+        let now = Instant::now();
+        eprintln!(
+            "korterm trace: key->frame {:.1} ms, pty->frame {:.1} ms",
+            (now - key).as_secs_f64() * 1000.0,
+            (now - wakeup).as_secs_f64() * 1000.0
+        );
+        t.trace_key = None;
+        t.trace_wakeup = None;
+    }
+    ensure_tab_atlases(t);
+    let owner = owner_of(t);
+    let focus = t.focus;
+    let scale = t.scale;
+    let padding = [(t.behavior.padding * scale).round(); 2];
+    let divider_width = t.behavior.divider_width;
+    let full = layout::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: viewport[0],
+        h: viewport[1],
+    };
+    let areas = t.group_areas();
+    let (_, group_dividers) = t.arrangement.layout(full, divider_width);
+    let show_cursor = t.blink_on || !t.behavior.cursor_blink;
+    // Scrollbars: every pane shows its thin thumb; the hovered one belongs to the focused group.
+    let mut bars: Vec<(usize, usize, Scrollbar)> = Vec::new();
+    if t.behavior.scrollbar {
+        for group in &areas {
+            let Some((tabs, active)) = t.tabs_of(group.id) else {
+                continue;
+            };
+            let Some(tab) = tabs.get(active) else {
+                continue;
+            };
+            let (panes, _) = tab.layout.layout(group.panes, divider_width);
+            for (pane, _) in panes {
+                if let Some(bar) = scrollbar_in(t, group.id, pane) {
+                    bars.push((group.id, pane, bar));
+                }
+            }
+        }
+    }
+    let marks = {
+        let Terminal {
+            search,
+            tabs,
+            groups,
+            active,
+            ..
+        } = &mut *t;
+        group_tabs(focus, tabs, *active, groups.as_slice(), focus).and_then(|(tabs, active)| {
+            let tab = tabs.get(active)?;
+            tab.pane(tab.active_pane)
+                .and_then(|session| search.marks(session, owner))
+        })
+    };
+    let bar_pane = t.bar_pane;
+    // While a menu is open the pointer is over the menu, not the pane: the track stays hidden, so
+    // it cannot flicker with every event the menu's grab sends to the window.
+    let menu_open = t.popup_open;
+    let bar_alpha = if menu_open { 0.0 } else { t.bar_alpha };
+    let bar_hot = !menu_open && (t.bar_hot || t.bar_dragging.get());
+    let hint = t.group_hint;
+    // The frame is cleared in the profile's background, so what no pane covers (the band behind
+    // the tab rows, the edges) matches the terminal.
+    let background_colour = t.palette.background;
+    let background_colour_f = to_f32(background_colour);
+    let divider_colour = to_f32(t.palette.divider);
+    let Terminal {
+        renderer,
+        atlases,
+        tabs,
+        groups,
+        active,
+        palette,
+        ..
+    } = t;
+    let palette: &Palette = palette;
+    let Some(renderer) = renderer.as_mut() else {
+        return;
+    };
+    renderer.begin_frame(viewport, background_colour_f);
+    let mut vertices = Vec::new();
+    for group in &areas {
+        let Some((group_tabs, group_active)) =
+            group_tabs(focus, tabs, *active, groups.as_slice(), group.id)
+        else {
+            continue;
+        };
+        let Some(tab) = group_tabs.get(group_active) else {
+            continue;
+        };
+        let background = to_f32(palette.background);
+        let (panes, dividers) = tab.layout.layout(group.panes, divider_width);
+        for &(id, rect) in &panes {
+            let Some(pane) = tab.panes.iter().find(|pane| pane.id == id) else {
+                continue;
+            };
+            let key = atlas_key(pane.points);
+            let Some(atlas) = atlases.get_mut(&key) else {
+                continue;
+            };
+            let focused = group.id == focus && id == tab.active_pane;
+            let marks = if focused { marks.as_ref() } else { None };
+            let snap = snapshot(&pane.session, palette, focused, marks);
+            let cursor = if show_cursor { snap.cursor } else { None };
+            let frame = Frame {
+                columns: snap.columns,
+                lines: snap.lines,
+                cells: &snap.cells,
+                cursor,
+                cursor_kind: snap.cursor_kind,
+                cursor_color: to_f32(palette.cursor),
+                cursor_text: to_f32(palette.background),
+                padding,
+            };
+            build_vertices(&frame, atlas, &mut vertices);
+            if let Some((_, _, bar)) = bars
+                .iter()
+                .find(|(gid, bar_id, _)| *gid == group.id && *bar_id == id)
+            {
+                let hovered = group.id == focus && bar_pane == Some(id);
+                let rects = scrollbar_quads(
+                    bar.relative_to(rect),
+                    hovered,
+                    hovered && bar_hot,
+                    if hovered { bar_alpha } else { 0.0 },
+                    background,
+                    scale,
+                    palette,
+                );
+                scene::append_solid(&rects, &mut vertices);
+            }
+            // The whole pane first, in its own tab's background: the grid covers whole cells
+            // only, and the strip left over (and the whole frame's clear colour, which is the
+            // default profile's) must not show in another colour.
+            renderer.bind_atlas(key, atlas);
+            let pane_background = [([rect.x, rect.y, rect.w, rect.h], background)];
+            let mut pane_fill = Vec::new();
+            scene::build_solid(&pane_background, &mut pane_fill);
+            renderer.draw_region(&pane_fill, [rect.x, rect.y, rect.w, rect.h], viewport[1]);
+            renderer.draw_region(&vertices, [rect.x, rect.y, rect.w, rect.h], viewport[1]);
+        }
+        if !dividers.is_empty() {
+            let rects: Vec<([f32; 4], [f32; 4])> = dividers
+                .iter()
+                .map(|d| {
+                    (
+                        [d.rect.x, d.rect.y, d.rect.w, d.rect.h],
+                        to_f32(palette.divider),
+                    )
+                })
+                .collect();
+            scene::build_solid(&rects, &mut vertices);
+            renderer.draw_region(&vertices, [0.0, 0.0, viewport[0], viewport[1]], viewport[1]);
+        }
+    }
+    // Lines between groups, and the edge a dragged tab would start a new group at.
+    if !group_dividers.is_empty() {
+        let rects: Vec<([f32; 4], [f32; 4])> = group_dividers
+            .iter()
+            .map(|d| ([d.rect.x, d.rect.y, d.rect.w, d.rect.h], divider_colour))
+            .collect();
+        scene::build_solid(&rects, &mut vertices);
+        renderer.draw_region(&vertices, [0.0, 0.0, viewport[0], viewport[1]], viewport[1]);
+    }
+    if let Some((group, side)) = hint {
+        if let Some(area) = areas.iter().find(|area| area.id == group) {
+            let half = side.half_of(area.area);
+            let colour = blend_over(background_colour_f, divider_colour, SPLIT_HINT_ALPHA);
+            let rects = [([half.x, half.y, half.w, half.h], colour)];
+            scene::build_solid(&rects, &mut vertices);
+            renderer.draw_region(&vertices, [0.0, 0.0, viewport[0], viewport[1]], viewport[1]);
+        }
+    }
+}
+
+/// Makes the glyph atlas for every font size in use, in every group.
+fn ensure_tab_atlases(t: &mut Terminal) {
+    let sizes: Vec<f32> = t
+        .tabs
+        .iter()
+        .chain(t.groups.iter().flat_map(|group| group.tabs.iter()))
+        .flat_map(|tab| tab.panes.iter().map(|pane| pane.points))
+        .collect();
+    for points in sizes {
+        ensure_atlas(t, points);
+    }
+}
+
+/// Strength of the tint over the half of a pane where a dragged tab would go.
+const SPLIT_HINT_ALPHA: f32 = 0.35;
+
+/// How long the scrollbar takes to fade in and to fade out, in seconds. It appears quickly and
+/// leaves slowly, as the overlay scrollbars of GTK (used by Tilix) do.
+const BAR_FADE_IN_SECS: f32 = 0.18;
+const BAR_FADE_OUT_SECS: f32 = 0.45;
+/// How long the scrollbar stays after the pointer last moved over the pane.
+const BAR_IDLE_SECS: f32 = 1.2;
+/// Gap between the scrollbar and the edge of its pane, so it does not merge with the divider.
+const SCROLLBAR_MARGIN: f32 = 3.0;
+
+/// Whether the scrollbar should be visible now: the pointer is over a pane that moved recently,
+/// or over the scrollbar itself.
+fn bar_target(t: &Terminal) -> f32 {
+    let recent = t.bar_motion_at.elapsed().as_secs_f32() < BAR_IDLE_SECS;
+    let visible = t.behavior.scrollbar
+        && !t.popup_open
+        && t.hovered_pane.is_some()
+        && (recent || t.bar_hot || t.bar_dragging.get());
+    if visible {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Starts fading the scrollbar towards its target (see `bar_target`). One timer runs at a time.
+fn start_bar_fade(area: &gtk4::GLArea, terminal: &Shared) {
+    {
+        let mut t = terminal.borrow_mut();
+        if t.bar_fading {
+            return;
+        }
+        t.bar_fading = true;
+    }
+    let area = area.clone();
+    let terminal = Rc::clone(terminal);
+    let mut last = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let now = Instant::now();
+        let elapsed = (now - last).as_secs_f32();
+        last = now;
+        let done = {
+            let mut t = terminal.borrow_mut();
+            let target = bar_target(&t);
+            let secs = if t.bar_alpha < target {
+                BAR_FADE_IN_SECS
+            } else {
+                BAR_FADE_OUT_SECS
+            };
+            let step = elapsed / secs;
+            t.bar_alpha = if t.bar_alpha < target {
+                (t.bar_alpha + step).min(target)
+            } else {
+                (t.bar_alpha - step).max(target)
+            };
+            let done = t.bar_alpha == target;
+            if done {
+                t.bar_fading = false;
+            }
+            done
+        };
+        area.queue_render();
+        if done {
+            glib::ControlFlow::Break
+        } else {
+            glib::ControlFlow::Continue
+        }
+    });
+}
+
+/// The scrollbar of one pane as solid rectangles. Every pane shows a thin thumb. The pane under the
+/// pointer also shows its track, faded in by `track_alpha`, and a wider, darker thumb while the
+/// pointer is over the strip (`hot`).
+fn scrollbar_quads(
+    bar: Scrollbar,
+    hovered: bool,
+    hot: bool,
+    track_alpha: f32,
+    background: [f32; 4],
+    scale: f32,
+    palette: &Palette,
+) -> Vec<([f32; 4], [f32; 4])> {
+    let mut rects = Vec::new();
+    let strip = bar.strip;
+    if hovered && track_alpha > 0.0 {
+        let width = SCROLLBAR_WIDE * scale;
+        let track = layout::Rect {
+            x: strip.x + (strip.w - width) / 2.0,
+            y: bar.track_top,
+            w: width,
+            h: bar.track_h,
+        };
+        push_pill(
+            &mut rects,
+            track,
+            blend_over(background, to_f32(palette.scrollbar_track), track_alpha),
+        );
+    }
+    let (width, colour) = if hot {
+        (SCROLLBAR_WIDE * scale, to_f32(palette.scrollbar_hot))
+    } else {
+        (SCROLLBAR_THIN * scale, to_f32(palette.scrollbar_thumb))
+    };
+    let thumb = layout::Rect {
+        x: strip.x + (strip.w - width) / 2.0,
+        y: bar.thumb.y,
+        w: width,
+        h: bar.thumb.h,
+    };
+    push_pill(&mut rects, thumb, colour);
+    rects
+}
+
+/// `colour` drawn at `alpha` over `background`, as an opaque colour: the renderer does not blend.
+fn blend_over(background: [f32; 4], colour: [f32; 4], alpha: f32) -> [f32; 4] {
+    let mix = |b: f32, c: f32| b + (c - b) * alpha;
+    [
+        mix(background[0], colour[0]),
+        mix(background[1], colour[1]),
+        mix(background[2], colour[2]),
+        1.0,
+    ]
+}
+
+/// Appends a rectangle with round ends (a pill) as solid quads: a body and stepped slices for the
+/// caps. The renderer draws solid colours only, so the caps are a few steps rather than smooth.
+fn push_pill(rects: &mut Vec<([f32; 4], [f32; 4])>, rect: layout::Rect, color: [f32; 4]) {
+    const STEPS: u32 = 4;
+    let radius = (rect.w / 2.0).min(rect.h / 2.0);
+    if radius < 1.0 {
+        rects.push(([rect.x, rect.y, rect.w, rect.h], color));
+        return;
+    }
+    rects.push((
+        [rect.x, rect.y + radius, rect.w, rect.h - 2.0 * radius],
+        color,
+    ));
+    let slice = radius / STEPS as f32;
+    for step in 0..STEPS {
+        // Distance from the cap's centre to the middle of this slice, which sets the inset.
+        let centre_dy = radius - (step as f32 + 0.5) * slice;
+        let inset = radius - (radius * radius - centre_dy * centre_dy).max(0.0).sqrt();
+        let width = rect.w - 2.0 * inset;
+        let top = rect.y + step as f32 * slice;
+        let bottom = rect.y + rect.h - (step as f32 + 1.0) * slice;
+        rects.push(([rect.x + inset, top, width, slice], color));
+        rects.push(([rect.x + inset, bottom, width, slice], color));
+    }
+}
+
+/// What one pane shows this frame: its size in cells, the resolved cells and the cursor.
+struct Snapshot {
+    columns: usize,
+    lines: usize,
+    cells: Vec<CellPaint>,
+    cursor: Option<(usize, usize)>,
+    /// The shape the program asked for, or the `cursor-style` setting until it asks.
+    cursor_kind: CursorKind,
+}
+
+/// The shape of the cursor from the `cursor-style` setting.
+fn cursor_shape_of(style: CursorStyle) -> CursorShape {
+    match style {
+        CursorStyle::Block => CursorShape::Block,
+        CursorStyle::Bar => CursorShape::Beam,
+        CursorStyle::Underline => CursorShape::Underline,
+    }
+}
+
+/// How the renderer draws a cursor of the given shape.
+fn cursor_kind_of(shape: CursorShape) -> CursorKind {
+    match shape {
+        CursorShape::Underline => CursorKind::Underline,
+        CursorShape::Beam => CursorKind::Bar,
+        _ => CursorKind::Block,
+    }
+}
+
+fn snapshot(
+    session: &Session,
+    palette: &Palette,
+    focused: bool,
+    marks: Option<&find::Marks>,
+) -> Snapshot {
+    session.with_term(|term| {
+        let columns = term.columns();
+        let lines = term.screen_lines();
+        let content = term.renderable_content();
+        let blank = CellPaint {
+            c: ' ',
+            fg: to_f32(palette.foreground),
+            bg: to_f32(palette.background),
+        };
+        let mut cells = vec![blank; columns * lines];
+        for indexed in content.display_iter {
+            let line = indexed.point.line.0 + content.display_offset as i32;
+            let col = indexed.point.column.0;
+            if line < 0 || line as usize >= lines || col >= columns {
+                continue;
+            }
+            let cell = indexed.cell;
+            let selected = content
+                .selection
+                .as_ref()
+                .is_some_and(|range| range.contains(indexed.point));
+            let (fg, bg) = (
+                palette.resolve(cell.fg, content.colors),
+                palette.resolve(cell.bg, content.colors),
+            );
+            let (fg, bg) = if selected {
+                match palette.selection_background {
+                    Some(background) => (palette.selection_foreground.unwrap_or(fg), background),
+                    None => (bg, fg),
+                }
+            } else if cell.flags.contains(Flags::INVERSE) {
+                (bg, fg)
+            } else {
+                (palette.readable(fg, bg, cell.c), bg)
+            };
+            let c = if cell.flags.contains(Flags::HIDDEN) {
+                ' '
+            } else {
+                cell.c
+            };
+            cells[line as usize * columns + col] = CellPaint {
+                c,
+                fg: to_f32(fg),
+                bg: to_f32(bg),
+            };
+        }
+        if let Some(marks) = marks {
+            paint_matches(
+                &mut cells,
+                columns,
+                lines,
+                content.display_offset as i32,
+                palette,
+                marks,
+            );
+        }
+        // Only the focused pane shows a cursor.
+        let cursor = (focused && content.cursor.shape != CursorShape::Hidden)
+            .then(|| {
+                let line = content.cursor.point.line.0 + content.display_offset as i32;
+                let col = content.cursor.point.column.0;
+                (line >= 0 && (line as usize) < lines && col < columns)
+                    .then_some((col, line as usize))
+            })
+            .flatten();
+        Snapshot {
+            columns,
+            lines,
+            cells,
+            cursor,
+            cursor_kind: cursor_kind_of(content.cursor.shape),
+        }
+    })
+}
+
+/// Paints the matches that touch the visible rows. `offset` is the display offset, which turns
+/// a grid line into a row of the screen.
+fn paint_matches(
+    cells: &mut [CellPaint],
+    columns: usize,
+    lines: usize,
+    offset: i32,
+    palette: &Palette,
+    marks: &find::Marks,
+) {
+    if columns == 0 {
+        return;
+    }
+    let text = to_f32(palette.background);
+    let last_line = lines as i32 - 1 - offset;
+    for found in &marks.matches {
+        let background = to_f32(if marks.current.as_ref() == Some(found) {
+            palette.search_current
+        } else {
+            palette.search_match
+        });
+        let (start, end) = (*found.start(), *found.end());
+        for line in start.line.0.max(-offset)..=end.line.0.min(last_line) {
+            let first = if line == start.line.0 {
+                start.column.0
+            } else {
+                0
+            };
+            let last = if line == end.line.0 {
+                end.column.0
+            } else {
+                columns - 1
+            };
+            let row = (line + offset) as usize;
+            for col in first..=last.min(columns - 1) {
+                let cell = &mut cells[row * columns + col];
+                cell.bg = background;
+                cell.fg = text;
+            }
+        }
+    }
+}
+
+/// The active pane, as the search state identifies it.
+fn owner_of(t: &Terminal) -> find::Owner {
+    (t.active, t.tabs[t.active].active_pane)
+}
+
+/// The text-insertion (I-beam) pointer shown over the terminal grid.
+fn pointer_cursor() -> Option<gdk::Cursor> {
+    gdk::Cursor::from_name("text", None)
+}
+
+fn to_f32(rgb: Rgb) -> [f32; 4] {
+    [
+        rgb.r as f32 / 255.0,
+        rgb.g as f32 / 255.0,
+        rgb.b as f32 / 255.0,
+        1.0,
+    ]
+}
+
+fn local_session_options(settings: &Settings) -> SessionOptions {
+    SessionOptions {
+        shell: settings.resolved_command(),
+        working_directory: settings.working_directory.clone(),
+        scrollback_lines: Some(settings.resolved_scrollback()),
+        word_chars: Some(settings.selection_word_chars.clone()),
+        cursor_shape: cursor_shape_of(settings.cursor_style),
+        ..SessionOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_never_changes_shell_startup_options() {
+        let mut settings = Settings::default();
+        for enabled in [false, true, false] {
+            settings.ai_assistant = enabled;
+            let options = local_session_options(&settings);
+            assert_eq!(options.shell, settings.resolved_command());
+            assert_eq!(options.working_directory, settings.working_directory);
+            assert!(options.env.is_empty());
+        }
+    }
+
+    /// Opt-in integration regression: uses the selected binary's real startup settings and
+    /// desktop theme. Run alone on the affected GTK desktop, never in the default test suite.
+    #[test]
+    #[ignore = "requires an explicit KORTERM_CSS_REGRESSION_BINARY and affected GTK desktop"]
+    fn terminal_column_css_startup_survives_snapshot() {
+        let binary = std::env::var_os("KORTERM_CSS_REGRESSION_BINARY")
+            .expect("select the binary to test explicitly");
+        assert!(std::env::var_os("DISPLAY").is_some(), "requires DISPLAY");
+        let status = std::process::Command::new("timeout")
+            .args([
+                "--signal=TERM",
+                "--kill-after=3s",
+                "5s",
+                "dbus-run-session",
+                "--",
+            ])
+            .arg(binary)
+            .status()
+            .expect("launch isolated GTK startup regression");
+        assert_eq!(
+            status.code(),
+            Some(124),
+            "GTK startup must survive until the timeout, not exit or crash"
+        );
+    }
+
+    /// A cheap session for tests that only need a `Tab` to exist, not run anything real.
+    fn test_session() -> Session {
+        Session::spawn(SessionOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+            ..SessionOptions::default()
+        })
+        .expect("spawn a test session")
+    }
+
+    #[test]
+    fn extended_palette_updates_existing_tab_before_inverse() {
+        let session = Session::spawn(SessionOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    concat!(
+                        r"printf '\033[38;5;21mA\033[7mB\033[0;38;2;1;2;3mC",
+                        r"\033]4;244;rgb:11/22/33\007\033[38;5;244mD'; sleep 5"
+                    )
+                    .into(),
+                ],
+            )),
+            ..SessionOptions::default()
+        })
+        .unwrap();
+        let mut settings = Settings::default();
+        let themes = korterm_render::Theme::builtin();
+        let tab = Tab::new(0, session, 12.0);
+        let mut palette = settings.resolved_palette(&themes).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let paint = snapshot(&tab.panes[0].session, &palette, false, None);
+            if paint.cells[3].c == 'D' {
+                assert_eq!(
+                    paint.cells[0].fg,
+                    to_f32(alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 255 })
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing terminal output"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        settings.adapt_extended_colors = true;
+        // Resolve colours before the snapshot applies inverse and selection.
+        palette = settings.resolved_palette(&themes).unwrap();
+        let paint = snapshot(&tab.panes[0].session, &palette, false, None);
+        let blue = to_f32(korterm_render::Theme::kornord_dark().ansi[12]);
+        assert_eq!(paint.cells[0].fg, blue);
+        assert_eq!(paint.cells[1].bg, blue);
+        assert_eq!(paint.cells[1].fg, to_f32(palette.background));
+        assert_eq!(
+            paint.cells[2].fg,
+            to_f32(alacritty_terminal::vte::ansi::Rgb { r: 1, g: 2, b: 3 })
+        );
+        assert_eq!(
+            paint.cells[3].fg,
+            to_f32(alacritty_terminal::vte::ansi::Rgb {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33
+            })
+        );
+    }
+
+    #[test]
+    fn resolved_palette_and_settings_cover_all_groups_and_stored_sessions() {
+        let mut settings = Settings::default();
+        // This headless test does not need GTK accelerator parsing.
+        settings.shortcuts = shortcut::ACTIONS
+            .iter()
+            .map(|(_, name, _, _)| (name.to_string(), String::new()))
+            .collect();
+        let themes = Theme::builtin();
+        let palette = settings.resolved_palette(&themes).unwrap();
+        let make_tab = |id| Tab::new(id, test_session(), 12.0);
+        let mut stored = Workspace::slot(7);
+        stored.tabs = vec![make_tab(2)];
+        stored.groups = vec![
+            TabGroup {
+                id: 0,
+                ..Default::default()
+            },
+            TabGroup {
+                id: 1,
+                tabs: vec![make_tab(3)],
+                active: 0,
+            },
+        ];
+        let mut terminal = Terminal {
+            behavior: Behavior::from_settings(&settings),
+            bindings: shortcut::Bindings::from_settings(&settings.shortcuts),
+            tab_names: tab_title::Names::new(&settings.tab_title),
+            cwd_polled: Instant::now(),
+            settings: settings.clone(),
+            themes: themes.clone(),
+            font: settings.font.clone(),
+            tabs: vec![make_tab(0)],
+            next_tab_id: 4,
+            tab_stacks: tab_stacks::StackStore::default(),
+            active: 0,
+            groups: vec![
+                TabGroup {
+                    id: 0,
+                    ..Default::default()
+                },
+                TabGroup {
+                    id: 1,
+                    tabs: vec![make_tab(1)],
+                    active: 0,
+                },
+            ],
+            focus: 0,
+            arrangement: layout::Node::leaf(0),
+            next_group: 2,
+            workspaces: vec![Workspace::slot(0), stored],
+            session_names: Default::default(),
+            recorded_sessions: Default::default(),
+            current: 0,
+            popup_open: false,
+            pointer_at: None,
+            session_options: SessionOptions::default(),
+            palette,
+            atlases: HashMap::new(),
+            renderer: None,
+            scale: 1.0,
+            default_points: 12.0,
+            viewport: [0.0; 2],
+            blink_on: true,
+            blink_started: Instant::now(),
+            search: find::Search::default(),
+            hovered_pane: None,
+            group_hint: None,
+            bar_pane: None,
+            bar_alpha: 0.0,
+            bar_fading: false,
+            bar_hot: false,
+            bar_dragging: Cell::new(false),
+            bar_motion_at: Instant::now(),
+            trace_key: None,
+            trace_wakeup: None,
+        };
+        use alacritty_terminal::{term::color::Colors, vte::ansi::Color};
+        for enabled in [true, false] {
+            settings.adapt_extended_colors = enabled;
+            terminal.palette = settings.resolved_palette(&themes).unwrap();
+            assert_eq!(
+                terminal
+                    .palette
+                    .resolve(Color::Indexed(21), &Colors::default()),
+                if enabled {
+                    Theme::kornord_dark().ansi[12]
+                } else {
+                    alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 255 }
+                }
+            );
+        }
+        assert_eq!(terminal.all_group_tabs().len(), 4);
+        terminal.switch_workspace(7);
+        terminal.focus_group(1);
+        assert_eq!(terminal.tabs[0].panes[0].points, 12.0);
+    }
+
+    #[test]
+    fn points_become_pixels_at_96_dpi_and_scale_with_the_window() {
+        assert!((font_pixels(12.0, 1.0) - 16.0).abs() < 1e-4);
+        assert!((font_pixels(12.0, 2.0) - 32.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scrollbar_render_coordinates_do_not_repeat_pane_offsets() {
+        for scale in [1.0, 2.0] {
+            for (x, y) in [(0.0, 40.0), (320.0, 240.0)] {
+                let pane = layout::Rect {
+                    x: x * scale,
+                    y: y * scale,
+                    w: 300.0 * scale,
+                    h: 400.0 * scale,
+                };
+                let bar = Scrollbar {
+                    strip: layout::Rect {
+                        x: pane.x + 286.0 * scale,
+                        y: pane.y,
+                        w: 12.0 * scale,
+                        h: pane.h,
+                    },
+                    thumb: layout::Rect {
+                        x: pane.x + 290.0 * scale,
+                        y: pane.y + 4.0 * scale,
+                        w: 4.0 * scale,
+                        h: 100.0 * scale,
+                    },
+                    offset: 100,
+                    track_top: pane.y + 4.0 * scale,
+                    track_h: 392.0 * scale,
+                    history: 100,
+                };
+                let local = bar.relative_to(pane);
+                assert_eq!(local.strip.x, 286.0 * scale);
+                assert_eq!(local.strip.y, 0.0);
+                assert_eq!(local.thumb.x, 290.0 * scale);
+                assert_eq!(local.thumb.y, 4.0 * scale);
+                assert_eq!(local.track_top, 4.0 * scale);
+                assert_eq!(local.track_h, bar.track_h);
+                assert_eq!(local.thumb.h, bar.thumb.h);
+                assert_eq!(local.offset_for_top(local.thumb.y), 100);
+                assert_eq!(bar.thumb.y, pane.y + 4.0 * scale);
+            }
+        }
+    }
+
+    #[test]
+    fn scrollbar_thumb_top_maps_to_scroll_position() {
+        let bar = Scrollbar {
+            strip: layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 12.0,
+                h: 100.0,
+            },
+            thumb: layout::Rect {
+                x: 3.0,
+                y: 0.0,
+                w: 6.0,
+                h: 20.0,
+            },
+            offset: 0,
+            track_top: 0.0,
+            track_h: 100.0,
+            history: 100,
+        };
+        // Thumb top at the track top is the oldest history; bottom is the live screen.
+        assert_eq!(bar.offset_for_top(0.0), 100);
+        assert_eq!(bar.offset_for_top(80.0), 0);
+        // Thumb halfway along its travel maps to half the history.
+        assert_eq!(bar.offset_for_top(40.0), 50);
+        // Out-of-track pointers clamp to the ends.
+        assert_eq!(bar.offset_for_top(-50.0), 100);
+        assert_eq!(bar.offset_for_top(390.0), 0);
+    }
+
+    #[test]
+    fn toggle_requires_an_existing_window() {
+        assert!(!should_toggle(true, false));
+        assert!(!should_toggle(false, true));
+        assert!(should_toggle(true, true));
+    }
+
+    #[test]
+    fn command_line_flags_are_found_in_forwarded_arguments() {
+        let arguments = vec!["korterm".into(), "--toggle".into()];
+        assert!(has_cli_flag(&arguments, "toggle"));
+        assert!(!has_cli_flag(&arguments, "hidden"));
+    }
+
+    #[test]
+    fn hidden_start_requires_a_working_tray() {
+        assert!(!should_start_hidden(true, false));
+        assert!(!should_start_hidden(false, true));
+        assert!(should_start_hidden(true, true));
+    }
+
+    #[test]
+    fn exit_confirmation_is_only_for_multiple_sessions() {
+        assert!(!should_confirm_exit(true, 1));
+        assert!(should_confirm_exit(true, 2));
+        assert!(!should_confirm_exit(false, 2));
+    }
+
+    #[test]
+    fn a_failed_ssh_connection_holds_its_tab_open() {
+        assert!(holds_open_on_exit(true, 0, 1));
+        assert!(holds_open_on_exit(true, 0, 255));
+    }
+
+    #[test]
+    fn a_clean_exit_does_not_hold_the_tab_open() {
+        assert!(!holds_open_on_exit(true, 0, 0));
+    }
+
+    #[test]
+    fn a_plain_shell_does_not_hold_its_tab_open() {
+        assert!(!holds_open_on_exit(false, 0, 1));
+    }
+
+    #[test]
+    fn a_split_pane_other_than_the_first_does_not_hold_open() {
+        // ssh_pinned follows the tab's first pane; a local shell in a split pane exiting badly
+        // is not a connection failure.
+        assert!(!holds_open_on_exit(true, 1, 1));
+    }
+
+    #[test]
+    fn ssh_window_titles_do_not_reuse_local_or_previous_connection_titles() {
+        let mut pane = Pane::new(0, test_session(), 12.0);
+        pane.reported_title = Some("local: ~/src".into());
+        assert_eq!(pane.ssh_window_title(100, "user@remote"), "user@remote");
+        pane.reported_ssh = Some(100);
+        pane.reported_title = Some("remote: /srv/app".into());
+        assert_eq!(
+            pane.ssh_window_title(100, "user@remote"),
+            "remote: /srv/app"
+        );
+        assert_eq!(pane.ssh_window_title(101, "user@remote"), "user@remote");
+        pane.reported_title = None;
+        assert_eq!(pane.ssh_window_title(100, "user@remote"), "user@remote");
+    }
+
+    #[test]
+    fn pane_titles_survive_inactive_updates_and_same_shared_title() {
+        let mut tab = Tab::new(0, test_session(), 12.0);
+        tab.panes.push(Pane::new(1, test_session(), 12.0));
+        assert!(tab.report_title(0, Some("A".into())));
+        assert!(!tab.report_title(1, Some("B".into())));
+        assert_eq!(tab.title, "A");
+        assert_eq!(tab.panes[1].reported_title.as_deref(), Some("B"));
+        tab.active_pane = 1;
+        assert!(tab.report_title(1, Some("A".into())));
+        assert_eq!(tab.panes[1].reported_title.as_deref(), Some("A"));
+        assert!(!tab.report_title(1, Some("A".into())));
+        assert!(tab.report_title(1, None));
+        assert!(tab.panes[1].reported_title.is_none());
+        assert_eq!(tab.panes[0].reported_title.as_deref(), Some("A"));
+        assert!(!tab.report_title(99, Some("missing".into())));
+    }
+
+    #[test]
+    fn an_exited_panes_tab_title_shows_its_exit_code() {
+        let names = tab_title::Names::new("");
+        let mut tab = Tab::new(0, test_session(), 12.0);
+        assert!(!tab.display_title(&names).contains("exited"));
+        tab.panes[0].exited = Some(255);
+        assert_eq!(
+            tab.display_title(&names),
+            format!(
+                "{} — connection ended (exit 255)",
+                tab_title::local_identity()
+            )
+        );
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_ended_bar_close_tab_removes_ended_tab_and_refreshes_ui() {
+        use gtk4::prelude::*;
+
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let app = gtk4::Application::builder()
+            .application_id("org.korterm.test.ended_bar")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("register test application");
+
+        let mut settings = Settings::default();
+        settings.tray_icon = false;
+        settings.confirm_close = false;
+        settings.restore_tabs = false;
+        settings.ssh_manager = false;
+        settings.ai_assistant = false;
+        settings.quick_commands = false;
+
+        let themes = Theme::builtin().to_vec();
+        let palette = settings.resolved_palette(&themes).expect("palette");
+        let font = settings.font.clone();
+        let behavior = Behavior::from_settings(&settings);
+        let startup = Startup {
+            active_profile: Rc::new(RefCell::new(profiles::ActiveProfile {
+                target: profiles::ProfileTarget::Named(profiles::DEFAULT_PROFILE.into()),
+                path: None,
+                explicit_cli: true,
+            })),
+            behavior,
+            font,
+            palette,
+            options: SessionOptions {
+                shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+                ..SessionOptions::default()
+            },
+            settings,
+            themes,
+        };
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let tray_manager = Rc::new(tray::Manager::new(tx, "org.korterm.test.ended_bar", "test"));
+        let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+        assert!(open_window(
+            &app,
+            &startup,
+            &windows,
+            tray_manager,
+            false,
+            false
+        ));
+
+        let ui = windows.borrow()[0].clone();
+        ui.new_tab();
+        {
+            let mut t = ui.terminal.borrow_mut();
+            let active = t.active;
+            t.tabs[active].ssh_pinned = true;
+            t.tabs[active].panes[0].exited = Some(130);
+        }
+        ui.refresh();
+
+        let pump = |ms: u64| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        pump(120);
+
+        assert!(ui.ended_bar.is_visible());
+
+        fn collect_widgets(
+            root: &gtk4::Widget,
+            pred: &impl Fn(&gtk4::Widget) -> bool,
+        ) -> Vec<gtk4::Widget> {
+            let mut out = Vec::new();
+            fn walk(
+                w: &gtk4::Widget,
+                pred: &impl Fn(&gtk4::Widget) -> bool,
+                out: &mut Vec<gtk4::Widget>,
+            ) {
+                if pred(w) {
+                    out.push(w.clone());
+                }
+                let mut child = w.first_child();
+                while let Some(c) = child {
+                    walk(&c, pred, out);
+                    child = c.next_sibling();
+                }
+            }
+            walk(root, pred, &mut out);
+            out
+        }
+
+        let tab_buttons_before = collect_widgets(ui.chrome.rows_layer.upcast_ref(), &|w| {
+            w.has_css_class("session-tab")
+        });
+        assert_eq!(
+            tab_buttons_before.len(),
+            2,
+            "expected 2 tab buttons before close"
+        );
+
+        let close_label = i18n::text("Close tab", "Закрыть вкладку");
+        let close_btn = collect_widgets(ui.ended_bar.upcast_ref(), &|w| {
+            w.downcast_ref::<gtk4::Button>()
+                .and_then(|b| b.label())
+                .is_some_and(|text| text == close_label)
+        })
+        .into_iter()
+        .next()
+        .and_then(|w| w.downcast::<gtk4::Button>().ok())
+        .expect("Close tab button in ended_bar");
+
+        let center = close_btn
+            .compute_point(
+                &ui.window,
+                &gtk4::graphene::Point::new(
+                    close_btn.width() as f32 / 2.0,
+                    close_btn.height() as f32 / 2.0,
+                ),
+            )
+            .expect("mapped Close tab button point");
+        let picked = ui.window.pick(
+            center.x() as f64,
+            center.y() as f64,
+            gtk4::PickFlags::DEFAULT,
+        );
+        let hits_close_btn = picked.as_ref().is_some_and(|w| {
+            w == close_btn.upcast_ref::<gtk4::Widget>()
+                || w.is_ancestor(close_btn.upcast_ref::<gtk4::Widget>())
+        });
+        assert!(
+            hits_close_btn,
+            "expected pointer pick at Close tab button center to hit the button, got {picked:?}"
+        );
+
+        close_btn.emit_clicked();
+        pump(60);
+
+        assert_eq!(
+            ui.terminal.borrow().tabs.len(),
+            1,
+            "ended tab must be removed after clicking Close tab"
+        );
+        assert!(
+            !ui.ended_bar.is_visible(),
+            "ended_bar must hide after closing the ended tab"
+        );
+        let tab_buttons_after = collect_widgets(ui.chrome.rows_layer.upcast_ref(), &|w| {
+            w.has_css_class("session-tab")
+        });
+        assert_eq!(
+            tab_buttons_after.len(),
+            1,
+            "tab bar must refresh to 1 tab after clicking Close tab"
+        );
+
+        // Split tab: pointer focus between live and ended panes syncs ended_bar, and Close closes
+        // only the ended pane while keeping the live sibling pane.
+        ui.split(true);
+        let (ended_pane_id, live_pane_id) = {
+            let mut t = ui.terminal.borrow_mut();
+            let tab = &mut t.tabs[0];
+            assert_eq!(tab.panes.len(), 2);
+            let ended_id = tab.panes[0].id;
+            let live_id = tab.panes[1].id;
+            tab.ssh_pinned = true;
+            tab.panes[0].exited = Some(130);
+            tab.active_pane = ended_id;
+            (ended_id, live_id)
+        };
+        ui.refresh();
+        pump(40);
+        assert!(ui.ended_bar.is_visible());
+
+        ui.terminal.borrow_mut().tabs[0].active_pane = live_pane_id;
+        ui.refresh_rows();
+        assert!(!ui.ended_bar.is_visible());
+
+        ui.terminal.borrow_mut().tabs[0].active_pane = ended_pane_id;
+        ui.refresh_rows();
+        assert!(ui.ended_bar.is_visible());
+
+        close_btn.emit_clicked();
+        pump(40);
+        assert!(!ui.quitting.get());
+        assert_eq!(ui.terminal.borrow().tabs.len(), 1);
+        assert_eq!(ui.terminal.borrow().tabs[0].panes.len(), 1);
+        assert_eq!(ui.terminal.borrow().tabs[0].panes[0].id, live_pane_id);
+        assert!(!ui.ended_bar.is_visible());
+
+        // Closing the final ended tab closes/quits cleanly without hanging.
+        {
+            let mut t = ui.terminal.borrow_mut();
+            t.tabs[0].ssh_pinned = true;
+            t.tabs[0].panes[0].exited = Some(130);
+        }
+        ui.refresh();
+        pump(40);
+        assert!(ui.ended_bar.is_visible());
+        close_btn.emit_clicked();
+        pump(40);
+        assert!(ui.quitting.get());
+    }
+}

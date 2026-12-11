@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>me.r4ven.KorTerm</id>
+  <launchable type="desktop-id">me.r4ven.KorTerm.desktop</launchable>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>KorTerm</name>
+  <summary>Terminal emulator with GPU rendering, profiles and themes</summary>
+  <summary xml:lang="ru">Эмулятор терминала с GPU-рендерингом, профилями и темами</summary>
+  <description>
+    <p>
+      KorTerm is a Linux terminal emulator written in Rust with GTK 4 and OpenGL rendering.
+    </p>
+    <p>
+      It supports tabs, split panes, profiles, custom colour themes, an SSH host panel,
+      a quick-command bar, session recording, and an optional AI assistant plugin.
+    </p>
+  </description>
+  <developer id="me.r4ven">
+    <name>Ivan Cherniy</name>
+  </developer>
+  <url type="homepage">https://git.r4ven.me/ivan/korterm</url>
+  <url type="bugtracker">https://git.r4ven.me/ivan/korterm/issues</url>
+  <url type="vcs-browser">https://git.r4ven.me/ivan/korterm</url>
+  <provides>
+    <binary>korterm</binary>
+  </provides>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.9.0" date="2026-12-08">
+      <description>
+        <p>Universal AI assistant actions, bounded PTY episodes, web tools and pre-release hardening.</p>
+      </description>
+    </release>
+  </releases>
+</component>

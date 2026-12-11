@@ -1,0 +1,36 @@
+[package]
+name = "korterm"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Linux terminal emulator with GPU rendering, tabs, splits and plugins"
+authors = ["Ivan Cherniy"]
+repository = "https://git.r4ven.me/ivan/korterm"
+homepage = "https://r4ven.me"
+readme = "README.md"
+rust-version = "1.92"
+publish = false
+
+[dependencies]
+korterm-ui = { path = "crates/korterm-ui" }
+
+[workspace]
+members = ["crates/korterm-ai", "crates/korterm-core", "crates/korterm-quick", "crates/korterm-record", "crates/korterm-render", "crates/korterm-ssh", "crates/korterm-ui"]
+resolver = "2"
+
+[workspace.package]
+version = "0.9.0"
+
+# Keep routine builds small; enable symbols explicitly when investigating a problem.
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1

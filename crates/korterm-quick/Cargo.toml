@@ -1,0 +1,13 @@
+[package]
+name = "korterm-quick"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Quick commands for KorTerm: the list behind the button bar"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+korterm-core = { path = "../korterm-core" }
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"

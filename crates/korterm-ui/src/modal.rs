@@ -1,0 +1,1062 @@
+//! Shared rounded modal window styling, confirmations, and alerts.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{gdk, glib};
+
+use crate::i18n::text;
+
+const STYLE: &str = r#"
+window.korterm-modal-window,
+window.korterm-modal-window.background,
+window.korterm-modal-window.csd,
+window.korterm-modal-window.dialog {
+    background-image: none;
+    background-color: #343b49;
+    color: #fbfdf5;
+    border-radius: 14px;
+    border: 1px solid #5e81ac;
+    border-image: none;
+    outline: none;
+}
+window.korterm-modal-window.csd {
+    box-shadow: 0 3px 12px 1px rgba(0, 0, 0, 0.5);
+}
+window.korterm-modal-window decoration,
+window.korterm-modal-window.csd decoration {
+    background-image: none;
+    background-color: transparent;
+    border-radius: 14px;
+    border: none;
+    border-image: none;
+    outline: none;
+    box-shadow: none;
+}
+window.korterm-modal-window.maximized,
+window.korterm-modal-window.maximized decoration,
+window.korterm-modal-window.maximized headerbar.korterm-modal-header,
+window.korterm-modal-window.maximized .korterm-modal-body,
+window.korterm-modal-window.tiled,
+window.korterm-modal-window.tiled decoration,
+window.korterm-modal-window.tiled headerbar.korterm-modal-header,
+window.korterm-modal-window.tiled .korterm-modal-body {
+    border-radius: 0;
+}
+window.korterm-modal-window.csd headerbar.korterm-modal-header,
+window.korterm-modal-window headerbar.korterm-modal-header {
+    background-image: none;
+    background-color: #2e3440;
+    color: #fbfdf2;
+    border: none;
+    border-bottom: 1px solid #4c566a;
+    border-radius: 13px 13px 0 0;
+    box-shadow: inset 0 1px 0 alpha(#eceff4, 0.06);
+    min-height: 36px;
+    padding: 0 6px;
+}
+window.korterm-modal-window headerbar.korterm-modal-header label,
+window.korterm-modal-window headerbar.korterm-modal-header .title {
+    color: #fbfdf2;
+    font-weight: 600;
+}
+window.korterm-modal-window headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    box-shadow: none;
+    min-width: 28px;
+    min-height: 28px;
+    margin: 3px 2px;
+    padding: 0;
+}
+window.korterm-modal-window headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):hover {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close {
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+    border: 1px solid transparent;
+    border-radius: 9999px;
+    box-shadow: none;
+    outline: none;
+    -gtk-icon-shadow: none;
+    min-width: 28px;
+    min-height: 28px;
+    margin: 4px 2px;
+    padding: 0;
+}
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button image {
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    outline: none;
+    margin: 0;
+    padding: 0;
+}
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize:hover,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize:active,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize:hover,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize:active,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize:hover,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize:active,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize:hover,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize:active {
+    background-image: none;
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:hover,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {
+    background-image: none;
+    background-color: #bf616a;
+    color: #fbfdf4;
+}
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button:hover image,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button:active image {
+    background-image: none;
+    background-color: transparent;
+    color: #fdfdfd;
+}
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover image,
+window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active image {
+    color: #fbfdf4;
+}
+window.korterm-modal-window .korterm-modal-body {
+    border-radius: 0 0 13px 13px;
+}
+window.korterm-modal-window.korterm-own-colors label {
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors label.dim-label {
+    color: #fbfdf3;
+}
+window.korterm-modal-window.korterm-own-colors label.error {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    color: #fbfdf0;
+}
+window.korterm-modal-window.korterm-own-colors button:not(.color) label,
+window.korterm-modal-window.korterm-own-colors button:not(.color) image {
+    color: inherit;
+}
+window.korterm-modal-window.korterm-own-colors entry,
+window.korterm-modal-window.korterm-own-colors spinbutton,
+window.korterm-modal-window.korterm-own-colors passwordentry {
+    background-image: none;
+    background-color: #2e3440;
+    color: #fbfdf5;
+    border: 1px solid #4c566a;
+    border-radius: 8px;
+}
+window.korterm-modal-window.korterm-own-colors entry:focus-within,
+window.korterm-modal-window.korterm-own-colors spinbutton:focus-within,
+window.korterm-modal-window.korterm-own-colors passwordentry:focus-within {
+    border-color: #88c0d0;
+}
+window.korterm-modal-window.korterm-own-colors entry > text,
+window.korterm-modal-window.korterm-own-colors spinbutton > text,
+window.korterm-modal-window.korterm-own-colors passwordentry > text {
+    color: #fbfdf5;
+    caret-color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors entry selection,
+window.korterm-modal-window.korterm-own-colors entry selection:focus,
+window.korterm-modal-window.korterm-own-colors entry > text > selection,
+window.korterm-modal-window.korterm-own-colors entry > text > selection:focus,
+window.korterm-modal-window.korterm-own-colors entry:focus-within > text > selection,
+window.korterm-modal-window.korterm-own-colors spinbutton selection,
+window.korterm-modal-window.korterm-own-colors spinbutton selection:focus,
+window.korterm-modal-window.korterm-own-colors spinbutton > text > selection,
+window.korterm-modal-window.korterm-own-colors spinbutton > text > selection:focus,
+window.korterm-modal-window.korterm-own-colors passwordentry selection,
+window.korterm-modal-window.korterm-own-colors passwordentry selection:focus,
+window.korterm-modal-window.korterm-own-colors passwordentry > text > selection,
+window.korterm-modal-window.korterm-own-colors passwordentry > text > selection:focus {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors textview,
+window.korterm-modal-window.korterm-own-colors textview text {
+    background-color: #2e3440;
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors notebook,
+window.korterm-modal-window.korterm-own-colors notebook > stack,
+window.korterm-modal-window.korterm-own-colors scrolledwindow,
+window.korterm-modal-window.korterm-own-colors viewport,
+window.korterm-modal-window.korterm-own-colors list,
+window.korterm-modal-window.korterm-own-colors listview,
+window.korterm-modal-window.korterm-own-colors gridview {
+    background-image: none;
+    background-color: #343b49;
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors list > row,
+window.korterm-modal-window.korterm-own-colors listview > row,
+window.korterm-modal-window.korterm-own-colors gridview > child {
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors list > row:selected,
+window.korterm-modal-window.korterm-own-colors listview > row:selected,
+window.korterm-modal-window.korterm-own-colors gridview > child:selected {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors frame:not(.korterm-code-frame) {
+    background-color: transparent;
+    border-color: #4c566a;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton,
+window.korterm-modal-window.korterm-own-colors checkbutton label,
+window.korterm-modal-window.korterm-own-colors expander > title {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    outline: none;
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton check,
+window.korterm-modal-window.korterm-own-colors checkbutton radio {
+    background-image: none;
+    background-color: #2e3440;
+    border: 1px solid #5b6780;
+    border-image: none;
+    border-radius: 5px;
+    box-shadow: none;
+    outline: none;
+    -gtk-icon-shadow: none;
+    color: #fbfdf7;
+    min-width: 16px;
+    min-height: 16px;
+    padding: 0;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton radio {
+    border-radius: 9999px;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton:hover check,
+window.korterm-modal-window.korterm-own-colors checkbutton:hover radio {
+    background-image: none;
+    background-color: #3b4252;
+    border-color: #81a1c1;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton check:checked,
+window.korterm-modal-window.korterm-own-colors checkbutton radio:checked {
+    background-image: none;
+    background-color: #88c0d0;
+    border-color: #88c0d0;
+    color: #fbfdf7;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors checkbutton:hover check:checked,
+window.korterm-modal-window.korterm-own-colors checkbutton:hover radio:checked {
+    background-image: none;
+    background-color: #8fbcbb;
+    border-color: #8fbcbb;
+    color: #fbfdf1;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors notebook > header {
+    background-image: none;
+    background-color: #2e3440;
+    border-bottom: 1px solid #4c566a;
+}
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab,
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab label {
+    color: #fbfdf3;
+    border-radius: 6px 6px 0 0;
+}
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab:checked,
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab:checked label {
+    color: #fbfdf5;
+    background-color: #343b49;
+    box-shadow: inset 0 -2px #88c0d0;
+}
+window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel) {
+    background-image: none;
+    background-color: #3b4252;
+    color: #fdfdfd;
+    border: 1px solid #5b6780;
+    border-image: none;
+    border-radius: 8px;
+    box-shadow: none;
+    outline: none;
+}
+window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):hover,
+window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):active {
+    background-image: none;
+    background-color: #4c566a;
+    border-color: #81a1c1;
+    border-image: none;
+    box-shadow: none;
+    outline: none;
+}
+window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):focus:not(:focus-visible) {
+    background-image: none;
+    border-image: none;
+    box-shadow: none;
+    outline: none;
+}
+window.korterm-modal-window.korterm-own-colors button.flat {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-image: none;
+    border-radius: 8px;
+    box-shadow: none;
+    color: #fbfdf5;
+}
+window.korterm-modal-window.korterm-own-colors button.flat:hover {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors switch {
+    background-image: none;
+    background-color: #2e3440;
+    border: 1px solid #5b6780;
+    border-image: none;
+    border-radius: 9999px;
+    box-shadow: none;
+    outline: none;
+    padding: 2px;
+    min-width: 42px;
+    min-height: 22px;
+}
+window.korterm-modal-window.korterm-own-colors switch:hover {
+    border-color: #81a1c1;
+}
+window.korterm-modal-window.korterm-own-colors switch:checked {
+    background-image: none;
+    background-color: #88c0d0;
+    border-color: #88c0d0;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors switch > slider {
+    background-image: none;
+    background-color: #fbfdf5;
+    border: none;
+    border-radius: 9999px;
+    box-shadow: none;
+    min-width: 18px;
+    min-height: 18px;
+    margin: 0;
+}
+window.korterm-modal-window.korterm-own-colors switch:checked > slider {
+    background-color: #fbfdf7;
+}
+window.korterm-modal-window.korterm-own-colors switch > image {
+    color: transparent;
+}
+window.korterm-modal-window button.suggested-action {
+    background-image: none;
+    background-color: #88c0d0;
+    color: #fbfdf7;
+    border: 1px solid #88c0d0;
+    border-radius: 8px;
+    box-shadow: none;
+}
+window.korterm-modal-window button.suggested-action:hover {
+    background-color: #8fbcbb;
+    border-color: #8fbcbb;
+    color: #fbfdf1;
+}
+window.korterm-modal-window button.suggested-action label,
+window.korterm-modal-window button.suggested-action image {
+    color: inherit;
+}
+window.korterm-modal-window button.destructive-action {
+    background-image: none;
+    background-color: #bf616a;
+    color: #fbfdf4;
+    border: 1px solid #bf616a;
+    border-radius: 8px;
+    box-shadow: none;
+}
+window.korterm-modal-window button.destructive-action:hover {
+    background-color: #ff7b72;
+    border-color: #ff7b72;
+    color: #fbfcee;
+    box-shadow: inset 0 1px 0 alpha(#eceff4, 0.16);
+}
+window.korterm-modal-window button.destructive-action label,
+window.korterm-modal-window button.destructive-action image {
+    color: inherit;
+}
+window.korterm-modal-window.korterm-own-colors button:disabled,
+window.korterm-modal-window.korterm-own-colors switch:disabled,
+window.korterm-modal-window.korterm-own-colors checkbutton:disabled,
+window.korterm-modal-window.korterm-own-colors entry:disabled,
+window.korterm-modal-window.korterm-own-colors spinbutton:disabled,
+window.korterm-modal-window.korterm-own-colors passwordentry:disabled {
+    opacity: 0.45;
+}
+window.korterm-modal-window button:focus-visible,
+window.korterm-modal-window.korterm-own-colors button:focus-visible,
+window.korterm-modal-window.korterm-own-colors switch:focus-visible {
+    outline: 2px solid #88c0d0;
+    outline-offset: 2px;
+}
+window.korterm-modal-window checkbutton:focus-visible check,
+window.korterm-modal-window checkbutton:focus-visible radio {
+    outline: 2px solid #88c0d0;
+    outline-offset: 2px;
+}
+.korterm-modal-dialog-body {
+    padding: 16px 20px 18px 20px;
+}
+.korterm-modal-accent {
+    min-height: 3px;
+    border-radius: 2px;
+    background-image: linear-gradient(to right, #88c0d0, #81a1c1);
+    margin-bottom: 2px;
+}
+.korterm-modal-accent.destructive {
+    background-image: linear-gradient(to right, #bf616a, #ebcb8b);
+}
+.korterm-modal-badge {
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 10px;
+    background-color: alpha(#88c0d0, 0.16);
+    border: 1px solid alpha(#88c0d0, 0.35);
+    color: #fbfdf6;
+}
+.korterm-modal-badge.destructive {
+    background-color: alpha(#bf616a, 0.18);
+    border-color: alpha(#bf616a, 0.42);
+    color: #fdfdfe;
+}
+window.korterm-modal-window label.korterm-modal-title,
+.korterm-modal-title {
+    font-weight: 700;
+    font-size: 1.06em;
+    color: #fbfdf2;
+}
+window.korterm-modal-window label.korterm-modal-detail,
+.korterm-modal-detail {
+    font-size: 0.92em;
+    color: #fbfdf3;
+}
+.korterm-modal-actions button {
+    min-height: 30px;
+    min-width: 84px;
+    padding: 4px 14px;
+    border-radius: 8px;
+    border-image: none;
+    outline: none;
+    font-weight: 600;
+    background-image: none;
+    box-shadow: none;
+}
+.korterm-modal-actions button.korterm-modal-cancel {
+    background-color: #3b4252;
+    color: #fdfdfd;
+    border: 1px solid #5b6780;
+}
+.korterm-modal-actions button.korterm-modal-cancel:hover {
+    background-color: #4c566a;
+    border-color: #81a1c1;
+}
+.korterm-code-frame {
+    background-color: #2e3440;
+    color: #fbfdf5;
+    border: 1px solid #4c566a;
+    border-radius: 8px;
+}
+.korterm-code-header {
+    background-color: alpha(#3b4252, 0.65);
+    border-bottom: 1px solid #4c566a;
+    border-radius: 7px 7px 0 0;
+    padding: 4px 6px 4px 10px;
+}
+window.korterm-modal-window label.korterm-code-lang,
+.korterm-code-lang {
+    font-size: 0.85em;
+    font-weight: 600;
+    color: #fbfdf3;
+}
+window.korterm-modal-window button.korterm-copy-button,
+window.korterm-modal-window button.korterm-copy-button label,
+.korterm-copy-button {
+    min-height: 28px;
+    min-width: 28px;
+    padding: 2px 8px;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+    border: 1px solid transparent;
+    box-shadow: none;
+}
+window.korterm-modal-window button.korterm-copy-button:hover,
+window.korterm-modal-window button.korterm-copy-button:hover label,
+.korterm-copy-button:hover {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+.korterm-code-text,
+.korterm-code-text text {
+    background-color: transparent;
+    color: #fbfdf5;
+}
+.korterm-code-text selection {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+.korterm-code-scroll scrollbar {
+    background: transparent;
+    border: none;
+}
+.korterm-code-scroll scrollbar.vertical { min-width: 10px; }
+.korterm-code-scroll scrollbar.horizontal { min-height: 10px; }
+.korterm-code-scroll scrollbar trough {
+    background: transparent;
+    border: none;
+}
+.korterm-code-scroll scrollbar.vertical slider {
+    min-width: 4px;
+    min-height: 24px;
+    margin: 3px;
+    border-radius: 4px;
+    background-color: #4c566a;
+    background-image: none;
+}
+.korterm-code-scroll scrollbar.horizontal slider {
+    min-height: 4px;
+    min-width: 24px;
+    margin: 3px;
+    border-radius: 4px;
+    background-color: #4c566a;
+    background-image: none;
+}
+.korterm-code-scroll scrollbar slider:hover {
+    background-color: #556076;
+}
+.korterm-wrap-toggle {
+    color: #fbfdf5;
+    font-size: 0.9em;
+    min-height: 28px;
+}
+"#;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmStyle {
+    Primary,
+    Destructive,
+}
+
+/// Ensures the unified modal stylesheet is registered on the default display.
+pub(crate) fn install_style() {
+    crate::chrome_theme::register(STYLE);
+}
+
+fn apply_body_clip(window: &gtk4::Window) {
+    if let Some(child) = window.child() {
+        child.set_overflow(gtk4::Overflow::Hidden);
+        child.add_css_class("korterm-modal-body");
+    }
+}
+
+/// Applies KorTerm's rounded CSD modal styling and theme class to `window`.
+///
+/// Preserves any existing `HeaderBar` titlebar if already set (such as the recordings browser).
+pub(crate) fn style_window(window: &impl IsA<gtk4::Window>, resizable: bool) {
+    let window = window.as_ref();
+    let already_styled = window.has_css_class("korterm-modal-window");
+    install_style();
+    window.add_css_class("korterm-modal-window");
+    crate::chrome_theme::mark_window(window);
+
+    if let Some(existing) = window.titlebar() {
+        existing.add_css_class("korterm-modal-header");
+        if existing.has_css_class("korterm-modal-own-header") {
+            if let Ok(header) = existing.downcast::<gtk4::HeaderBar>() {
+                header.set_decoration_layout(Some(if resizable {
+                    ":minimize,maximize,close"
+                } else {
+                    ":close"
+                }));
+            }
+        }
+    } else {
+        let header = gtk4::HeaderBar::new();
+        header.set_show_title_buttons(true);
+        header.set_decoration_layout(Some(if resizable {
+            ":minimize,maximize,close"
+        } else {
+            ":close"
+        }));
+        header.add_css_class("korterm-modal-header");
+        header.add_css_class("korterm-modal-own-header");
+        window.set_titlebar(Some(&header));
+    }
+
+    apply_body_clip(window);
+    if !already_styled {
+        window.connect_child_notify(apply_body_clip);
+    }
+}
+
+/// Closes `window` when the user presses `Escape`.
+pub(crate) fn install_escape(window: &impl IsA<gtk4::Window>) {
+    let window = window.as_ref();
+    let keys = gtk4::EventControllerKey::new();
+    let weak = window.downgrade();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            if let Some(window) = weak.upgrade() {
+                window.close();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+}
+
+/// Presents a rounded KorTerm confirmation dialog and invokes `on_done(true)` when accepted or
+/// `on_done(false)` on Cancel, Escape, or window close.
+pub(crate) fn confirm(
+    parent: Option<&gtk4::Window>,
+    title: &str,
+    detail: &str,
+    cancel_label: &str,
+    accept_label: &str,
+    style: ConfirmStyle,
+    on_done: impl FnOnce(bool) + 'static,
+) {
+    if gdk::Display::default().is_none() {
+        on_done(false);
+        return;
+    }
+    let window = gtk4::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(430)
+        .build();
+    if let Some(parent) = parent {
+        window.set_transient_for(Some(parent));
+        window.set_destroy_with_parent(true);
+    }
+    style_window(&window, false);
+
+    type ConfirmDone = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
+    let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(on_done))));
+    let finish = {
+        let done = Rc::clone(&done);
+        let window_weak = window.downgrade();
+        Rc::new(move |accepted: bool| {
+            if let Some(callback) = done.borrow_mut().take() {
+                callback(accepted);
+            }
+            if let Some(window) = window_weak.upgrade() {
+                window.close();
+            }
+        })
+    };
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    body.add_css_class("korterm-modal-dialog-body");
+
+    let accent = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    accent.add_css_class("korterm-modal-accent");
+    if style == ConfirmStyle::Destructive {
+        accent.add_css_class("destructive");
+    }
+    body.append(&accent);
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge.add_css_class("korterm-modal-badge");
+    if style == ConfirmStyle::Destructive {
+        badge.add_css_class("destructive");
+    }
+    badge.set_hexpand(false);
+    badge.set_halign(gtk4::Align::Start);
+    badge.set_valign(gtk4::Align::Start);
+    let badge_icon = crate::tabler_icons::named_image(match style {
+        ConfirmStyle::Primary => "korterm-tabler-alert-triangle-symbolic",
+        ConfirmStyle::Destructive => "korterm-tabler-trash-symbolic",
+    });
+    badge_icon.set_pixel_size(18);
+    badge_icon.set_halign(gtk4::Align::Center);
+    badge_icon.set_valign(gtk4::Align::Center);
+    badge_icon.set_hexpand(true);
+    badge.append(&badge_icon);
+    header.append(&badge);
+
+    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    text_col.set_hexpand(true);
+    let heading = gtk4::Label::new(Some(title));
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    heading.set_max_width_chars(46);
+    heading.add_css_class("korterm-modal-title");
+    text_col.append(&heading);
+
+    if !detail.is_empty() {
+        let subtitle = gtk4::Label::new(Some(detail));
+        subtitle.set_xalign(0.0);
+        subtitle.set_wrap(true);
+        subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        subtitle.set_max_width_chars(50);
+        subtitle.add_css_class("korterm-modal-detail");
+        text_col.append(&subtitle);
+    }
+    header.append(&text_col);
+    body.append(&header);
+
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    buttons.add_css_class("korterm-modal-actions");
+    buttons.set_halign(gtk4::Align::End);
+    buttons.set_margin_top(4);
+
+    let cancel = gtk4::Button::with_label(cancel_label);
+    cancel.add_css_class("korterm-modal-cancel");
+    {
+        let finish = Rc::clone(&finish);
+        cancel.connect_clicked(move |_| finish(false));
+    }
+
+    let accept = gtk4::Button::with_label(accept_label);
+    accept.add_css_class(match style {
+        ConfirmStyle::Primary => "suggested-action",
+        ConfirmStyle::Destructive => "destructive-action",
+    });
+    {
+        let finish = Rc::clone(&finish);
+        accept.connect_clicked(move |_| finish(true));
+    }
+
+    buttons.append(&cancel);
+    buttons.append(&accept);
+    body.append(&buttons);
+
+    window.set_child(Some(&body));
+    {
+        let done = Rc::clone(&done);
+        window.connect_close_request(move |_| {
+            if let Some(callback) = done.borrow_mut().take() {
+                callback(false);
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    let keys = gtk4::EventControllerKey::new();
+    {
+        let finish = Rc::clone(&finish);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                finish(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+    }
+    window.add_controller(keys);
+    window.set_default_widget(Some(&cancel));
+    window.present();
+    cancel.grab_focus();
+}
+
+/// Presents a rounded KorTerm alert/error modal window.
+pub(crate) fn alert(parent: Option<&gtk4::Window>, title: &str, detail: &str) {
+    if gdk::Display::default().is_none() {
+        return;
+    }
+    let window = gtk4::Window::builder()
+        .title(title)
+        .modal(true)
+        .resizable(false)
+        .default_width(430)
+        .build();
+    if let Some(parent) = parent {
+        window.set_transient_for(Some(parent));
+        window.set_destroy_with_parent(true);
+    }
+    style_window(&window, false);
+
+    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    body.add_css_class("korterm-modal-dialog-body");
+
+    let accent = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    accent.add_css_class("korterm-modal-accent");
+    accent.add_css_class("destructive");
+    body.append(&accent);
+
+    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    badge.add_css_class("korterm-modal-badge");
+    badge.add_css_class("destructive");
+    badge.set_hexpand(false);
+    badge.set_halign(gtk4::Align::Start);
+    badge.set_valign(gtk4::Align::Start);
+    let badge_icon = crate::tabler_icons::named_image("korterm-tabler-alert-triangle-symbolic");
+    badge_icon.set_pixel_size(18);
+    badge_icon.set_halign(gtk4::Align::Center);
+    badge_icon.set_valign(gtk4::Align::Center);
+    badge_icon.set_hexpand(true);
+    badge.append(&badge_icon);
+    header.append(&badge);
+
+    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    text_col.set_hexpand(true);
+    let heading = gtk4::Label::new(Some(title));
+    heading.set_xalign(0.0);
+    heading.set_wrap(true);
+    heading.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    heading.set_max_width_chars(46);
+    heading.add_css_class("korterm-modal-title");
+    text_col.append(&heading);
+
+    let mut detail_label: Option<gtk4::Label> = None;
+    if !detail.is_empty() {
+        let subtitle = gtk4::Label::new(Some(detail));
+        subtitle.set_xalign(0.0);
+        subtitle.set_wrap(true);
+        subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        subtitle.set_selectable(true);
+        subtitle.set_max_width_chars(52);
+        subtitle.add_css_class("korterm-modal-detail");
+        text_col.append(&subtitle);
+        detail_label = Some(subtitle);
+    }
+    header.append(&text_col);
+    body.append(&header);
+
+    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    buttons.add_css_class("korterm-modal-actions");
+    buttons.set_halign(gtk4::Align::End);
+    buttons.set_margin_top(4);
+
+    let ok = gtk4::Button::with_label(text("OK", "ОК"));
+    ok.add_css_class("suggested-action");
+    {
+        let weak = window.downgrade();
+        ok.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.close();
+            }
+        });
+    }
+    buttons.append(&ok);
+    body.append(&buttons);
+
+    window.set_child(Some(&body));
+    install_escape(&window);
+    window.set_default_widget(Some(&ok));
+    window.present();
+    if let Some(subtitle) = detail_label {
+        subtitle.select_region(0, 0);
+    }
+    ok.grab_focus();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::Rgb;
+
+    fn hex_rgb(hex: u32) -> Rgb {
+        Rgb {
+            r: (hex >> 16) as u8,
+            g: (hex >> 8) as u8,
+            b: hex as u8,
+        }
+    }
+
+    fn extract_recolored(recolored: &str, selector: &str, prop: &str) -> Rgb {
+        let block_start = recolored.find(selector).expect("selector present");
+        let block_end = recolored[block_start..]
+            .find('}')
+            .map(|end| block_start + end)
+            .expect("closing brace");
+        let block = &recolored[block_start..block_end];
+        let line = block
+            .lines()
+            .find(|line| line.trim_start().starts_with(prop))
+            .expect("property present");
+        let hex_pos = line.find('#').expect("hex color");
+        let hex = &line[hex_pos + 1..hex_pos + 7];
+        hex_rgb(u32::from_str_radix(hex, 16).expect("valid hex"))
+    }
+
+    #[test]
+    fn modal_colors_keep_contrast_in_dark_and_light() {
+        for theme in korterm_render::Theme::builtin() {
+            let recolored = crate::chrome_theme::recolor(STYLE, &theme);
+            let modal_bg = theme.from_nord_neutral(hex_rgb(0x343b49));
+            let header_bg = theme.from_nord_neutral(hex_rgb(0x2e3440));
+            let body_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window,\nwindow.korterm-modal-window.background,\nwindow.korterm-modal-window.csd,\nwindow.korterm-modal-window.dialog {",
+                "color:",
+            );
+            let header_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window.csd headerbar.korterm-modal-header,\nwindow.korterm-modal-window headerbar.korterm-modal-header {",
+                "color:",
+            );
+            let heading_fg = extract_recolored(&recolored, ".korterm-modal-title {", "color:");
+            let dim_fg = extract_recolored(&recolored, ".korterm-modal-detail {", "color:");
+            let lang_fg = extract_recolored(&recolored, ".korterm-code-lang {", "color:");
+            let error_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window.korterm-own-colors label.error {",
+                "color:",
+            );
+            let copy_fg = extract_recolored(&recolored, ".korterm-copy-button {", "color:");
+            let cancel_bg = theme.from_nord_neutral(hex_rgb(0x3b4252));
+            let cancel_fg = extract_recolored(
+                &recolored,
+                ".korterm-modal-actions button.korterm-modal-cancel {",
+                "color:",
+            );
+            let suggested_bg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.suggested-action {",
+                "background-color:",
+            );
+            let suggested_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.suggested-action {",
+                "color:",
+            );
+            let suggested_hover_bg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.suggested-action:hover {",
+                "background-color:",
+            );
+            let suggested_hover_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.suggested-action:hover {",
+                "color:",
+            );
+            let destructive_bg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.destructive-action {",
+                "background-color:",
+            );
+            let destructive_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.destructive-action {",
+                "color:",
+            );
+            let destructive_hover_bg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.destructive-action:hover {",
+                "background-color:",
+            );
+            let destructive_hover_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window button.destructive-action:hover {",
+                "color:",
+            );
+            let close_hover_bg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {",
+                "background-color:",
+            );
+            let close_hover_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {",
+                "color:",
+            );
+            let badge_fg = extract_recolored(&recolored, ".korterm-modal-badge {", "color:");
+
+            assert!(
+                korterm_render::contrast_ratio(body_fg, modal_bg) >= 4.5,
+                "{}: modal body contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(header_fg, header_bg) >= 4.5,
+                "{}: modal header contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(heading_fg, modal_bg) >= 4.5,
+                "{}: modal heading contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(dim_fg, modal_bg) >= 4.5,
+                "{}: modal detail contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(lang_fg, header_bg) >= 4.5,
+                "{}: code language label contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(error_fg, modal_bg) >= 4.5,
+                "{}: error label contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(copy_fg, header_bg) >= 4.5,
+                "{}: copy button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(cancel_fg, cancel_bg) >= 4.5,
+                "{}: cancel button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(suggested_fg, suggested_bg) >= 4.5,
+                "{}: suggested button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(suggested_hover_fg, suggested_hover_bg) >= 4.5,
+                "{}: suggested hover button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(destructive_fg, destructive_bg) >= 4.5,
+                "{}: destructive button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(destructive_hover_fg, destructive_hover_bg) >= 4.5,
+                "{}: destructive hover button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(close_hover_fg, close_hover_bg) >= 4.5,
+                "{}: close hover button contrast too low",
+                theme.name
+            );
+            assert!(
+                korterm_render::contrast_ratio(badge_fg, modal_bg) >= 3.0,
+                "{}: badge icon contrast too low",
+                theme.name
+            );
+        }
+    }
+}

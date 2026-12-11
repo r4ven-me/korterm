@@ -1,0 +1,20 @@
+[package]
+name = "korterm-core"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Terminal session core for KorTerm: PTY, VT state and events"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+# Pinned: alacritty_terminal has no stability guarantee for external users.
+alacritty_terminal = "=0.26.0"
+libc = "0.2"
+# The poller alacritty_terminal's event loop registers the PTY with; `TappedPty` passes it on.
+polling = "3"
+# Reuse the Unicode category tables already in the terminal dependency graph.
+regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-gencat"] }
+
+[dev-dependencies]
+tempfile = "3"

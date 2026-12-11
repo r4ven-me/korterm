@@ -1,0 +1,18 @@
+# Licences accepted for the Rust dependencies that end up in the Linux binary.
+# cargo-about fails when a dependency uses one that is not listed here.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unlicense",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "GPL-3.0-or-later",
+    "CDLA-Permissive-2.0",
+]
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true

@@ -1,0 +1,18 @@
+[Desktop Entry]
+Type=Application
+Name=KorTerm
+GenericName=Terminal Emulator
+GenericName[ru]=Эмулятор терминала
+Comment=Terminal emulator with GPU rendering, profiles and themes
+Comment[ru]=Эмулятор терминала с GPU-рендерингом, профилями и темами
+# @BINDIR@ is replaced by make install. Session PATH often lacks ~/.local/bin,
+# so launchers and the menu need an absolute path.
+Exec=@BINDIR@/korterm
+TryExec=@BINDIR@/korterm
+Icon=me.r4ven.KorTerm
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;command line;
+Keywords[ru]=терминал;оболочка;консоль;командная строка;
+StartupNotify=true
+StartupWMClass=korterm

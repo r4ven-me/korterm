@@ -1,0 +1,53 @@
+# Quick commands
+
+Quick commands is a plugin, off by default. It shows a thin bar under the terminal with one button
+per command, similar to XShell.
+
+Turn it on in Preferences > Plugins, or set `quick-commands: true` in `config.yaml`.
+The plugin's gear edits the list and sets both keys.
+
+## Using the bar
+
+- A click types the command into the focused pane.
+- A text that ends with a line break runs at once.
+- A text without a line break is only typed. Press Enter yourself.
+- A whole script works too. In bash, zsh and fish it arrives as one paste, so nothing runs before its last line break.
+- The vertical mouse wheel scrolls the bar horizontally.
+- A group button opens a vertically scrollable popover with its commands.
+
+## All-commands list
+
+**F3** opens a searchable list of every command, even when the bar is hidden.
+
+- Type to filter.
+- Up and Down select a result. Selection scrolls into view and focus stays in the search field.
+- Enter sends the selected command.
+
+The list caches its rows and search index. Changes to the commands clear the cache.
+
+## Menus
+
+Right-click a command button for:
+
+- Run
+- Type without Enter
+- Edit
+- Duplicate
+- Move
+- Move to group
+- Delete
+
+Right-click the bar to add a command or a new group.
+
+A group has a distinct button with a folder icon. Its menu can change or reset the icon.
+Deleting a group asks first. Its commands then appear in place as ordinary buttons.
+
+Commands and groups keep their mixed order. Hovering shows the full name.
+
+## Storage
+
+The commands live in `~/.config/korterm/quick-commands.yaml`.
+Every window shows a change at once.
+
+The bar's show-or-hide key has no default. You can set one in Shortcuts.
+The main menu also has "Quick commands bar".
