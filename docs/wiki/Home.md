@@ -17,7 +17,7 @@ It fits into Cinnamon and stays fast on large output. The default theme is Korno
 
 ## Links
 
-- Source: [git.r4ven.me/ivan/korterm](https://git.r4ven.me/ivan/korterm)
+- Source: [git.r4ven.me/apps/korterm](https://git.r4ven.me/apps/korterm)
 - Changes: see `CHANGELOG.md` in the repository.
 - Security reports: see `SECURITY.md` in the repository. Do not open a public issue for them.
 

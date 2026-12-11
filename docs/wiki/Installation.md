@@ -52,7 +52,7 @@ Details: [ivan/pkgs](https://git.r4ven.me/ivan/pkgs).
 ## Release files (.deb, .rpm, Arch)
 
 Download the package and `SHA256SUMS` from the
-[Releases](https://git.r4ven.me/ivan/korterm/releases) page, then:
+[Releases](https://git.r4ven.me/apps/korterm/releases) page, then:
 
 ```bash
 sha256sum -c SHA256SUMS --ignore-missing
@@ -105,4 +105,4 @@ Removal keeps your configuration and recordings.
 Run `scripts/build-packages.sh` from a clean checkout. The script writes `.deb`, `.rpm` and Arch
 packages to `dist/`. Packages are signed and published by the
 [pkgs](https://git.r4ven.me/ivan/pkgs) project: push the tag to `public`, then run
-`make release SRC=../korterm/dist REPO=ivan/korterm TAG=vX.Y.Z` there.
+`make release SRC=../korterm/dist REPO=apps/korterm TAG=vX.Y.Z` there.

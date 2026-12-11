@@ -10,7 +10,7 @@ make packages   # .deb, .rpm and Arch packages in dist/ (needs Docker)
 ```
 
 Before you send a change, run `make check`. It must pass with no warnings.
-See [CONTRIBUTING.md](https://git.r4ven.me/ivan/korterm/src/branch/main/CONTRIBUTING.md) for the full guide.
+See [CONTRIBUTING.md](https://git.r4ven.me/apps/korterm/src/branch/main/CONTRIBUTING.md) for the full guide.
 
 ## Crates
 

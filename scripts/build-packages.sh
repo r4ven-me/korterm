@@ -102,7 +102,7 @@ Architecture: $arch
 Installed-Size: $size
 Depends: $depends, librsvg2-common, fonts-dejavu-core|fonts-dejavu
 Maintainer: Ivan Cherniy <noreply@r4ven.me>
-Homepage: https://git.r4ven.me/ivan/korterm
+Homepage: https://git.r4ven.me/apps/korterm
 Description: KorTerm, a terminal emulator with GPU rendering
  Terminal emulator with OpenGL rendering, tabs, splits, profiles,
  colour themes, SSH host groups and session recording.
@@ -150,7 +150,7 @@ Version: $rpm_version
 Release: 1
 Summary: KorTerm, a terminal emulator with GPU rendering
 License: GPL-3.0-or-later
-URL: https://git.r4ven.me/ivan/korterm
+URL: https://git.r4ven.me/apps/korterm
 BuildArch: $machine
 AutoReqProv: no
 Requires: librsvg2
@@ -187,7 +187,7 @@ cp -a "$rpm_root/." "$arch_root/"
     echo "pkgbase = korterm"
     echo "pkgver = ${arch_version}-1"
     echo "pkgdesc = KorTerm, a terminal emulator with GPU rendering"
-    echo "url = https://git.r4ven.me/ivan/korterm"
+    echo "url = https://git.r4ven.me/apps/korterm"
     echo "builddate = $(date +%s)"
     echo "packager = Ivan Cherniy <noreply@r4ven.me>"
     echo "size = $(du -sb "$arch_root" | cut -f1)"

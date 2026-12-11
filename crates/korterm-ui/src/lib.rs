@@ -2537,7 +2537,7 @@ impl Ui {
         let links = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         links.set_halign(gtk4::Align::Center);
         links.append(&gtk4::LinkButton::with_label(
-            "https://git.r4ven.me/ivan/korterm",
+            "https://git.r4ven.me/apps/korterm",
             "Git",
         ));
         links.append(&gtk4::LinkButton::with_label(

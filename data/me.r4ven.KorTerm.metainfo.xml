@@ -19,9 +19,9 @@
   <developer id="me.r4ven">
     <name>Ivan Cherniy</name>
   </developer>
-  <url type="homepage">https://git.r4ven.me/ivan/korterm</url>
-  <url type="bugtracker">https://git.r4ven.me/ivan/korterm/issues</url>
-  <url type="vcs-browser">https://git.r4ven.me/ivan/korterm</url>
+  <url type="homepage">https://git.r4ven.me/apps/korterm</url>
+  <url type="bugtracker">https://git.r4ven.me/apps/korterm/issues</url>
+  <url type="vcs-browser">https://git.r4ven.me/apps/korterm</url>
   <provides>
     <binary>korterm</binary>
   </provides>

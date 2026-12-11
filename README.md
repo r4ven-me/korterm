@@ -16,7 +16,7 @@ Built on `alacritty_terminal` and GTK 4 with OpenGL. It fits Cinnamon and stays 
 ## Install
 
 Debian, Ubuntu, Linux Mint, Fedora and Arch packages are on [pkgs.r4ven.me](https://pkgs.r4ven.me).
-Release files are on the [Releases](https://git.r4ven.me/ivan/korterm/releases) page.
+Release files are on the [Releases](https://git.r4ven.me/apps/korterm/releases) page.
 
 From source:
 
@@ -32,7 +32,7 @@ installation, features, configuration, themes, plugins, AI assistant and develop
 
 ## Author
 
-[Ivan Cherniy](https://r4ven.me). Source: [git.r4ven.me/ivan/korterm](https://git.r4ven.me/ivan/korterm).
+[Ivan Cherniy](https://r4ven.me). Source: [git.r4ven.me/apps/korterm](https://git.r4ven.me/apps/korterm).
 
 ## License
 
