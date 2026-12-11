@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+- Updated repository links (`https://git.r4ven.me/apps/korterm`) across package metadata, About dialog, AppStream metadata, man page, and documentation.
+
 ## 0.9.0
 
 - Seeded starter quick-command examples (`3` folders of common diagnostics + `3` standalone commands, localized for Russian/English) on first launch when `quick-commands.yaml` does not exist yet, without overwriting existing or user-cleared files.

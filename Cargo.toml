@@ -19,7 +19,7 @@ members = ["crates/korterm-ai", "crates/korterm-core", "crates/korterm-quick", "
 resolver = "2"
 
 [workspace.package]
-version = "0.9.0"
+version = "0.9.1"
 
 # Keep routine builds small; enable symbols explicitly when investigating a problem.
 [profile.dev]
