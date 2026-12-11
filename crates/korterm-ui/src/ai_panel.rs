@@ -2615,6 +2615,8 @@ impl Inner {
         outer.set_margin_bottom(12);
         outer.set_margin_start(12);
         outer.set_margin_end(12);
+        outer.set_hexpand(true);
+        outer.set_vexpand(true);
         let heading = gtk4::Label::new(Some(&conversation.title));
         heading.set_xalign(0.0);
         heading.add_css_class("title-3");
@@ -2646,7 +2648,7 @@ impl Inner {
             move |_| window.close()
         });
         outer.append(&close);
-        window.set_child(Some(&outer));
+        window.set_child(Some(&crate::modal::wrap_body(&outer)));
         window.present();
     }
 
@@ -3036,6 +3038,8 @@ impl Inner {
         content.set_margin_bottom(12);
         content.set_margin_start(12);
         content.set_margin_end(12);
+        content.set_hexpand(true);
+        content.set_vexpand(true);
         let editor = gtk4::TextView::new();
         editor.set_monospace(true);
         editor.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -3083,7 +3087,7 @@ impl Inner {
                 window.close();
             });
         }
-        window.set_child(Some(&content));
+        window.set_child(Some(&crate::modal::wrap_body(&content)));
         window.present();
     }
 

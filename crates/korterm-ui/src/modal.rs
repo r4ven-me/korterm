@@ -576,6 +576,14 @@ fn apply_body_clip(window: &gtk4::Window) {
     }
 }
 
+/// Wraps `content` in an unmargined container for `window.set_child` so the rounded
+/// `.korterm-modal-body` clip hugs the outer window border rather than `content`'s margins.
+pub(crate) fn wrap_body(content: &impl IsA<gtk4::Widget>) -> gtk4::Box {
+    let shell = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    shell.append(content);
+    shell
+}
+
 /// Applies KorTerm's rounded CSD modal styling and theme class to `window`.
 ///
 /// Preserves any existing `HeaderBar` titlebar if already set (such as the recordings browser).

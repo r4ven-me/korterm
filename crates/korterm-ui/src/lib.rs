@@ -2577,7 +2577,7 @@ impl Ui {
                 "О программе Korvus Terminal",
             ))
             .resizable(false)
-            .child(&column)
+            .child(&modal::wrap_body(&column))
             .build();
         modal::style_window(&window, false);
         modal::install_escape(&window);

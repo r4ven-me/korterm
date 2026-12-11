@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Secondary windows (paste dialog, icon picker, saved conversations and prompt editor, About, password and progress prompts) clip their rounded bottom corners at the window border instead of inside the content margins.
+- Each Preferences page scrolls on its own and keeps the tab row visible. The tab row scrolls when it is wider than the window.
+
 ## 0.9.1
 
 - Updated repository links (`https://git.r4ven.me/apps/korterm`) across package metadata, About dialog, AppStream metadata, man page, and documentation.

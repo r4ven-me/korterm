@@ -231,15 +231,17 @@ pub fn open(ui: &Ui) {
                 notebook.remove_page(Some(0));
             }
             notebook.append_page(
-                &system_page(&state, &edit),
+                &scrolled_page(&system_page(&state, &edit)),
                 Some(&gtk4::Label::new(Some(text("System", "Система")))),
             );
             notebook.append_page(
-                &profiles_page(&ui, &state, &edit, &status, &failed, rebuild),
+                &scrolled_page(&profiles_page(
+                    &ui, &state, &edit, &status, &failed, rebuild,
+                )),
                 Some(&gtk4::Label::new(Some(text("Profiles", "Профили")))),
             );
             notebook.append_page(
-                &appearance_page(
+                &scrolled_page(&appearance_page(
                     &ui,
                     &state,
                     &edit,
@@ -248,19 +250,19 @@ pub fn open(ui: &Ui) {
                     &status,
                     &failed,
                     rebuild,
-                ),
+                )),
                 Some(&gtk4::Label::new(Some(text("Appearance", "Оформление")))),
             );
             notebook.append_page(
-                &behaviour_page(&state.borrow(), &edit),
+                &scrolled_page(&behaviour_page(&state.borrow(), &edit)),
                 Some(&gtk4::Label::new(Some(text("Behavior", "Поведение")))),
             );
             notebook.append_page(
-                &crate::plugins::page(&state, &edit),
+                &scrolled_page(&crate::plugins::page(&state, &edit)),
                 Some(&gtk4::Label::new(Some(text("Plugins", "Плагины")))),
             );
             notebook.append_page(
-                &shortcuts_page(&state, &edit),
+                &scrolled_page(&shortcuts_page(&state, &edit)),
                 Some(&gtk4::Label::new(Some(text(
                     "Shortcuts",
                     "Сочетания клавиш",
@@ -284,16 +286,15 @@ pub fn open(ui: &Ui) {
     column.set_margin_bottom(12);
     column.set_margin_start(12);
     column.set_margin_end(12);
-    // The pages are scrolled, so the window does not grow with the tallest page.
-    let scroller = gtk4::ScrolledWindow::new();
-    scroller.set_child(Some(&notebook));
-    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    scroller.set_propagate_natural_height(false);
-    scroller.set_min_content_height(240);
-    scroller.set_vexpand(true);
-    column.append(&scroller);
+    column.set_hexpand(true);
+    column.set_vexpand(true);
+    notebook.set_scrollable(true);
+    notebook.set_hexpand(true);
+    notebook.set_vexpand(true);
+    column.append(&notebook);
     column.append(&footer);
 
+    let body = crate::modal::wrap_body(&column);
     let window = gtk4::Window::builder()
         .title(text("KorTerm preferences", "Настройки KorTerm"))
         .transient_for(&ui.window)
@@ -301,7 +302,7 @@ pub fn open(ui: &Ui) {
         .default_width(620)
         .default_height(620)
         .resizable(true)
-        .child(&column)
+        .child(&body)
         .build();
     crate::modal::style_window(&window, true);
     crate::modal::install_escape(&window);
@@ -317,6 +318,18 @@ pub fn open(ui: &Ui) {
     }
     protect_unsaved_close(&window, failed);
     window.present();
+}
+
+fn scrolled_page(child: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
+    let widget = child.as_ref();
+    widget.set_margin_bottom(12);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_child(Some(widget));
+    scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(false);
+    scroller.set_min_content_height(240);
+    scroller.set_vexpand(true);
+    scroller
 }
 
 fn system_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Grid {
@@ -2578,5 +2591,81 @@ mod tests {
         while glib::MainContext::default().iteration(false) {}
         assert!(captured_weak.upgrade().is_none());
         assert!(slot_for_check.upgrade().is_none());
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_preferences_pages_scroll_independently_and_body_has_no_outer_margin() {
+        gtk4::init().unwrap();
+        let state = Rc::new(RefCell::new(Settings::default()));
+        let edit: Edit = Rc::new(|_| {});
+
+        let notebook = gtk4::Notebook::new();
+        notebook.set_scrollable(true);
+        notebook.set_hexpand(true);
+        notebook.set_vexpand(true);
+        let system_scroll = scrolled_page(&system_page(&state, &edit));
+        let shortcuts_scroll = scrolled_page(&shortcuts_page(&state, &edit));
+        notebook.append_page(&system_scroll, Some(&gtk4::Label::new(Some("System"))));
+        notebook.append_page(
+            &shortcuts_scroll,
+            Some(&gtk4::Label::new(Some("Shortcuts"))),
+        );
+
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        footer.append(&close_button());
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        column.set_margin_top(12);
+        column.set_margin_bottom(12);
+        column.set_margin_start(12);
+        column.set_margin_end(12);
+        column.set_hexpand(true);
+        column.set_vexpand(true);
+        column.append(&notebook);
+        column.append(&footer);
+
+        let body = crate::modal::wrap_body(&column);
+        let window = gtk4::Window::builder()
+            .default_width(620)
+            .default_height(620)
+            .child(&body)
+            .build();
+        crate::modal::style_window(&window, true);
+        window.present();
+
+        let pump = |millis| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        pump(250);
+
+        let child = window.child().unwrap();
+        assert_eq!(child.margin_top(), 0);
+        assert_eq!(child.margin_bottom(), 0);
+        assert_eq!(child.margin_start(), 0);
+        assert_eq!(child.margin_end(), 0);
+
+        let sys_adj = system_scroll.vadjustment();
+        assert!(
+            sys_adj.upper() <= sys_adj.page_size() + 1.0,
+            "System page should not scroll into empty space: upper={}, page_size={}",
+            sys_adj.upper(),
+            sys_adj.page_size()
+        );
+
+        notebook.set_current_page(Some(1));
+        pump(150);
+        let short_adj = shortcuts_scroll.vadjustment();
+        assert!(
+            short_adj.upper() > sys_adj.upper() + 100.0,
+            "Shortcuts page ({}) should be much taller than System page ({})",
+            short_adj.upper(),
+            sys_adj.upper()
+        );
+
+        window.destroy();
     }
 }

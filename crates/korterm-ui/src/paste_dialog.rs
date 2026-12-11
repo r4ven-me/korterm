@@ -198,10 +198,12 @@ pub fn open(
     content.set_margin_bottom(12);
     content.set_margin_start(12);
     content.set_margin_end(12);
+    content.set_hexpand(true);
+    content.set_vexpand(true);
     content.append(&scroll);
     content.append(&options);
     content.append(&buttons);
-    window.set_child(Some(&content));
+    window.set_child(Some(&crate::modal::wrap_body(&content)));
 
     // Capture phase, so Ctrl+Enter pastes before the text view takes Enter as a new line.
     let keys = gtk4::EventControllerKey::new();

@@ -667,6 +667,7 @@ fn ask_password(session: Session, parent: &gtk4::Window, initial_error: Option<S
     column.set_margin_bottom(16);
     column.set_margin_start(16);
     column.set_margin_end(16);
+    column.set_hexpand(true);
     let entry = gtk4::PasswordEntry::new();
     entry.set_show_peek_icon(true);
     let remember = gtk4::CheckButton::with_label(text(
@@ -680,7 +681,7 @@ fn ask_password(session: Session, parent: &gtk4::Window, initial_error: Option<S
     column.append(&remember);
     column.append(&error);
     column.append(&button);
-    window.set_child(Some(&column));
+    window.set_child(Some(&crate::modal::wrap_body(&column)));
     let weak = window.downgrade();
     let parent = parent.downgrade();
     let weak_entry = entry.downgrade();
@@ -755,7 +756,7 @@ fn load_preview(
     stop.set_margin_bottom(16);
     stop.set_margin_start(20);
     stop.set_margin_end(20);
-    progress.set_child(Some(&stop));
+    progress.set_child(Some(&crate::modal::wrap_body(&stop)));
     let weak_progress = progress.downgrade();
     stop.connect_clicked(move |_| {
         if let Some(window) = weak_progress.upgrade() {

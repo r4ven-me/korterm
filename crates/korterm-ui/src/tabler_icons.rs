@@ -276,6 +276,8 @@ pub fn pick(
     root.set_margin_bottom(12);
     root.set_margin_start(12);
     root.set_margin_end(12);
+    root.set_hexpand(true);
+    root.set_vexpand(true);
 
     let search = gtk4::SearchEntry::new();
     search.set_placeholder_text(Some(crate::i18n::text(
@@ -437,7 +439,7 @@ pub fn pick(
     actions.append(&cancel);
     actions.append(&apply);
     root.append(&actions);
-    window.set_child(Some(&root));
+    window.set_child(Some(&crate::modal::wrap_body(&root)));
 
     let chosen: Chosen = Rc::new(RefCell::new(Some(Box::new(selected))));
     search.connect_search_changed({
@@ -508,7 +510,16 @@ mod tests {
                     .filter(|w| w.transient_for().as_ref() == Some(&parent))
             })
             .unwrap();
-        let root = window.child().unwrap().downcast::<gtk4::Box>().unwrap();
+        let shell = window.child().unwrap().downcast::<gtk4::Box>().unwrap();
+        assert_eq!(shell.margin_top(), 0);
+        assert_eq!(shell.margin_bottom(), 0);
+        assert_eq!(shell.margin_start(), 0);
+        assert_eq!(shell.margin_end(), 0);
+        let root = shell
+            .first_child()
+            .unwrap()
+            .downcast::<gtk4::Box>()
+            .unwrap();
         let search = root
             .first_child()
             .unwrap()
