@@ -296,6 +296,7 @@ Types: deb
 URIs: ${REPO_BASE}/deb
 Suites: stable
 Components: main
+Architectures: amd64
 Signed-By: /etc/apt/keyrings/r4ven-pkgs.asc
 EOF
 

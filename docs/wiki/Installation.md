@@ -24,6 +24,7 @@ Types: deb
 URIs: https://pkgs.r4ven.me/deb
 Suites: stable
 Components: main
+Architectures: amd64
 Signed-By: /etc/apt/keyrings/r4ven-pkgs.asc
 EOF
 sudo apt update && sudo apt install korterm
