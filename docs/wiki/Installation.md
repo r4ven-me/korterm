@@ -2,7 +2,7 @@
 
 ## Quick install script
 
-[install.sh](../../install.sh) verifies OS, architecture (`x86_64`), glibc (>= 2.39) and the repository GPG key fingerprint (`481330D29FA72793AB96593077E42C668BED0B72`), configures the [pkgs.r4ven.me](https://pkgs.r4ven.me) repository and installs `korterm` (`--dry-run`, `--repo-only`, `--yes`):
+[install.sh](https://git.r4ven.me/apps/korterm/src/branch/main/install.sh) verifies OS, architecture (`x86_64`), glibc (>= 2.39) and the repository GPG key fingerprint (`481330D29FA72793AB96593077E42C668BED0B72`), configures the [pkgs.r4ven.me](https://pkgs.r4ven.me) repository and installs `korterm` (`--dry-run`, `--repo-only`, `--yes`):
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://git.r4ven.me/apps/korterm/raw/branch/main/install.sh -o install.sh
