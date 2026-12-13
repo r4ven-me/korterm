@@ -5,6 +5,8 @@
 - The SSH hosts and AI assistant panels can be set to open in new windows.
 
 - Tabs restore their local title when an SSH command started from a local shell ends.
+- Made the About window more compact, refreshed its description, and added links to the project site and packages.
+- Added optional initial window sizing in terminal columns and rows under Preferences → Appearance.
 
 - Secondary windows (paste dialog, icon picker, saved conversations and prompt editor, About, password and progress prompts) clip their rounded bottom corners at the window border instead of inside the content margins.
 - Each Preferences page scrolls on its own and keeps the tab row visible. The tab row scrolls when it is wider than the window.

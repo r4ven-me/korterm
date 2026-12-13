@@ -1004,8 +1004,14 @@ const ABOUT_LOGO_SIZE: i32 = 220;
 fn app_logo() -> Option<gtk4::gdk::Texture> {
     let stream =
         gtk4::gio::MemoryInputStream::from_bytes(&gtk4::glib::Bytes::from_static(APP_LOGO));
-    let pixbuf =
-        gtk4::gdk_pixbuf::Pixbuf::from_stream(&stream, None::<&gtk4::gio::Cancellable>).ok()?;
+    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &stream,
+        ABOUT_LOGO_SIZE,
+        ABOUT_LOGO_SIZE,
+        true,
+        None::<&gtk4::gio::Cancellable>,
+    )
+    .ok()?;
     Some(gtk4::gdk::Texture::for_pixbuf(&pixbuf))
 }
 
@@ -2228,6 +2234,18 @@ fn open_window(
     // Realizing creates the GL context and pre-rasterizes common glyphs without mapping the
     // native window. This keeps --hidden flicker-free while making its first reveal responsive.
     gtk4::prelude::WidgetExt::realize(&area);
+    if let Some(grid) = startup.settings.initial_window_grid {
+        let t = terminal.borrow();
+        if let Some(metrics) = metrics_at(&t, t.default_points) {
+            let (width, height) = initial_grid_size(grid, metrics, t.scale, t.behavior.padding);
+            let extra_height = if quick.widget.is_visible() {
+                quick.widget.measure(gtk4::Orientation::Vertical, width).0
+            } else {
+                0
+            };
+            window.set_default_size(width, height + extra_height);
+        }
+    }
     if primary && start_hidden && tray_manager.available() {
         window.set_visible(false);
     } else {
@@ -2563,8 +2581,8 @@ impl Ui {
         )));
         version.add_css_class("dim-label");
         let description = gtk4::Label::new(Some(i18n::text(
-            "A Linux terminal emulator with GPU rendering, tabs, splits, profiles and themes.",
-            "Эмулятор терминала Linux с GPU-рендерингом, вкладками, разделением, профилями и темами.",
+            "A GPU-accelerated terminal for Linux, written in Rust, with quick commands, an SSH manager, session recording, and AI integration.",
+            "GPU-терминал на Rust для Linux с быстрыми командами, SSH-менеджером, записью сессий и AI-интеграцией.",
         )));
         description.set_wrap(true);
         description.set_justify(gtk4::Justification::Center);
@@ -2585,6 +2603,17 @@ impl Ui {
             "GPL-3.0-or-later",
         ));
 
+        let project_links = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        project_links.set_halign(gtk4::Align::Center);
+        project_links.append(&gtk4::LinkButton::with_label(
+            "https://korterm.r4ven.me",
+            i18n::text("Project website", "Сайт проекта"),
+        ));
+        project_links.append(&gtk4::LinkButton::with_label(
+            "https://pkgs.r4ven.me",
+            i18n::text("Packages", "Пакеты"),
+        ));
+
         let copyright = gtk4::Label::new(Some("Copyright \u{a9} 2026 Ivan Cherniy"));
         copyright.add_css_class("dim-label");
 
@@ -2600,6 +2629,7 @@ impl Ui {
             version.upcast_ref(),
             description.upcast_ref(),
             links.upcast_ref(),
+            project_links.upcast_ref(),
             copyright.upcast_ref(),
         ] {
             column.append(child);
@@ -5119,6 +5149,23 @@ fn focused_points(t: &Terminal) -> f32 {
         .map_or(t.default_points, |pane| pane.points)
 }
 
+/// Logical size of an unsplit grid, including its tab row and terminal padding.
+fn initial_grid_size(
+    grid: settings::WindowGrid,
+    metrics: korterm_render::CellMetrics,
+    scale: f32,
+    padding: f32,
+) -> (i32, i32) {
+    let pad = (padding * scale).round() * 2.0;
+    let tab_row = ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round();
+    let width = f32::from(grid.columns) * metrics.width + pad;
+    let height = f32::from(grid.rows) * metrics.height + pad + tab_row;
+    (
+        (width / scale).ceil() as i32,
+        (height / scale).ceil() as i32,
+    )
+}
+
 /// Sizes every pane's grid to its rectangle, using the metrics of its own font size.
 fn fit_grid(t: &mut Terminal) {
     ensure_tab_atlases(t);
@@ -6129,6 +6176,33 @@ fn local_session_options(settings: &Settings) -> SessionOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_window_grid_fits_fractional_cells_at_multiple_scales() {
+        let requested = settings::WindowGrid {
+            columns: 101,
+            rows: 33,
+        };
+        let padding = 5.0;
+        for scale in [1.0, 2.0] {
+            let metrics = korterm_render::CellMetrics {
+                width: 8.25 * scale,
+                height: 17.5 * scale,
+                baseline: 13.0 * scale,
+            };
+            let (width, height) = initial_grid_size(requested, metrics, scale, padding);
+            let pad = (padding * scale).round() * 2.0;
+            let row = ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round();
+            assert_eq!(
+                grid_size(
+                    metrics,
+                    width as f32 * scale - pad,
+                    height as f32 * scale - pad - row
+                ),
+                (usize::from(requested.columns), usize::from(requested.rows)),
+            );
+        }
+    }
 
     #[test]
     fn tab_rows_are_the_group_area_above_the_panes() {
