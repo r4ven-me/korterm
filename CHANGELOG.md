@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.2
+
 - The SSH hosts and AI assistant panels can be set to open in new windows.
 
 - Tabs restore their local title when an SSH command started from a local shell ends.
