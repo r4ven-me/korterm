@@ -111,6 +111,27 @@ pub enum LanguagePreference {
     Russian,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowGrid {
+    pub columns: u16,
+    pub rows: u16,
+}
+
+impl WindowGrid {
+    pub(crate) const COLUMNS: std::ops::RangeInclusive<u16> = 20..=500;
+    pub(crate) const ROWS: std::ops::RangeInclusive<u16> = 5..=200;
+}
+
+impl Default for WindowGrid {
+    fn default() -> Self {
+        Self {
+            columns: 80,
+            rows: 24,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -122,6 +143,11 @@ pub struct Settings {
     )]
     pub interface_scale: u32,
     pub font: FontSettings,
+    #[serde(
+        rename = "initial-window-grid",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub initial_window_grid: Option<WindowGrid>,
     /// Name of a built-in or user theme.
     pub theme: String,
     /// Whether indexed colors 16–255 are adapted to the theme.
@@ -456,6 +482,7 @@ impl Default for Settings {
             language: LanguagePreference::System,
             interface_scale: 100,
             font: FontSettings::default(),
+            initial_window_grid: None,
             theme: DEFAULT_THEME.to_string(),
             adapt_extended_colors: false,
             minimum_contrast: None,
@@ -881,6 +908,28 @@ impl Settings {
                     self.interface_scale
                 )
             }));
+        }
+        if let Some(grid) = self.initial_window_grid {
+            for (name, value, range) in [
+                ("columns", grid.columns, WindowGrid::COLUMNS),
+                ("rows", grid.rows, WindowGrid::ROWS),
+            ] {
+                if !range.contains(&value) {
+                    return Err(SettingsError::Invalid(if crate::i18n::is_russian() {
+                        format!(
+                            "initial-window-grid.{name}: допустимо {}..={}, получено {value}",
+                            range.start(),
+                            range.end()
+                        )
+                    } else {
+                        format!(
+                            "initial-window-grid.{name} must be {}..={}, got {value}",
+                            range.start(),
+                            range.end()
+                        )
+                    }));
+                }
+            }
         }
         validate_font_size(self.font.size)?;
         validate_font_spacing(&self.font)?;
@@ -1663,6 +1712,33 @@ profiles:
         assert!(!s.scroll_on_keystroke);
         assert!(Settings::parse("padding: 100\n").is_err());
         assert!(Settings::parse("bell: loud\n").is_err());
+    }
+
+    #[test]
+    fn initial_window_grid_defaults_validates_and_round_trips() {
+        let defaults = Settings::parse("{}").unwrap();
+        assert_eq!(defaults.initial_window_grid, None);
+        assert!(!serde_yaml_ng::to_string(&defaults)
+            .unwrap()
+            .contains("initial-window-grid"));
+        let settings = Settings::parse("initial-window-grid: {columns: 120, rows: 35}").unwrap();
+        assert_eq!(
+            settings.initial_window_grid,
+            Some(WindowGrid {
+                columns: 120,
+                rows: 35
+            })
+        );
+        assert_eq!(
+            Settings::parse(&serde_yaml_ng::to_string(&settings).unwrap()).unwrap(),
+            settings
+        );
+        for (columns, rows) in [(19, 24), (501, 24), (80, 4), (80, 201)] {
+            assert!(Settings::parse(&format!(
+                "initial-window-grid: {{columns: {columns}, rows: {rows}}}"
+            ))
+            .is_err());
+        }
     }
 
     #[test]

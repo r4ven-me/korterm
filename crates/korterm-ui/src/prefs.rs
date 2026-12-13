@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use korterm_render::{Palette, Theme};
 
 use crate::i18n::text;
-use crate::settings::{LanguagePreference, Settings};
+use crate::settings::{LanguagePreference, Settings, WindowGrid};
 use crate::Ui;
 
 /// Applies a change to the working settings.
@@ -471,7 +471,74 @@ fn appearance_page(
         "Оформление терминала",
     )));
     page.append(&visual_page(&state.borrow(), edit));
+    page.append(&section_header(text(
+        "Initial window size",
+        "Начальный размер окна",
+    )));
+    page.append(&window_grid_page(state.borrow().initial_window_grid, edit));
     page
+}
+
+fn window_grid_page(initial: Option<WindowGrid>, edit: &Edit) -> gtk4::Grid {
+    let grid = grid();
+    let value = Rc::new(Cell::new(initial.unwrap_or_default()));
+    let enabled = switch(initial.is_some(), {
+        let edit = Rc::clone(edit);
+        let value = Rc::clone(&value);
+        move |on| {
+            let next = on.then(|| value.get());
+            edit(&move |s| s.initial_window_grid = next);
+        }
+    });
+    row(
+        &grid,
+        0,
+        text("Set size for new windows", "Задавать размер новых окон"),
+        &enabled,
+    );
+
+    for (line, label, range, columns) in [
+        (1, text("Columns", "Столбцы"), WindowGrid::COLUMNS, true),
+        (2, text("Rows", "Строки"), WindowGrid::ROWS, false),
+    ] {
+        let count = if columns {
+            value.get().columns
+        } else {
+            value.get().rows
+        };
+        let field = spin(
+            f64::from(*range.start()),
+            f64::from(*range.end()),
+            1.0,
+            f64::from(count),
+            {
+                let edit = Rc::clone(edit);
+                let value = Rc::clone(&value);
+                move |count| {
+                    let mut next = value.get();
+                    if columns {
+                        next.columns = count.round() as u16;
+                    } else {
+                        next.rows = count.round() as u16;
+                    }
+                    value.set(next);
+                    edit(&move |s| {
+                        if s.initial_window_grid.is_some() {
+                            s.initial_window_grid = Some(next);
+                        }
+                    });
+                }
+            },
+        );
+        field.set_numeric(true);
+        field.set_snap_to_ticks(true);
+        enabled
+            .bind_property("active", &field, "sensitive")
+            .sync_create()
+            .build();
+        row(&grid, line, label, &field);
+    }
+    grid
 }
 
 #[allow(clippy::too_many_arguments)]
