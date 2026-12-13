@@ -246,6 +246,25 @@ fn dialog_size(width: i32, height: i32) -> (i32, i32) {
 }
 
 /// The SSH hosts plugin settings: file manager, panel shortcut, and automatic tab grouping.
+pub(crate) fn startup_panel_row(
+    grid: &gtk4::Grid,
+    line: i32,
+    active: bool,
+    edit: &Edit,
+    set: fn(&mut Settings, bool),
+) {
+    let label = text(
+        "Show the panel in new windows",
+        "Показывать панель в новых окнах",
+    );
+    let visible = switch(active, {
+        let edit = Rc::clone(edit);
+        move |on| edit(&move |settings| set(settings, on))
+    });
+    visible.update_property(&[gtk4::accessible::Property::Label(label)]);
+    row(grid, line, label, &visible);
+}
+
 fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let grid = grid();
 
@@ -334,6 +353,15 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     group_note.set_max_width_chars(40);
     group_note.add_css_class("dim-label");
     grid.attach(&group_note, 0, 4, 2, 1);
+    startup_panel_row(
+        &grid,
+        5,
+        state.borrow().ssh_manager_panel_visible,
+        edit,
+        |s, on| {
+            s.ssh_manager_panel_visible = on;
+        },
+    );
 
     let note = gtk4::Label::new(Some(text(
         "“Open SFTP in file manager” in a host's menu runs the command with an sftp:// address \

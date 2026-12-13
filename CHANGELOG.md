@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The SSH hosts and AI assistant panels can be set to open in new windows.
+
 - Tabs restore their local title when an SSH command started from a local shell ends.
 
 - Secondary windows (paste dialog, icon picker, saved conversations and prompt editor, About, password and progress prompts) clip their rounded bottom corners at the window border instead of inside the content margins.

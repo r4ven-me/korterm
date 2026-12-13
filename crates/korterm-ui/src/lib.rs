@@ -1329,6 +1329,9 @@ fn open_window(
     {
         hosts.attach(Rc::downgrade(&ui), &body);
         ui.show_hosts_manager(startup.settings.ssh_manager);
+        if startup.settings.ssh_manager && startup.settings.ssh_manager_panel_visible {
+            hosts.widget.set_visible(true);
+        }
         let weak = Rc::downgrade(&ui);
         let action = gio::SimpleAction::new("toggle-hosts", None);
         action.connect_activate(move |_, _| {
@@ -2218,6 +2221,9 @@ fn open_window(
             }
             glib::ControlFlow::Continue
         });
+    }
+    if startup.settings.ai_assistant && startup.settings.ai_assistant_panel_visible {
+        ai.show_at_startup();
     }
     // Realizing creates the GL context and pre-rasterizes common glyphs without mapping the
     // native window. This keeps --hidden flicker-free while making its first reveal responsive.

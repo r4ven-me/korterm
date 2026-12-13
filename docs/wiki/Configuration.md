@@ -98,6 +98,7 @@ link-url: true
 | Key | Default | Meaning |
 |---|---|---|
 | `ssh-manager` | `false` | SSH hosts plugin. See [SSH hosts](Plugin-SSH-Hosts). |
+| `ssh-manager-panel-visible` | `false` | Show the SSH hosts panel in new windows when the plugin is enabled. |
 | `ssh-file-manager` | empty | Command that opens an `sftp://` address. Empty uses the system default. |
 | `ssh-auto-group` | `false` | SSH connections open in tab groups named after their host groups. |
 | `quick-commands` | `false` | Quick commands plugin. See [Quick commands](Plugin-Quick-Commands). |
@@ -105,6 +106,7 @@ link-url: true
 | `session-recording` | `false` | Session recording plugin. Turning it off ends every recording. See [Session recording](Plugin-Session-Recording). |
 | `record-always` | `false` | Record every pane of every window from its start, while session recording is on. |
 | `ai-assistant` | `false` | AI chat panel. See [AI assistant](Plugin-AI-Assistant). |
+| `ai-assistant-panel-visible` | `false` | Show the AI assistant panel in new windows when the plugin is enabled. |
 
 ### Window and startup
 

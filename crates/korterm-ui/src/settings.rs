@@ -188,6 +188,9 @@ pub struct Settings {
     /// Whether the SSH host list (header button and side panel) is available.
     #[serde(rename = "ssh-manager")]
     pub ssh_manager: bool,
+    /// Whether new windows show the enabled SSH host panel.
+    #[serde(rename = "ssh-manager-panel-visible")]
+    pub ssh_manager_panel_visible: bool,
     /// Whether SSH connections use tab groups based on their host groups.
     #[serde(rename = "ssh-auto-group")]
     pub ssh_auto_group: bool,
@@ -210,6 +213,9 @@ pub struct Settings {
     /// Whether the AI assistant (a chat panel; providers and models in `ai.yaml`) is available.
     #[serde(rename = "ai-assistant")]
     pub ai_assistant: bool,
+    /// Whether new windows show the enabled AI assistant panel.
+    #[serde(rename = "ai-assistant-panel-visible")]
+    pub ai_assistant_panel_visible: bool,
 
     /// Keys of the removed quick terminal mode, and of `korec-path` (the recording plugin no
     /// longer spawns `korec`, so there is nothing left to point at). They still load, so an old
@@ -473,6 +479,7 @@ impl Default for Settings {
             double_click_empty_tab_bar_new_tab: false,
             middle_click_tab_close: false,
             ssh_manager: false,
+            ssh_manager_panel_visible: false,
             ssh_auto_group: false,
             ssh_file_manager: String::new(),
             quick_commands: false,
@@ -480,6 +487,7 @@ impl Default for Settings {
             session_recording: false,
             record_always: false,
             ai_assistant: false,
+            ai_assistant_panel_visible: false,
             legacy_quick_terminal_animation: None,
             legacy_quick_terminal: None,
             legacy_quick_terminal_height: None,
@@ -1196,6 +1204,23 @@ mod tests {
         let settings = Settings::default();
         assert!(!settings.ssh_auto_group);
         assert!(!settings.restore_tabs);
+    }
+
+    #[test]
+    fn startup_panel_visibility_is_opt_in_and_round_trips() {
+        let old = Settings::parse("ssh-manager: true\nai-assistant: true\n").unwrap();
+        assert!(!old.ssh_manager_panel_visible);
+        assert!(!old.ai_assistant_panel_visible);
+
+        let settings =
+            Settings::parse("ssh-manager-panel-visible: true\nai-assistant-panel-visible: true\n")
+                .unwrap();
+        let saved = serde_yaml_ng::to_string(&settings).unwrap();
+        let loaded = Settings::parse(&saved).unwrap();
+        assert!(loaded.ssh_manager_panel_visible);
+        assert!(loaded.ai_assistant_panel_visible);
+        assert!(!loaded.ssh_manager);
+        assert!(!loaded.ai_assistant);
     }
 
     #[test]

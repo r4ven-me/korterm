@@ -578,6 +578,7 @@ struct Inner {
     /// Destination-bound API keys remembered for this run when Secret Service is unavailable.
     memory_keys: Rc<RefCell<HashMap<String, Zeroizing<String>>>>,
     profiles_saving: RefCell<Option<glib::SourceId>>,
+    width_restore_pending: Cell<bool>,
     /// Assistant tool calls and tool results of the request in flight. Never stored in history.
     agent_messages: RefCell<Vec<Message>>,
     agent_provider: RefCell<Option<Rc<dyn Provider>>>,
@@ -1001,6 +1002,7 @@ impl AiPanel {
             enabled: Cell::new(true),
             memory_keys: memory_keys(),
             profiles_saving: RefCell::new(None),
+            width_restore_pending: Cell::new(false),
             agent_messages: RefCell::new(Vec::new()),
             agent_provider: RefCell::new(None),
             agent_proxy: RefCell::new(None),
@@ -1337,7 +1339,7 @@ impl AiPanel {
                 let Some(inner) = inner.upgrade() else {
                     return;
                 };
-                if !widget.is_visible() {
+                if !widget.is_visible() || inner.width_restore_pending.get() {
                     return;
                 }
                 let width = paned.width() - paned.position();
@@ -1370,15 +1372,24 @@ impl AiPanel {
         }
     }
 
+    /// Opens the panel without taking focus away from the terminal at startup.
+    pub(crate) fn show_at_startup(&self) {
+        self.show_panel();
+    }
+
     /// Opens the panel (binding to the focused pane if needed) and applies its saved width.
     pub fn show(&self) {
+        self.show_panel();
+        self.inner.input.grab_focus();
+    }
+
+    fn show_panel(&self) {
         self.widget.set_visible(true);
         if self.inner.bound.borrow().is_none() {
             self.inner.bind_to_focused();
         }
         self.inner.sync_context_label();
         self.inner.apply_saved_width();
-        self.inner.input.grab_focus();
     }
 
     /// Makes the plugin's panel available or not; turning it off closes it and stops a running
@@ -2158,17 +2169,31 @@ impl Inner {
         *self.profiles_saving.borrow_mut() = Some(source);
     }
 
-    /// Applies the remembered width: the paned's position is counted from its left edge.
+    /// Waits for the first allocation, even if the window initially stays in the tray.
     fn apply_saved_width(&self) {
-        let width = self.profiles.borrow().panel_width;
         let Some(paned) = self.paned.borrow().as_ref().and_then(|p| p.upgrade()) else {
             return;
         };
-        glib::idle_add_local_once(move || {
+        if self.width_restore_pending.replace(true) {
+            return;
+        }
+        let inner = self.this.borrow().clone();
+        paned.add_tick_callback(move |paned, _| {
+            let Some(inner) = inner.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
             let total = paned.width();
-            if total > width {
-                paned.set_position(total - width);
+            if total <= 0 {
+                return glib::ControlFlow::Continue;
             }
+            if paned.end_child().is_some_and(|panel| panel.is_visible()) {
+                let width = inner.profiles.borrow().panel_width;
+                if total > width {
+                    paned.set_position(total - width);
+                }
+            }
+            inner.width_restore_pending.set(false);
+            glib::ControlFlow::Break
         });
     }
 
@@ -2219,7 +2244,12 @@ impl Inner {
         let Some(next) = self.focused_bound() else {
             return;
         };
-        if *self.bound.borrow() == Some(next) {
+        self.bind_to(next);
+    }
+
+    fn bind_to(&self, next: Bound) {
+        let previous = *self.bound.borrow();
+        if previous == Some(next) {
             return;
         }
         // A streaming bubble belongs to its current transcript. Finish or stop it before moving;
@@ -2228,7 +2258,7 @@ impl Inner {
             return;
         }
 
-        if let Some(previous) = *self.bound.borrow() {
+        if let Some(previous) = previous {
             let chats = PaneChats {
                 current: self.take_current_state(),
                 inactive: std::mem::take(&mut *self.inactive_chats.borrow_mut()),
@@ -2247,7 +2277,10 @@ impl Inner {
         *self.bound.borrow_mut() = Some(next);
         *self.inactive_chats.borrow_mut() = chats.inactive;
         self.load_state(chats.current);
-        self.save_history();
+        // Initial binding (including startup) has no previous conversation to persist.
+        if previous.is_some() {
+            self.save_history();
+        }
     }
 
     fn new_chat(&self) {
@@ -6467,6 +6500,43 @@ mod tests {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run only on the test VM"]
+    fn gtk_startup_panel_restores_width_after_first_map_without_saving_history() {
+        gtk4::init().expect("GTK display");
+        let panel = AiPanel::new();
+        let directory = tempfile::tempdir().unwrap();
+        let history_path = directory.path().join("history.json.zst");
+        *panel.inner.history_path.borrow_mut() = Some(history_path.clone());
+        panel.inner.profiles.borrow_mut().panel_width = 480;
+        let paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        paned.set_start_child(Some(&gtk4::Label::new(Some("Terminal"))));
+        paned.set_end_child(Some(&panel.widget));
+        *panel.inner.paned.borrow_mut() = Some(paned.downgrade());
+        let window = gtk4::Window::builder()
+            .default_width(1100)
+            .default_height(640)
+            .child(&paned)
+            .build();
+
+        panel.inner.bind_to(Bound {
+            tab: 1,
+            pane: 0,
+            session: 0,
+        });
+        panel.show_at_startup();
+        gtk_settle();
+        assert_eq!(paned.width(), 0);
+        assert!(panel.inner.width_restore_pending.get());
+        assert!(!history_path.exists());
+
+        window.present();
+        gtk_wait_until(|| !panel.inner.width_restore_pending.get());
+        assert_eq!(paned.width() - paned.position(), 480);
+        assert!(!history_path.exists());
+        window.close();
     }
 
     fn gtk_settle() {
