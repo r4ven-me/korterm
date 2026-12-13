@@ -211,6 +211,9 @@ pub struct Settings {
     /// Whether middle-clicking a tab closes it.
     #[serde(rename = "middle-click-tab-close")]
     pub middle_click_tab_close: bool,
+    /// Whether a session with only one terminal tab uses the full height.
+    #[serde(rename = "hide-single-tab-bar")]
+    pub hide_single_tab_bar: bool,
     /// Whether the SSH host list (header button and side panel) is available.
     #[serde(rename = "ssh-manager")]
     pub ssh_manager: bool,
@@ -505,6 +508,7 @@ impl Default for Settings {
             restore_tabs: false,
             double_click_empty_tab_bar_new_tab: false,
             middle_click_tab_close: false,
+            hide_single_tab_bar: false,
             ssh_manager: false,
             ssh_manager_panel_visible: false,
             ssh_auto_group: false,
@@ -1737,6 +1741,14 @@ profiles:
         assert!(!s.scroll_on_keystroke);
         assert!(Settings::parse("padding: 100\n").is_err());
         assert!(Settings::parse("bell: loud\n").is_err());
+    }
+
+    #[test]
+    fn hide_single_tab_bar_is_opt_in_and_round_trips() {
+        assert!(!Settings::default().hide_single_tab_bar);
+        let settings = Settings::parse("hide-single-tab-bar: true\n").unwrap();
+        let saved = serde_yaml_ng::to_string(&settings).unwrap();
+        assert!(Settings::parse(&saved).unwrap().hide_single_tab_bar);
     }
 
     #[test]

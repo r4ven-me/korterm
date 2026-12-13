@@ -2237,7 +2237,13 @@ fn open_window(
     if let Some(grid) = startup.settings.initial_window_grid {
         let t = terminal.borrow();
         if let Some(metrics) = metrics_at(&t, t.default_points) {
-            let (width, height) = initial_grid_size(grid, metrics, t.scale, t.behavior.padding);
+            let (width, height) = initial_grid_size(
+                grid,
+                metrics,
+                t.scale,
+                t.behavior.padding,
+                t.tab_rows_visible(),
+            );
             let extra_height = if quick.widget.is_visible() {
                 quick.widget.measure(gtk4::Orientation::Vertical, width).0
             } else {
@@ -2706,6 +2712,7 @@ impl Ui {
             let placements: Vec<chrome::RowPlacement> = t
                 .group_areas()
                 .into_iter()
+                .filter(|area| area.panes.y > area.area.y)
                 .flat_map(|area| {
                     let Some((tabs, active)) = t.tabs_of(area.id) else {
                         return Vec::new();
@@ -4724,6 +4731,12 @@ impl Terminal {
         self.focus = id;
     }
 
+    fn tab_rows_visible(&self) -> bool {
+        !self.settings.hide_single_tab_bar
+            || !matches!(self.arrangement, layout::Node::Leaf(_))
+            || self.tabs.len() != 1
+    }
+
     /// Pane areas of every group, in device pixels.
     fn group_areas(&self) -> Vec<GroupArea> {
         let full = layout::Rect {
@@ -4732,8 +4745,9 @@ impl Terminal {
             w: self.viewport[0],
             h: self.viewport[1],
         };
+        let visible = self.tab_rows_visible();
         let row_height = chrome::tab_row_height(self.scale);
-        let row = ((row_height + ROW_GAP) * self.scale).round();
+        let row = tab_row_space(self.scale, visible);
         let (leaves, _) = self.arrangement.layout(full, self.behavior.divider_width);
         leaves
             .into_iter()
@@ -4742,7 +4756,13 @@ impl Terminal {
                     .tabs_of(id)
                     .and_then(|(tabs, active)| tabs.get(active))
                     .and_then(|tab| self.tab_stacks.stack_of(tab.id))
-                    .map_or(0.0, |_| row_height * self.scale);
+                    .map_or(0.0, |_| {
+                        if visible {
+                            row_height * self.scale
+                        } else {
+                            0.0
+                        }
+                    });
                 let row = row + extra;
                 GroupArea {
                     id,
@@ -5149,15 +5169,24 @@ fn focused_points(t: &Terminal) -> f32 {
         .map_or(t.default_points, |pane| pane.points)
 }
 
-/// Logical size of an unsplit grid, including its tab row and terminal padding.
+fn tab_row_space(scale: f32, visible: bool) -> f32 {
+    if visible {
+        ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round()
+    } else {
+        0.0
+    }
+}
+
+/// Logical size of an unsplit grid, including any tab row and terminal padding.
 fn initial_grid_size(
     grid: settings::WindowGrid,
     metrics: korterm_render::CellMetrics,
     scale: f32,
     padding: f32,
+    tab_rows_visible: bool,
 ) -> (i32, i32) {
     let pad = (padding * scale).round() * 2.0;
-    let tab_row = ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round();
+    let tab_row = tab_row_space(scale, tab_rows_visible);
     let width = f32::from(grid.columns) * metrics.width + pad;
     let height = f32::from(grid.rows) * metrics.height + pad + tab_row;
     (
@@ -6190,17 +6219,20 @@ mod tests {
                 height: 17.5 * scale,
                 baseline: 13.0 * scale,
             };
-            let (width, height) = initial_grid_size(requested, metrics, scale, padding);
-            let pad = (padding * scale).round() * 2.0;
-            let row = ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round();
-            assert_eq!(
-                grid_size(
-                    metrics,
-                    width as f32 * scale - pad,
-                    height as f32 * scale - pad - row
-                ),
-                (usize::from(requested.columns), usize::from(requested.rows)),
-            );
+            for visible in [false, true] {
+                let (width, height) =
+                    initial_grid_size(requested, metrics, scale, padding, visible);
+                let pad = (padding * scale).round() * 2.0;
+                let row = tab_row_space(scale, visible);
+                assert_eq!(
+                    grid_size(
+                        metrics,
+                        width as f32 * scale - pad,
+                        height as f32 * scale - pad - row
+                    ),
+                    (usize::from(requested.columns), usize::from(requested.rows)),
+                );
+            }
         }
     }
 

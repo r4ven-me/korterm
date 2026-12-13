@@ -289,6 +289,12 @@ def main() -> None:
                 f"tabler/outline/{name}.svg</file>\n"
             )
 
+        shutil.copyfile(RESOURCES / "terminal-plus-symbolic.svg", stage / "terminal-plus-symbolic.svg")
+        resource_files.append(
+            '    <file alias="korterm-terminal-plus-symbolic.svg" compressed="true">'
+            'terminal-plus-symbolic.svg</file>\n'
+        )
+
         staged_tabler = stage / "tabler"
         (staged_tabler / "icons.tsv").write_text("".join(catalog), encoding="utf-8")
         shutil.copyfile(license_path, staged_tabler / "LICENSE")

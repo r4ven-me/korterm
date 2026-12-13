@@ -994,18 +994,30 @@ impl Chrome {
                 });
             }
             button.add_controller(click);
+            let middle = gtk4::GestureClick::new();
+            middle.set_button(gdk::BUTTON_MIDDLE);
+            middle.set_propagation_phase(gtk4::PropagationPhase::Capture);
+            {
+                let close = Rc::clone(&close);
+                middle.connect_pressed(move |gesture, _, _, _| {
+                    // Do not let the title bar run the desktop's middle-click action.
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    close(id);
+                });
+            }
+            button.add_controller(middle);
             add_session_menu(&button, id, Rc::clone(&close));
             self.sessions.append(&button);
         }
-        let add = crate::tabler_icons::named_button("korterm-tabler-plus-symbolic");
-        add.add_css_class("flat");
-        set_tooltip(
-            &add,
+        let label = crate::i18n::text("New session", "Новый сеанс");
+        let add = flat_button(
+            "korterm-terminal-plus-symbolic",
             crate::i18n::text(
                 "New session: a clean terminal over the whole window",
                 "Новый сеанс: чистый терминал на всё окно",
             ),
         );
+        add.update_property(&[gtk4::accessible::Property::Label(label)]);
         add.connect_clicked(move |_| new());
         self.sessions.append(&add);
     }
@@ -4260,6 +4272,7 @@ mod tests {
         gtk4::init().expect("GTK must initialize under Xvfb");
         let chrome = Chrome::new();
         let selected = Rc::new(Cell::new(None));
+        let closed = Rc::new(Cell::new(None));
         chrome.set_sessions(
             &[7, 8],
             &[None, Some("Work".into())],
@@ -4272,7 +4285,10 @@ mod tests {
                 new: Rc::new(|| {}),
                 rename: Rc::new(|_, _| {}),
                 refresh: Rc::new(|| {}),
-                close: Rc::new(|_| {}),
+                close: {
+                    let closed = Rc::clone(&closed);
+                    Rc::new(move |id| closed.set(Some(id)))
+                },
             },
         );
 
@@ -4302,6 +4318,17 @@ mod tests {
         assert!(!other.has_css_class("session-number"));
         other.emit_clicked();
         assert_eq!(selected.get(), Some(8));
+        selected.set(None);
+        let middle = other
+            .observe_controllers()
+            .iter::<gtk4::GestureClick>()
+            .filter_map(Result::ok)
+            .find(|gesture| gesture.button() == gdk::BUTTON_MIDDLE)
+            .expect("session close gesture");
+        assert_eq!(middle.propagation_phase(), gtk4::PropagationPhase::Capture);
+        middle.emit_by_name::<()>("pressed", &[&1_i32, &0.0_f64, &0.0_f64]);
+        assert_eq!(closed.get(), Some(8));
+        assert_eq!(selected.get(), None);
     }
 
     #[test]

@@ -626,6 +626,13 @@ mod tests {
     }
 
     #[test]
+    fn new_session_symbolic_icon_is_embedded() {
+        register_resources();
+        let path = format!("{ICON_RESOURCE_DIR}/korterm-terminal-plus-symbolic.svg");
+        assert!(gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).is_ok());
+    }
+
+    #[test]
     fn application_ui_icons_and_gtk_control_aliases_are_embedded() {
         register_resources();
         for icon in [

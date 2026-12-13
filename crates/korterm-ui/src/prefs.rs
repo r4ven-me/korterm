@@ -803,6 +803,16 @@ fn visual_page(settings: &Settings, edit: &Edit) -> gtk4::Grid {
         text("Tab title", "Заголовок вкладки"),
         &tab_title,
     );
+    let label = text(
+        "Hide tab bar when only one tab is open",
+        "Скрывать панель при одной вкладке",
+    );
+    let hide = switch(settings.hide_single_tab_bar, {
+        let edit = Rc::clone(edit);
+        move |on| edit(&move |s| s.hide_single_tab_bar = on)
+    });
+    hide.update_property(&[gtk4::accessible::Property::Label(label)]);
+    row(&grid, line + 1, label, &hide);
 
     grid
 }

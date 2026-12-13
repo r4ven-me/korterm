@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The new session button uses a terminal-with-plus icon to distinguish it from new tabs.
+- Middle-clicking a session button closes that session instead of triggering the desktop title-bar action.
+- Added an appearance setting to hide the tab bar when the current session has only one tab.
+
 ## 0.9.2
 
 - The SSH hosts and AI assistant panels can be set to open in new windows.

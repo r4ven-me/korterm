@@ -62,6 +62,36 @@ fn terminal() -> Terminal {
     }
 }
 
+#[test]
+fn single_tab_bar_reclaims_space_and_returns_for_multiple_tabs_or_groups() {
+    let mut t = terminal();
+    let top = |t: &Terminal| t.group_areas()[0].panes.y;
+    assert!(top(&t) > 0.0);
+
+    t.settings.hide_single_tab_bar = true;
+    assert_eq!(top(&t), 0.0);
+    assert!(!t.tab_row_at(1.0, 1.0));
+    assert_eq!(t.group_at(1.0, 1.0), Some(0));
+
+    let replay = Session::replay(t.session_options.clone(), Vec::new()).unwrap();
+    t.tabs.push(Tab::new(1, replay, 12.0));
+    assert!(top(&t) > 0.0);
+    assert!(t.tab_row_at(1.0, 1.0));
+
+    let second = t.tabs.pop().unwrap();
+    assert_eq!(top(&t), 0.0);
+    assert!(t.arrangement.split(0, true, 1));
+    t.groups.push(TabGroup {
+        id: 1,
+        tabs: vec![second],
+        active: 0,
+    });
+    assert!(t
+        .group_areas()
+        .iter()
+        .all(|group| group.panes.y > group.area.y));
+}
+
 fn saved_fixture() -> SavedWindow {
     SavedWindow {
         current: 1,

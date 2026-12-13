@@ -86,6 +86,7 @@ link-url: true
 | `scrollback-lines` | `10000` | Number of scrollback lines kept per pane, 0 to 100000. |
 | `tab-title` | empty | Tab name template: `{title}`, `{cwd}`, `{cwd-name}`, `{user}`, `{host}`. Empty shows the shell's title. |
 | `double-click-empty-tab-bar-new-tab` | `false` | Double-click empty tab-bar space to open a new tab in that group. |
+| `hide-single-tab-bar` | `false` | Hide the tab bar when the current session has only one tab. The header new-tab button stays available. |
 | `middle-click-tab-close` | `false` | Close a tab by middle-clicking its tab button. |
 | `scrollbar` | `true` | Show a scrollbar in the pane under the pointer. Drag it to scroll the history. |
 | `scroll-on-keystroke` | `true` | Typing jumps back to the live screen when it was scrolled up. |
