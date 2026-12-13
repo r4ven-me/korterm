@@ -204,6 +204,7 @@ struct Pane {
     reported_title: Option<String>,
     /// SSH process that owned the reported title; local titles must not name a new SSH job.
     reported_ssh: Option<u32>,
+    local_title: Option<String>,
 }
 
 impl Pane {
@@ -217,7 +218,18 @@ impl Pane {
             exited: None,
             reported_title: None,
             reported_ssh: None,
+            local_title: None,
         }
+    }
+
+    fn report_title(&mut self, title: Option<String>, ssh: Option<u32>) -> bool {
+        let changed = self.reported_title != title || self.reported_ssh != ssh;
+        if ssh.is_none() {
+            self.local_title.clone_from(&title);
+        }
+        self.reported_title = title;
+        self.reported_ssh = ssh;
+        changed
     }
 
     fn ssh_window_title(&self, pid: u32, destination: &str) -> String {
@@ -300,12 +312,9 @@ impl Tab {
         };
         // An empty title (for example from binary output that sets one) means "no title".
         let title = title.filter(|title| !title.trim().is_empty());
-        let ssh = title
-            .as_ref()
-            .and_then(|_| pane.session.ssh_process().map(|(pid, _)| pid));
-        let pane_changed = pane.reported_title != title || pane.reported_ssh != ssh;
-        pane.reported_title = title.clone();
-        pane.reported_ssh = ssh;
+        // A reset from the remote shell must not erase the saved local title.
+        let ssh = pane.session.ssh_process().map(|(pid, _)| pid);
+        let pane_changed = pane.report_title(title.clone(), ssh);
         if self.active_pane != id {
             return false;
         }
@@ -313,6 +322,25 @@ impl Tab {
         let changed = pane_changed || self.title != title;
         self.title = title;
         changed
+    }
+
+    fn restore_local_title(&mut self) -> bool {
+        let Some(pane) = self
+            .panes
+            .iter_mut()
+            .find(|pane| pane.id == self.active_pane)
+        else {
+            return false;
+        };
+        if pane.exited.is_some() || pane.reported_ssh.take().is_none() {
+            return false;
+        }
+        pane.reported_title.clone_from(&pane.local_title);
+        self.title = pane
+            .local_title
+            .clone()
+            .unwrap_or_else(tab_title::local_identity);
+        true
     }
 
     /// The name the tab shows: the user's name if there is one, else the `tab-title` template
@@ -5152,9 +5180,14 @@ fn poll_tab_directories(terminal: &RefCell<Terminal>) -> Option<bool> {
                 tab.ssh = None;
                 changed = true;
             }
-        } else if tab.ssh != ssh {
-            tab.ssh = ssh;
-            changed = true;
+        } else {
+            if ssh.is_none() {
+                changed |= tab.restore_local_title();
+            }
+            if tab.ssh != ssh {
+                tab.ssh = ssh;
+                changed = true;
+            }
         }
         if !uses_cwd && index != active {
             continue;
@@ -6475,6 +6508,26 @@ mod tests {
         assert_eq!(pane.ssh_window_title(101, "user@remote"), "user@remote");
         pane.reported_title = None;
         assert_eq!(pane.ssh_window_title(100, "user@remote"), "user@remote");
+    }
+
+    #[test]
+    fn ssh_exit_restores_local_tab_title_without_a_new_title_report() {
+        let mut tab = Tab::new(0, test_session(), 12.0);
+        assert!(tab.report_title(0, Some("local project".into())));
+        tab.panes[0].report_title(Some("remote project".into()), Some(100));
+        tab.title = "remote project".into();
+        assert!(tab.restore_local_title());
+        assert_eq!(tab.title, "local project");
+        assert_eq!(
+            tab.panes[0].reported_title.as_deref(),
+            Some("local project")
+        );
+        assert!(!tab.restore_local_title());
+
+        tab.panes[0].report_title(None, Some(101));
+        tab.title = tab_title::local_identity();
+        assert!(tab.restore_local_title());
+        assert_eq!(tab.title, "local project");
     }
 
     #[test]
