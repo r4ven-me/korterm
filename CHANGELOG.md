@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.3
+
 - The new session button uses a terminal-with-plus icon to distinguish it from new tabs.
 - Middle-clicking a session button closes that session instead of triggering the desktop title-bar action.
 - Added an appearance setting to hide the tab bar when the current session has only one tab.
