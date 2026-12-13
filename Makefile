@@ -68,7 +68,7 @@ publish-pkgs: ## Publish signed packages to pkgs.r4ven.me repositories
 	scripts/release.sh publish-pkgs
 
 release: ## Full release: check, build packages, sign, publish code and packages [VER=vX.Y.Z]
-	scripts/release.sh preflight
+	scripts/release.sh prepare
 	$(MAKE) check
 	$(MAKE) packages
 	$(MAKE) sign

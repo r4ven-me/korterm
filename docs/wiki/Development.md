@@ -41,12 +41,14 @@ cargo test -p korterm-ui --lib --locked -- --ignored --exact "$TEST_NAME"
 
 When updating versions, URLs, signing keys, or repository instructions, keep these places in sync:
 
-### Version bump (before `make release`)
+### Version bump
 
-- `Cargo.toml` (`[workspace.package].version`) and `Cargo.lock`
-- `CHANGELOG.md`
-- `data/me.r4ven.KorTerm.metainfo.xml` (`<releases>`)
-- `data/korterm.1` (version/date footer if needed)
+Run `make release VER=vX.Y.Z` from a clean release branch. After preflight, it updates
+`Cargo.toml`, the workspace entries in `Cargo.lock`, `CHANGELOG.md`, the AppStream metadata,
+and the man page, then creates a local `Release vX.Y.Z` commit. The `Unreleased` notes become
+that version's changelog section. If a later release step fails, the commit remains; rerun
+with the same `VER` to continue without creating another version commit. Without `VER`, the
+workflow uses the version already in `Cargo.toml`.
 
 ### Repository URLs and remotes
 

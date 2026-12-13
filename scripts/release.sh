@@ -79,6 +79,7 @@ Usage: $(basename "$0") <command>
 Commands:
   version               Print resolved release tag (vX.Y.Z)
   preflight             Validate version, git state, remotes, tools, and config
+  prepare               Run preflight and commit version updates from VER if needed
   sign                  Collect dist packages for VER, sign with GPG, write SHA256SUMS
   publish-public        Push branch and tag to GitHub remote (${PUBLIC_REMOTE})
   publish-public-pkgs   Upload packages, signatures, SHA256SUMS, and key to GitHub Release
@@ -149,8 +150,8 @@ resolve_version() {
     raw="${input#v}"
     [[ "$raw" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z._-]*)?$ ]] \
         || log_error "Invalid version '${input}'. Expected X.Y.Z or vX.Y.Z (optional -prerelease)"
-    if [[ "$raw" != "$cfg_ver" ]]; then
-        log_error "Requested version '${raw}' does not match Cargo.toml version '${cfg_ver}'. Update Cargo.toml first."
+    if [[ "$raw" != "$cfg_ver" && "${1:-}" != "prepare" ]]; then
+        log_error "Requested version '${raw}' does not match Cargo.toml version '${cfg_ver}'. Use make release VER=v${raw} to update release metadata."
     fi
     RAW_VER="$raw"
     TAG="v${raw}"
@@ -467,7 +468,7 @@ cmd_version() {
 }
 
 cmd_preflight() {
-    resolve_version
+    resolve_version "${1:-}"
     validate_repo_slug "PKGS_REPO" "$PKGS_REPO"
     local tool
     for tool in git cargo docker gpg gpgconf sha256sum gh rsync curl jq python3 awk cmp; do
@@ -488,6 +489,22 @@ cmd_preflight() {
             || log_error "GitHub CLI is not authenticated. Run 'gh auth login' first."
     fi
     log_info "Preflight OK for ${TAG} (branch: $(resolve_push_branch), github: $(resolve_github_repo), pkgs repo: ${PKGS_REPO})"
+}
+
+cmd_prepare() {
+    cmd_preflight prepare
+    local current
+    current="$(cargo_version)"
+    [[ "$RAW_VER" != "$current" ]] || return 0
+    if [[ "$DRY_RUN" == "1" ]]; then
+        log_info "[dry-run] Would commit release metadata for ${TAG}"
+        return 0
+    fi
+    python3 "${SCRIPT_DIR}/bump-release.py" "$ROOT_DIR" "$current" "$RAW_VER"
+    git -C "$ROOT_DIR" diff --check
+    GIT_EDITOR=true git -C "$ROOT_DIR" commit -m "Release ${TAG}" -- \
+        Cargo.toml Cargo.lock CHANGELOG.md data/me.r4ven.KorTerm.metainfo.xml data/korterm.1
+    ensure_clean_tracked
 }
 
 cmd_sign() {
@@ -703,6 +720,7 @@ main() {
     case "$cmd" in
         version) cmd_version ;;
         preflight) cmd_preflight ;;
+        prepare) cmd_prepare ;;
         sign) cmd_sign ;;
         publish-public) cmd_publish_public ;;
         publish-public-pkgs) cmd_publish_public_pkgs ;;
