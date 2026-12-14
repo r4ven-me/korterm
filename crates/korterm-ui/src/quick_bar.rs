@@ -303,7 +303,6 @@ struct Inner {
     list_dirty: Cell<bool>,
     list_query: RefCell<Option<String>>,
     list_empty: gtk4::Label,
-    list_warmup_pending: Cell<bool>,
     path: RefCell<Option<PathBuf>>,
     commands: RefCell<Commands>,
     ui: RefCell<Weak<Ui>>,
@@ -452,7 +451,6 @@ impl QuickBar {
             list_dirty: Cell::new(true),
             list_query: RefCell::new(None),
             list_empty,
-            list_warmup_pending: Cell::new(false),
             path: RefCell::new(None),
             commands: RefCell::new(Commands::default()),
             ui: RefCell::new(Weak::new()),
@@ -681,7 +679,12 @@ impl QuickBar {
                 }
                 watch(inner, &path);
                 *inner.path.borrow_mut() = Some(path);
-                reload(inner);
+                let weak = Rc::downgrade(inner);
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        reload(&inner);
+                    }
+                });
             }
             None => show_error(
                 inner,
@@ -1044,32 +1047,6 @@ fn scroll_value(value: f64, delta: f64, lower: f64, upper: f64, page: f64) -> f6
     (value + delta).clamp(lower, (upper - page).max(lower))
 }
 
-fn schedule_list_warmup(inner: &Rc<Inner>) {
-    if inner.list_warmup_pending.replace(true) {
-        return;
-    }
-    let weak = Rc::downgrade(inner);
-    glib::idle_add_local_once(move || {
-        if let Some(inner) = weak.upgrade() {
-            inner.list_warmup_pending.set(false);
-            if inner.list_dirty.get() {
-                if inner.active_drag.borrow().is_some() {
-                    inner.list_needed.set(true);
-                    return;
-                }
-                inner.search.set_text("");
-                fill_list(&inner);
-                // Resolve row styles and natural sizes before the first popup layout.
-                let (_, width, _, _) = inner.list.measure(gtk4::Orientation::Horizontal, -1);
-                let _ = inner
-                    .list
-                    .measure(gtk4::Orientation::Vertical, width.max(340));
-                trace("list-layout-warmed", None);
-            }
-        }
-    });
-}
-
 /// Reads the file again and shows what it holds. A file that cannot be read is reported on the
 /// bar and left as it is.
 fn reload(inner: &Rc<Inner>) {
@@ -1111,8 +1088,6 @@ fn reload(inner: &Rc<Inner>) {
     }
     if inner.list_popover.is_visible() {
         fill_list(inner);
-    } else {
-        schedule_list_warmup(inner);
     }
 }
 

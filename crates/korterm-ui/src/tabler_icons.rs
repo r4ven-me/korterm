@@ -73,7 +73,6 @@ pub fn init() {
         &provider,
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
-    let _ = catalog();
 }
 
 fn catalog() -> &'static [Icon] {

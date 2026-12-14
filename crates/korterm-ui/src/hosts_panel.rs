@@ -821,7 +821,12 @@ impl HostsPanel {
                 watch(inner, &paths.ssh_config);
                 watch(inner, &paths.meta);
                 inner.state.borrow_mut().paths = Some(paths);
-                reload(inner);
+                let weak = Rc::downgrade(inner);
+                glib::idle_add_local_once(move || {
+                    if let Some(inner) = weak.upgrade() {
+                        reload(&inner);
+                    }
+                });
             }
             _ => {
                 inner.state.borrow_mut().error = Some(
