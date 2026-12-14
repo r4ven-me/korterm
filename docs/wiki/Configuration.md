@@ -4,7 +4,7 @@ KorTerm uses **global configuration profiles**: each profile is a complete YAML 
 
 - The `Default` profile lives in `$XDG_CONFIG_HOME/korterm/config.yaml` (default `~/.config/korterm/config.yaml`).
 - Named profiles live in `$XDG_CONFIG_HOME/korterm/profiles/<Name>.yaml`.
-- `$XDG_CONFIG_HOME/korterm/active-profile` stores the profile selected for normal startup when `--profile` is omitted.
+- `$XDG_CONFIG_HOME/korterm/active-profile` stores the profile chosen in **Preferences → Profiles → Profile at startup**. Switching the active profile does not change it; `--profile` overrides it for one launch.
 - A missing `config.yaml` means defaults. Named profiles and explicit config files passed via `--profile` must exist.
 - Unknown keys and invalid values are reported at startup; the defaults are used when loading `Default` without `--profile`.
 

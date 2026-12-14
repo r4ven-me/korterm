@@ -1256,6 +1256,15 @@ fn open_window(
     session_restore::attach_restore_controls(&ui);
     {
         ai.attach(Rc::downgrade(&ui), &outer);
+        {
+            let weak = Rc::downgrade(&ui);
+            ai.widget.connect_visible_notify(move |widget| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.chrome.set_ai_active(widget.is_visible());
+                }
+            });
+            ui.chrome.set_ai_active(ai.widget.is_visible());
+        }
         ui.show_ai(startup.settings.ai_assistant);
 
         let weak = Rc::downgrade(&ui);
@@ -1334,10 +1343,19 @@ fn open_window(
     }
     {
         hosts.attach(Rc::downgrade(&ui), &body);
+        {
+            let weak = Rc::downgrade(&ui);
+            hosts.widget.connect_visible_notify(move |widget| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.chrome.set_hosts_active(widget.is_visible());
+                }
+            });
+        }
         ui.show_hosts_manager(startup.settings.ssh_manager);
         if startup.settings.ssh_manager && startup.settings.ssh_manager_panel_visible {
             hosts.widget.set_visible(true);
         }
+        ui.chrome.set_hosts_active(hosts.widget.is_visible());
         let weak = Rc::downgrade(&ui);
         let action = gio::SimpleAction::new("toggle-hosts", None);
         action.connect_activate(move |_, _| {
@@ -1349,6 +1367,14 @@ fn open_window(
     }
     {
         quick.attach(Rc::downgrade(&ui));
+        {
+            let weak = Rc::downgrade(&ui);
+            quick.widget.connect_visible_notify(move |widget| {
+                if let Some(ui) = weak.upgrade() {
+                    ui.chrome.set_quick_active(widget.is_visible());
+                }
+            });
+        }
         let weak = Rc::downgrade(&ui);
         let action = gio::SimpleAction::new("toggle-quick-bar", None);
         action.connect_activate(move |_, _| {
@@ -1359,6 +1385,7 @@ fn open_window(
         window.add_action(&action);
         quick.set_initially_visible(startup.settings.quick_commands_bar_visible);
         ui.show_quick_bar(startup.settings.quick_commands);
+        ui.chrome.set_quick_active(quick.widget.is_visible());
     }
     {
         // Toggles of the record button's menu. Their state is set from the focused tab and

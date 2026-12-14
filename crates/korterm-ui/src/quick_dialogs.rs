@@ -114,6 +114,7 @@ pub fn delete(
     path: PathBuf,
     location: CommandLocation,
     command: Command,
+    snapshot: Commands,
     done: Rc<dyn Fn()>,
 ) {
     let message = if is_russian() {
@@ -135,14 +136,14 @@ pub fn delete(
             }
             let parent = weak.upgrade();
             change(parent.as_ref(), &path, &done, |list| {
-                let at = list.locate(location, &command)?;
+                let at = list.locate_in_snapshot(&snapshot, location, &command)?;
                 list.remove_command(at)
             });
         },
     );
 }
 
-/// Asks before deleting a group while preserving its commands on the bar.
+/// Asks before deleting a group while keeping its commands only in the library.
 pub fn delete_group(parent: &gtk4::Window, path: PathBuf, expected: Group, done: Rc<dyn Fn()>) {
     let message = if is_russian() {
         format!("Удалить группу быстрых команд «{}»?", expected.name)
@@ -154,10 +155,8 @@ pub fn delete_group(parent: &gtk4::Window, path: PathBuf, expected: Group, done:
         Some(parent),
         &message,
         text(
-            "Only the group will be deleted. Its commands will stay on the bar, \
-             in the same order at the group's position.",
-            "Будет удалена только группа. Её команды останутся на панели в том же порядке \
-             на месте группы.",
+            "The group and its buttons will disappear from the bar. Its commands will stay in the all-commands list (F3).",
+            "Группа и её кнопки исчезнут с панели. Команды останутся в общем списке (F3).",
         ),
         text("Cancel", "Отмена"),
         text("Delete", "Удалить"),
@@ -531,6 +530,7 @@ pub fn editor(form: CommandForm) {
                 text,
                 icon: icon.clone(),
                 confirm: confirm.is_active(),
+                hidden_from_bar: initial.hidden_from_bar,
             };
             if let Err(err) = command.validate() {
                 let message = if is_russian() {
@@ -756,6 +756,7 @@ mod tests {
                     text: "echo test\n".into(),
                     icon: Some("command-icon".into()),
                     confirm: true,
+                    hidden_from_bar: false,
                 };
                 2
             ],
@@ -782,8 +783,14 @@ mod tests {
             list.items,
             vec![
                 outside.clone(),
-                Item::Command(expected.commands[0].clone()),
-                Item::Command(expected.commands[1].clone()),
+                Item::Command(Command {
+                    hidden_from_bar: true,
+                    ..expected.commands[0].clone()
+                }),
+                Item::Command(Command {
+                    hidden_from_bar: true,
+                    ..expected.commands[1].clone()
+                }),
                 outside,
             ]
         );
@@ -1091,6 +1098,7 @@ fn gtk_quick_command_editor_edit_mode_shrinks_back_after_widening() {
         text: "gnome-terminal -- zsh -c \"cd /home/lans/Cloud/Projects/public/apps/korterm && cargo build\"\n".into(),
         icon: None,
         confirm: true,
+                    hidden_from_bar: false,
     };
     Commands {
         items: vec![Item::Command(cmd.clone())],

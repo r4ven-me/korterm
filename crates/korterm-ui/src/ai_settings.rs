@@ -179,16 +179,12 @@ pub fn configure(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         })
     };
 
-    let startup_grid = grid();
-    crate::plugins::startup_panel_row(
-        &startup_grid,
-        0,
+    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.append(&crate::plugins::startup_panel_bar(
         state.borrow().ai_assistant_panel_visible,
         edit,
         |s, on| s.ai_assistant_panel_visible = on,
-    );
-    let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    column.append(&startup_grid);
+    ));
     column.append(&profile_editor(state, edit, profiles, save));
     column.upcast()
 }

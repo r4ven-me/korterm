@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Deleting a quick-command group removes all its buttons from the bar while keeping the commands in the F3 list.
+- Choose a startup profile separately from the active profile.
+- Reorganize header bar controls: place terminal controls on the left (with a subtle pill track for sessions) and plugin controls on the right, and highlight open panel toggles.
+
+- Quick commands can be removed from the bar without deleting them. Manage and restore them from the F3 list or plugin settings.
+- Quick-command previews separate the name, shell text and click hint; the editor’s Copy button is easier to see.
+
 ## 0.9.3
 
 - The new session button uses a terminal-with-plus icon to distinguish it from new tabs.

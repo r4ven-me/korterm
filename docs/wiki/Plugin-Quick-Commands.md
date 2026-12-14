@@ -22,6 +22,8 @@ The plugin's gear edits the list and sets both keys.
 - Type to filter.
 - Up and Down select a result. Selection scrolls into view and focus stays in the search field.
 - Enter sends the selected command.
+- Use **⋮** or right-click a row to manage it. Commands marked **Not on bar** are still searchable, editable, and runnable. Choose **Show on bar** to restore a command to its original position or group.
+- The plugin’s settings also let you manage the list without sending commands to the terminal.
 
 The list caches its rows and search index. Changes to the commands clear the cache.
 
@@ -35,14 +37,15 @@ Right-click a command button for:
 - Duplicate
 - Move
 - Move to group
-- Delete
+- **Remove from bar** immediately hides the button or group entry without deleting the command.
+- **Delete from list…** asks for confirmation, then removes the command everywhere.
 
 Right-click the bar to add a command or a new group.
 
 A group has a distinct button with a folder icon. Its menu can change or reset the icon.
-Deleting a group asks first. Its commands then appear in place as ordinary buttons.
+Deleting a group asks first. All of its commands disappear from the bar and remain available as ungrouped entries in the F3 list.
 
-Commands and groups keep their mixed order. Hovering shows the full name.
+Commands and groups keep their mixed order. Hovering separates the full name, command preview, and click hint.
 
 ## Storage
 

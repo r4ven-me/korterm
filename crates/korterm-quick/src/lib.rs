@@ -54,6 +54,9 @@ pub struct Command {
     /// Ask before sending.
     #[serde(skip_serializing_if = "is_false")]
     pub confirm: bool,
+    /// Keep the command in the library at its current position, without a bar button.
+    #[serde(skip_serializing_if = "is_false")]
+    pub hidden_from_bar: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -244,6 +247,7 @@ impl From<LegacyCommand> for Command {
             text: command.text,
             icon: command.icon,
             confirm: command.confirm,
+            hidden_from_bar: false,
         }
     }
 }
@@ -270,6 +274,7 @@ impl Commands {
             text: text.into(),
             icon: Some(icon.into()),
             confirm: false,
+            hidden_from_bar: false,
         };
         let group = |name: &str, icon: &str, commands: Vec<Command>| {
             Item::Group(Group {
@@ -613,6 +618,15 @@ impl Commands {
         self.insert_command(destination, copy)
     }
 
+    pub fn set_hidden_from_bar(
+        &mut self,
+        location: CommandLocation,
+        hidden: bool,
+    ) -> Result<(), Error> {
+        self.command_at_mut(location)?.hidden_from_bar = hidden;
+        Ok(())
+    }
+
     pub fn remove_command(&mut self, location: CommandLocation) -> Result<(), Error> {
         self.take_command(location).map(drop)
     }
@@ -723,7 +737,7 @@ impl Commands {
         Ok(())
     }
 
-    /// Removes a group and expands its commands into top-level items at the group's position.
+    /// Removes a group and keeps its commands as hidden, ungrouped library entries.
     pub fn remove_group(&mut self, index: usize) -> Result<(), Error> {
         let group = match self.items.get(index) {
             Some(Item::Group(_)) => match self.items.remove(index) {
@@ -732,8 +746,13 @@ impl Commands {
             },
             _ => return Err(group_missing()),
         };
-        self.items
-            .splice(index..index, group.commands.into_iter().map(Item::Command));
+        self.items.splice(
+            index..index,
+            group.commands.into_iter().map(|mut command| {
+                command.hidden_from_bar = true;
+                Item::Command(command)
+            }),
+        );
         Ok(())
     }
 }
@@ -810,6 +829,7 @@ fn migrate_legacy(legacy: LegacyCommands) -> Result<Commands, Error> {
             text: command.text.clone(),
             icon: command.icon.clone(),
             confirm: command.confirm,
+            hidden_from_bar: false,
         }
         .validate()?;
     }
@@ -904,6 +924,7 @@ mod tests {
             text: text.into(),
             icon: None,
             confirm: false,
+            hidden_from_bar: false,
         }
     }
 
@@ -1168,6 +1189,34 @@ mod tests {
         list.items
             .push(Item::Command(command("big", &"x".repeat(TEXT_MAX + 1))));
         assert!(list.validate().is_err());
+    }
+
+    #[test]
+    fn library_only_commands_keep_their_payload_group_and_position_after_reload() {
+        let yaml = "version: 2\nitems:\n  - type: command\n    name: one\n    text: one\n  - type: group\n    name: tools\n    commands:\n      - name: two\n        text: two\n        confirm: true\n        icon: terminal-2\n";
+        let original = Commands::parse(yaml).unwrap();
+        let mut list = original.clone();
+        let positions = [
+            CommandLocation::Bar(0),
+            CommandLocation::Group {
+                group: 1,
+                command: 0,
+            },
+        ];
+        for at in positions {
+            assert!(!list.command_at(at).unwrap().hidden_from_bar);
+            list.set_hidden_from_bar(at, true).unwrap();
+        }
+        let mut loaded = Commands::parse(&serde_yaml_ng::to_string(&list).unwrap()).unwrap();
+        assert_eq!(loaded, list);
+        assert_eq!(loaded.iter_commands().count(), 2);
+        for at in positions {
+            loaded.set_hidden_from_bar(at, false).unwrap();
+        }
+        assert_eq!(loaded, original);
+        list.remove_command(positions[1]).unwrap();
+        assert_eq!(list.iter_commands().count(), 1);
+        assert!(list.command_at(positions[0]).unwrap().hidden_from_bar);
     }
 
     #[test]
@@ -1506,6 +1555,12 @@ mod tests {
         assert!(list.rename_group(1, "other").is_err());
         list.remove_group(1).unwrap();
         assert_eq!(top_names(&list), ["a", "b", "c", "d", "other"]);
+        assert_eq!(
+            list.iter_commands()
+                .map(|(_, c)| c.hidden_from_bar)
+                .collect::<Vec<_>>(),
+            [false, true, true, false]
+        );
         assert!(list.remove_group(0).is_err());
     }
 

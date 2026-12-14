@@ -10,10 +10,10 @@ use crate::i18n::{is_russian, text};
 use crate::settings::{Settings, SettingsError};
 
 pub const DEFAULT_PROFILE: &str = "Default";
-pub const ACTIVE_PROFILE_FILE: &str = "active-profile";
+pub const STARTUP_PROFILE_FILE: &str = "active-profile";
 pub const PROFILES_DIR: &str = "profiles";
 const MAX_PROFILE_NAME_CHARS: usize = 64;
-const MAX_ACTIVE_PROFILE_BYTES: u64 = 512;
+const MAX_STARTUP_PROFILE_BYTES: u64 = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProfileTarget {
@@ -234,10 +234,10 @@ pub fn list_profiles(config_dir: &Path) -> Vec<String> {
     result
 }
 
-/// Reads the persisted active profile name, falling back to `"Default"` if missing or gone.
-pub fn active_profile_name(config_dir: &Path) -> String {
-    let pointer = config_dir.join(ACTIVE_PROFILE_FILE);
-    let Ok(text) = crate::settings::read_bounded_regular_file(&pointer, MAX_ACTIVE_PROFILE_BYTES)
+/// Reads the persisted startup profile name, falling back to `"Default"` if missing or gone.
+pub fn startup_profile_name(config_dir: &Path) -> String {
+    let pointer = config_dir.join(STARTUP_PROFILE_FILE);
+    let Ok(text) = crate::settings::read_bounded_regular_file(&pointer, MAX_STARTUP_PROFILE_BYTES)
     else {
         return DEFAULT_PROFILE.to_string();
     };
@@ -250,11 +250,11 @@ pub fn active_profile_name(config_dir: &Path) -> String {
             return name;
         }
     }
-    eprintln!("korterm: active profile {raw:?} is unavailable, falling back to {DEFAULT_PROFILE}");
+    eprintln!("korterm: startup profile {raw:?} is unavailable, falling back to {DEFAULT_PROFILE}");
     DEFAULT_PROFILE.to_string()
 }
 
-pub fn set_active_profile_name(config_dir: &Path, raw_name: &str) -> Result<(), SettingsError> {
+pub fn set_startup_profile_name(config_dir: &Path, raw_name: &str) -> Result<(), SettingsError> {
     if raw_name.trim() != raw_name {
         return Err(SettingsError::Invalid(
             text("invalid profile name", "недопустимое имя профиля").into(),
@@ -271,7 +271,7 @@ pub fn set_active_profile_name(config_dir: &Path, raw_name: &str) -> Result<(), 
             }));
         }
     }
-    let pointer = config_dir.join(ACTIVE_PROFILE_FILE);
+    let pointer = config_dir.join(STARTUP_PROFILE_FILE);
     korterm_core::files::write_private(&pointer, &format!("{name}\n")).map_err(SettingsError::Read)
 }
 
@@ -306,12 +306,12 @@ pub fn delete_profile(config_dir: &Path, name: &str) -> Result<(), SettingsError
     let name = validate_profile_name(name, false)?;
     let path = target_path(config_dir, &ProfileTarget::Named(name.clone()));
     fs::remove_file(&path).map_err(SettingsError::Read)?;
-    let pointer = config_dir.join(ACTIVE_PROFILE_FILE);
-    if crate::settings::read_bounded_regular_file(&pointer, MAX_ACTIVE_PROFILE_BYTES)
+    let pointer = config_dir.join(STARTUP_PROFILE_FILE);
+    if crate::settings::read_bounded_regular_file(&pointer, MAX_STARTUP_PROFILE_BYTES)
         .ok()
         .is_some_and(|saved| saved.trim() == name)
     {
-        set_active_profile_name(config_dir, DEFAULT_PROFILE)?;
+        set_startup_profile_name(config_dir, DEFAULT_PROFILE)?;
     }
     Ok(())
 }
@@ -395,7 +395,7 @@ pub fn load_startup(
         ));
     };
 
-    let name = active_profile_name(dir);
+    let name = startup_profile_name(dir);
     let target = ProfileTarget::Named(name);
     let (path, settings, extra) = load_target(Some(dir), &target)?;
     Ok((
@@ -518,7 +518,7 @@ mod tests {
         let root = dir.path();
 
         assert_eq!(list_profiles(root), vec!["Default"]);
-        assert_eq!(active_profile_name(root), "Default");
+        assert_eq!(startup_profile_name(root), "Default");
 
         let mut work = Settings::default();
         work.font.size = 18.0;
@@ -529,17 +529,25 @@ mod tests {
 
         assert_eq!(list_profiles(root), vec!["Default", "Work"]);
 
-        set_active_profile_name(root, "Work").unwrap();
-        assert_eq!(active_profile_name(root), "Work");
+        set_startup_profile_name(root, "Work").unwrap();
+        assert_eq!(startup_profile_name(root), "Work");
 
         let (active, loaded, _) = load_startup(Some(root), None, None).unwrap();
         assert_eq!(active.target, ProfileTarget::Named("Work".into()));
         assert!(!active.explicit_cli);
         assert_eq!(loaded.font.size, 18.0);
 
+        let (override_profile, _, _) = load_startup(Some(root), Some("Default"), None).unwrap();
+        assert!(override_profile.explicit_cli);
+        assert_eq!(
+            override_profile.target,
+            ProfileTarget::Named("Default".into())
+        );
+        assert_eq!(startup_profile_name(root), "Work");
+
         delete_profile(root, "Work").unwrap();
         assert_eq!(list_profiles(root), vec!["Default"]);
-        assert_eq!(active_profile_name(root), "Default");
+        assert_eq!(startup_profile_name(root), "Default");
     }
 
     #[test]
@@ -601,15 +609,15 @@ mod tests {
         assert_eq!(application_id(Some(&rel_target)), id_before);
 
         // Oversized or directory `active-profile` falls back cleanly to Default.
-        let pointer = dir.path().join(ACTIVE_PROFILE_FILE);
+        let pointer = dir.path().join(STARTUP_PROFILE_FILE);
         std::fs::create_dir(&pointer).unwrap();
-        assert_eq!(active_profile_name(dir.path()), DEFAULT_PROFILE);
+        assert_eq!(startup_profile_name(dir.path()), DEFAULT_PROFILE);
         std::fs::remove_dir(&pointer).unwrap();
         std::fs::write(
             &pointer,
-            "A".repeat((MAX_ACTIVE_PROFILE_BYTES as usize) + 1),
+            "A".repeat((MAX_STARTUP_PROFILE_BYTES as usize) + 1),
         )
         .unwrap();
-        assert_eq!(active_profile_name(dir.path()), DEFAULT_PROFILE);
+        assert_eq!(startup_profile_name(dir.path()), DEFAULT_PROFILE);
     }
 }

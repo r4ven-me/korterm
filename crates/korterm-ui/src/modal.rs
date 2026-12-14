@@ -495,20 +495,21 @@ window.korterm-modal-window label.korterm-code-lang,
     color: #fbfdf3;
 }
 window.korterm-modal-window button.korterm-copy-button,
-window.korterm-modal-window button.korterm-copy-button label,
 .korterm-copy-button {
     min-height: 28px;
     min-width: 28px;
     padding: 2px 8px;
     border-radius: 6px;
     background-image: none;
-    background-color: transparent;
+    background-color: #3b4252;
     color: #fbfdf5;
-    border: 1px solid transparent;
+    border: 1px solid #62728a;
     box-shadow: none;
 }
+window.korterm-modal-window button.korterm-copy-button label {
+    color: inherit;
+}
 window.korterm-modal-window button.korterm-copy-button:hover,
-window.korterm-modal-window button.korterm-copy-button:hover label,
 .korterm-copy-button:hover {
     background-color: #434c5e;
     color: #fdfdfd;

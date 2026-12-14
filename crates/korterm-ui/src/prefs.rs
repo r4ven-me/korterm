@@ -172,10 +172,16 @@ pub fn open(ui: &Ui) {
                 |next| ui.apply_settings_everywhere(next),
                 |settings| {
                     persist_preferences(settings, active.path.as_deref(), |settings| {
-                        if active.explicit_cli {
-                            Ok(())
-                        } else {
+                        let is_startup_profile = crate::settings::config_dir().is_some_and(|dir| {
+                            active.target
+                                == crate::profiles::ProfileTarget::Named(
+                                    crate::profiles::startup_profile_name(&dir),
+                                )
+                        });
+                        if !active.explicit_cli && is_startup_profile {
                             crate::autostart::sync(settings)
+                        } else {
+                            Ok(())
                         }
                     })
                 },
@@ -295,12 +301,38 @@ pub fn open(ui: &Ui) {
     column.append(&footer);
 
     let body = crate::modal::wrap_body(&column);
+    let scale = state.borrow().interface_scale;
+    let (default_width, default_height) = ui
+        .window
+        .surface()
+        .and_then(|surface| {
+            gtk4::prelude::WidgetExt::display(&ui.window).monitor_at_surface(&surface)
+        })
+        .map(|monitor| {
+            let geometry = monitor.geometry();
+            crate::plugins::dialog_size_for_scale(
+                geometry.width(),
+                geometry.height(),
+                620,
+                620,
+                scale,
+            )
+        })
+        .unwrap_or_else(|| {
+            crate::plugins::dialog_size_for_scale(
+                ui.window.width().max(684),
+                ui.window.height().max(716),
+                620,
+                620,
+                scale,
+            )
+        });
     let window = gtk4::Window::builder()
         .title(text("KorTerm preferences", "Настройки KorTerm"))
         .transient_for(&ui.window)
         .destroy_with_parent(true)
-        .default_width(620)
-        .default_height(620)
+        .default_width(default_width)
+        .default_height(default_height)
         .resizable(true)
         .child(&body)
         .build();
@@ -1342,52 +1374,25 @@ fn activate_profile_target(
     ui.tray_manager.set_profile_name(&display);
     *state.borrow_mut() = loaded.clone();
 
-    let mut sync_error = None;
-    if !explicit_cli {
-        if let crate::profiles::ProfileTarget::Named(name) = &target {
-            if let Some(dir) = &config_dir {
-                if let Err(err) = crate::profiles::set_active_profile_name(dir, name) {
-                    sync_error = Some(err.to_string());
-                }
-            }
-        }
-        if sync_error.is_none() {
-            if let Err(err) = crate::autostart::sync(&loaded) {
-                sync_error = Some(err.to_string());
-            }
-        }
-    }
-
-    if let Some(err) = sync_error {
-        failed.set(true);
-        status.set_label(&format!(
-            "{}: {err}",
-            text(
-                "Profile applied, but startup settings were not updated",
-                "Профиль применён, но параметры запуска не обновлены",
-            )
-        ));
-    } else {
-        failed.set(false);
-        let msg = if loaded.language != previous_language {
-            if crate::i18n::is_russian() {
-                format!("Активирован профиль «{display}»; язык изменится после перезапуска")
-            } else {
-                format!("Switched to profile “{display}”; language changes after restart")
-            }
-        } else if explicit_cli {
-            if crate::i18n::is_russian() {
-                format!("Активирован профиль «{display}» для этого экземпляра")
-            } else {
-                format!("Switched to profile “{display}” for this instance")
-            }
-        } else if crate::i18n::is_russian() {
-            format!("Активирован профиль «{display}»")
+    failed.set(false);
+    let msg = if loaded.language != previous_language {
+        if crate::i18n::is_russian() {
+            format!("Активирован профиль «{display}»; язык изменится после перезапуска")
         } else {
-            format!("Switched to profile “{display}”")
-        };
-        status.set_label(&msg);
-    }
+            format!("Switched to profile “{display}”; language changes after restart")
+        }
+    } else if explicit_cli {
+        if crate::i18n::is_russian() {
+            format!("Активирован профиль «{display}» для этого экземпляра")
+        } else {
+            format!("Switched to profile “{display}” for this instance")
+        }
+    } else if crate::i18n::is_russian() {
+        format!("Активирован профиль «{display}»")
+    } else {
+        format!("Switched to profile “{display}”")
+    };
+    status.set_label(&msg);
 
     schedule_rebuild(rebuild);
     Ok(())
@@ -1469,18 +1474,70 @@ fn profiles_page(
     );
     page.append(&active_grid);
 
-    if active.explicit_cli {
-        let cli_note = gtk4::Label::new(Some(text(
-            "Started with --profile: switching in this window does not change the default profile for normal launches.",
-            "Запущено с --profile: переключение в этом окне не меняет профиль по умолчанию для обычных запусков.",
-        )));
-        cli_note.set_xalign(0.0);
-        cli_note.set_wrap(true);
-        cli_note.set_margin_top(4);
-        cli_note.set_margin_start(12);
-        cli_note.set_margin_end(12);
-        page.append(&cli_note);
+    if let Some(dir) = config_dir.clone() {
+        let names = crate::profiles::list_profiles(&dir);
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let startup = gtk4::DropDown::from_strings(&refs);
+        let saved = crate::profiles::startup_profile_name(&dir);
+        let previous = Cell::new(names.iter().position(|name| *name == saved).unwrap_or(0) as u32);
+        startup.set_selected(previous.get());
+        startup.set_hexpand(true);
+        let status = status.clone();
+        let failed = Rc::clone(failed);
+        startup.connect_selected_notify(move |dropdown| {
+            let index = dropdown.selected();
+            if index == previous.get() {
+                return;
+            }
+            let Some(name) = names.get(index as usize) else {
+                return;
+            };
+            let target = crate::profiles::ProfileTarget::Named(name.clone());
+            let result =
+                crate::profiles::load_target(Some(&dir), &target).and_then(|(_, settings, _)| {
+                    crate::profiles::set_startup_profile_name(&dir, name)?;
+                    previous.set(index);
+                    crate::autostart::sync(&settings).map_err(crate::settings::SettingsError::Read)
+                });
+            if let Err(err) = result {
+                dropdown.set_selected(previous.get());
+                failed.set(true);
+                let message = if previous.get() == index {
+                    text(
+                        "Startup profile saved, but autostart was not updated",
+                        "Профиль для запуска сохранён, но автозапуск не обновлён",
+                    )
+                } else {
+                    text(
+                        "Could not save startup profile",
+                        "Не удалось сохранить профиль для запуска",
+                    )
+                };
+                status.set_label(&format!("{message}: {err}"));
+            } else {
+                failed.set(false);
+                status.set_label(text(
+                    "Startup profile saved",
+                    "Профиль для запуска сохранён",
+                ));
+            }
+        });
+        row(
+            &active_grid,
+            2,
+            text("Profile at startup", "Профиль при запуске"),
+            &startup,
+        );
     }
+    let startup_note = gtk4::Label::new(Some(text(
+        "Switching the active profile does not change the startup profile. The --profile option overrides it for that launch.",
+        "Переключение активного профиля не меняет профиль для запуска. Параметр --profile переопределяет его для конкретного запуска.",
+    )));
+    startup_note.set_xalign(0.0);
+    startup_note.set_wrap(true);
+    startup_note.set_margin_start(12);
+    startup_note.set_margin_end(12);
+    page.append(&startup_note);
 
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     actions.set_margin_top(6);
@@ -1563,6 +1620,7 @@ fn profiles_page(
                     if !accepted {
                         return;
                     }
+                    let was_startup = crate::profiles::startup_profile_name(&dir) == name;
                     if let Err(err) = crate::profiles::delete_profile(&dir, &name) {
                         failed.set(true);
                         status.set_label(&format!(
@@ -1574,14 +1632,13 @@ fn profiles_page(
                     let default_target = crate::profiles::ProfileTarget::Named(
                         crate::profiles::DEFAULT_PROFILE.to_string(),
                     );
-                    let _ = activate_profile_target(
-                        &ui,
-                        &state,
-                        &status,
-                        &failed,
-                        &rebuild,
-                        default_target,
-                    );
+                    let applied = activate_profile_target(&ui, &state, &status, &failed, &rebuild, default_target);
+                    if was_startup && applied.is_ok() {
+                        if let Err(err) = crate::autostart::sync(&state.borrow()) {
+                            failed.set(true);
+                            status.set_label(&format!("{}: {err}", text("Profile deleted, but autostart was not updated", "Профиль удалён, но автозапуск не обновлён")));
+                        }
+                    }
                 },
             );
         });

@@ -43,6 +43,10 @@ headerbar.korterm-main-header button {
 }
 /* GtkMenuButton has an outer `menubutton` node around its real toggle button. Keep that wrapper
    invisible so header menu controls have exactly one surface, like every neighbouring action. */
+headerbar.korterm-main-header button.header-panel-open {
+    background-color: alpha(currentColor, 0.14);
+    border-radius: 6px;
+}
 headerbar.korterm-main-header .header-menu-button {
     background: transparent;
     border: none;
@@ -73,6 +77,11 @@ window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton)
     padding: 0;
     min-width: 28px;
     min-height: 28px;
+}
+window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton).header-panel-open {
+    background-color: #3b4252;
+    color: #eceff4;
+    border-color: alpha(#d8dee9, 0.18);
 }
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):hover {
     background-color: #81a1c1;
@@ -423,9 +432,19 @@ window.dialog.message .dialog-action-area button:checked label {
 }
 .session-strip .stack-pending { outline: 1px dashed #81a1c1; }
 .session-strip .stack-ready { outline: 3px solid #a3be8c; background: alpha(#a3be8c, 0.25); }
-/* Separate the session switcher from the recording control beside it. */
-.session-numbers {
-    margin-left: 6px;
+/* Keep the session switchers and new-session button compact without a box background. */
+headerbar.korterm-main-header .session-numbers {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    border: none;
+}
+headerbar.korterm-main-header .session-numbers button {
+    margin: 3px 0;
+}
+window.korterm-own-colors headerbar.korterm-main-header .session-numbers button:not(.titlebutton) {
+    margin: 3px 0;
+    border-radius: 6px;
 }
 /* The bar under the row of the group that receives keyboard input. */
 .session-numbers button {
@@ -696,48 +715,25 @@ impl Chrome {
             crate::i18n::text("New tab", "Новая вкладка"),
         );
         header.pack_start(&new_tab);
-        let split_side = flat_button(
-            "korterm-tabler-columns-2-symbolic",
-            crate::i18n::text("Split side by side", "Разделить по горизонтали"),
-        );
-        header.pack_start(&split_side);
         let split_stack = flat_button(
             "korterm-tabler-layout-rows-symbolic",
             crate::i18n::text("Split one above another", "Разделить по вертикали"),
         );
         header.pack_start(&split_stack);
-        let new_window = flat_button(
-            "korterm-tabler-browser-plus-symbolic",
-            crate::i18n::text("New window (Ctrl+Shift+N)", "Новое окно (Ctrl+Shift+N)"),
+        let split_side = flat_button(
+            "korterm-tabler-columns-2-symbolic",
+            crate::i18n::text("Split side by side", "Разделить по горизонтали"),
         );
-        header.pack_start(&new_window);
-        let hosts = flat_button(
-            "korterm-tabler-server-symbolic",
-            crate::i18n::text("SSH hosts", "SSH-узлы"),
+        header.pack_start(&split_side);
+        let find = flat_button(
+            "korterm-tabler-search-symbolic",
+            crate::i18n::text("Find (Ctrl+Shift+F)", "Найти (Ctrl+Shift+F)"),
         );
-        hosts.set_action_name(Some("win.toggle-hosts"));
-        header.pack_start(&hosts);
-        let quick = flat_button(
-            "korterm-tabler-terminal-2-symbolic",
-            crate::i18n::text("Quick commands", "Быстрые команды"),
-        );
-        quick.set_action_name(Some("win.toggle-quick-bar"));
-        header.pack_start(&quick);
-        let record = gtk4::MenuButton::new();
-        record.set_child(Some(&crate::tabler_icons::named_image(
-            "korterm-tabler-player-record-symbolic",
-        )));
-        set_tooltip(
-            &record,
-            crate::i18n::text("Session recording", "Запись сеанса"),
-        );
-        style_header_menu_button(&record);
-        record.set_menu_model(Some(&record_menu()));
-        header.pack_start(&record);
-        // Sessions are numbered next to the header's own buttons.
-        let sessions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+        header.pack_start(&find);
+        let sessions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         sessions.add_css_class("session-numbers");
         header.pack_start(&sessions);
+
         let menu = gtk4::MenuButton::new();
         menu.set_child(Some(&crate::tabler_icons::named_image(
             "korterm-tabler-menu-2-symbolic",
@@ -748,11 +744,34 @@ impl Chrome {
         menu.set_margin_end(10);
         menu.set_menu_model(Some(&app_menu()));
         header.pack_end(&menu);
-        let find = flat_button(
-            "korterm-tabler-search-symbolic",
-            crate::i18n::text("Find (Ctrl+Shift+F)", "Найти (Ctrl+Shift+F)"),
+        let new_window = flat_button(
+            "korterm-tabler-browser-plus-symbolic",
+            crate::i18n::text("New window (Ctrl+Shift+N)", "Новое окно (Ctrl+Shift+N)"),
         );
-        header.pack_end(&find);
+        header.pack_end(&new_window);
+        let record = gtk4::MenuButton::new();
+        record.set_child(Some(&crate::tabler_icons::named_image(
+            "korterm-tabler-player-record-symbolic",
+        )));
+        set_tooltip(
+            &record,
+            crate::i18n::text("Session recording", "Запись сеанса"),
+        );
+        style_header_menu_button(&record);
+        record.set_menu_model(Some(&record_menu()));
+        header.pack_end(&record);
+        let hosts = flat_button(
+            "korterm-tabler-server-symbolic",
+            crate::i18n::text("SSH hosts", "SSH-узлы"),
+        );
+        hosts.set_action_name(Some("win.toggle-hosts"));
+        header.pack_end(&hosts);
+        let quick = flat_button(
+            "korterm-tabler-terminal-2-symbolic",
+            crate::i18n::text("Quick commands", "Быстрые команды"),
+        );
+        quick.set_action_name(Some("win.toggle-quick-bar"));
+        header.pack_end(&quick);
         let ai = flat_button(
             "korterm-tabler-sparkles-symbolic",
             crate::i18n::text("AI assistant", "AI-помощник"),
@@ -820,11 +839,20 @@ impl Chrome {
         self.hosts.set_visible(shown);
     }
 
+    /// Highlights the SSH hosts toggle while its panel is open.
+    pub fn set_hosts_active(&self, open: bool) {
+        set_header_panel_open(&self.hosts, open);
+    }
+
     pub fn set_quick_button(&self, shown: bool) {
         self.quick.set_visible(shown);
     }
 
-    /// Shows or hides the session recording button.
+    /// Highlights the quick commands toggle while its bar is open.
+    pub fn set_quick_active(&self, open: bool) {
+        set_header_panel_open(&self.quick, open);
+    }
+
     /// Shows or hides the header button of session recording.
     pub fn set_record_button(&self, shown: bool) {
         self.record.set_visible(shown);
@@ -833,6 +861,11 @@ impl Chrome {
     /// Shows or hides the AI assistant button.
     pub fn set_ai_button(&self, shown: bool) {
         self.ai.set_visible(shown);
+    }
+
+    /// Highlights the AI assistant toggle while its panel is open.
+    pub fn set_ai_active(&self, open: bool) {
+        set_header_panel_open(&self.ai, open);
     }
 
     /// Marks the record button while the focused pane is being recorded.
@@ -2582,6 +2615,14 @@ fn flat_button(icon: &str, tooltip: &str) -> gtk4::Button {
     button
 }
 
+fn set_header_panel_open(button: &gtk4::Button, open: bool) {
+    if open {
+        button.add_css_class("header-panel-open");
+    } else {
+        button.remove_css_class("header-panel-open");
+    }
+}
+
 const HOVER_PREVIEW_CLASS: &str = "korterm-has-hover-preview";
 
 /// Set a unified hover description below `widget`.
@@ -2920,6 +2961,7 @@ fn show_hover_preview(
     fallback_text: &str,
     position: gtk4::PositionType,
     class: &'static str,
+    markup: bool,
 ) {
     install_css();
     hide_active_preview();
@@ -2927,14 +2969,23 @@ fn show_hover_preview(
         return;
     }
     // Run authorization and Copy feedback can change the description after creation.
-    let text = target
-        .tooltip_text()
-        .map(String::from)
-        .unwrap_or_else(|| fallback_text.to_string());
+    let text = if markup {
+        fallback_text.to_string()
+    } else {
+        target
+            .tooltip_text()
+            .map(String::from)
+            .unwrap_or_else(|| fallback_text.to_string())
+    };
     if text.trim().is_empty() {
         return;
     }
-    let label = gtk4::Label::new(Some(&text));
+    let label = gtk4::Label::new(None);
+    if markup {
+        label.set_markup(&text);
+    } else {
+        label.set_text(&text);
+    }
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_max_width_chars(48);
@@ -3070,6 +3121,26 @@ pub(crate) fn attach_hover_preview(
     position: gtk4::PositionType,
     class: &'static str,
 ) {
+    attach_hover_preview_impl(widget, text, position, class, false);
+}
+
+/// The caller must escape all dynamic content before adding Pango markup.
+pub(crate) fn attach_hover_preview_markup(
+    widget: &impl IsA<gtk4::Widget>,
+    markup: String,
+    position: gtk4::PositionType,
+    class: &'static str,
+) {
+    attach_hover_preview_impl(widget, markup, position, class, true);
+}
+
+fn attach_hover_preview_impl(
+    widget: &impl IsA<gtk4::Widget>,
+    text: String,
+    position: gtk4::PositionType,
+    class: &'static str,
+    markup: bool,
+) {
     install_css();
     let widget = widget.as_ref();
     // The preview below replaces the native tooltip; `set_tooltip_text` turns it back on.
@@ -3104,7 +3175,7 @@ pub(crate) fn attach_hover_preview(
                 let Some(target) = target_inner.upgrade() else {
                     return;
                 };
-                show_hover_preview(&target, &text, position, class);
+                show_hover_preview(&target, &text, position, class, markup);
             });
             PENDING_PREVIEW.with(|slot| {
                 *slot.borrow_mut() = Some(PendingPreview {
@@ -3225,6 +3296,56 @@ impl Chrome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_header_groups_controls_and_places_new_window_next_to_menu() {
+        gtk4::init().unwrap();
+        crate::tabler_icons::init();
+        let chrome = Chrome::new();
+        assert_eq!(
+            chrome.new_tab.next_sibling().as_ref(),
+            Some(chrome.split_stack.upcast_ref())
+        );
+        assert_eq!(
+            chrome.split_stack.next_sibling().as_ref(),
+            Some(chrome.split_side.upcast_ref())
+        );
+        assert_eq!(
+            chrome.split_side.next_sibling().as_ref(),
+            Some(chrome.find.upcast_ref())
+        );
+        assert_eq!(
+            chrome.find.next_sibling().as_ref(),
+            Some(chrome.sessions.upcast_ref())
+        );
+        chrome.set_hosts_active(true);
+        assert!(chrome.hosts.has_css_class("header-panel-open"));
+        chrome.set_hosts_active(false);
+        assert!(!chrome.hosts.has_css_class("header-panel-open"));
+        assert_eq!(
+            chrome.ai.next_sibling().as_ref(),
+            Some(chrome.quick.upcast_ref())
+        );
+        assert_eq!(
+            chrome.quick.next_sibling().as_ref(),
+            Some(chrome.hosts.upcast_ref())
+        );
+        assert_eq!(
+            chrome.hosts.next_sibling().as_ref(),
+            Some(chrome.record.upcast_ref())
+        );
+        assert_eq!(
+            chrome.record.next_sibling().as_ref(),
+            Some(chrome.new_window.upcast_ref())
+        );
+        let menu = chrome
+            .new_window
+            .next_sibling()
+            .and_downcast::<gtk4::MenuButton>()
+            .unwrap();
+        assert!(menu.menu_model().is_some());
+    }
 
     #[test]
     #[ignore = "GTK only on the test VM; one process per test"]
@@ -3533,6 +3654,7 @@ mod tests {
             "First hint",
             gtk4::PositionType::Bottom,
             "header-action-preview",
+            false,
         );
         let first_popup = first
             .last_child()
@@ -3550,6 +3672,7 @@ mod tests {
             "Second hint",
             gtk4::PositionType::Bottom,
             "header-action-preview",
+            false,
         );
         assert!(first_popup.parent().is_none());
         let second_popup = second
@@ -4662,5 +4785,58 @@ mod tests {
         assert!(STYLE.contains(".session-tab-group.tab-current:not(.tab-active)"));
         assert!(STYLE.contains(".session-tab-group > button.session-tab"));
         assert!(STYLE.contains(".session-tab-group > button.close-action.tab-close:hover"));
+    }
+
+    #[test]
+    fn header_panel_toggle_rules_adapt_to_themes() {
+        let rule = |css: &str, selector: &str| -> (String, usize) {
+            let start = css.find(selector).expect("selector in CSS");
+            let end = css[start..].find('}').expect("closing brace") + start + 1;
+            (css[start..end].to_string(), start)
+        };
+        let (panel_open, panel_open_pos) = rule(
+            STYLE,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton).header-panel-open {",
+        );
+        let (_, hover_pos) = rule(
+            STYLE,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):hover {",
+        );
+        assert!(
+            panel_open_pos < hover_pos,
+            "hover must override open-panel highlight"
+        );
+        assert!(panel_open.contains("background-color: #3b4252;"));
+
+        let gtk_light = crate::chrome_theme::gtk_theme(
+            &korterm_render::Theme::kornord_dark(),
+            &crate::chrome_theme::GtkColors {
+                background: Some(alacritty_terminal::vte::ansi::Rgb {
+                    r: 0xf6,
+                    g: 0xf5,
+                    b: 0xf4,
+                }),
+                foreground: Some(alacritty_terminal::vte::ansi::Rgb {
+                    r: 0x2e,
+                    g: 0x34,
+                    b: 0x36,
+                }),
+                selected: Some(alacritty_terminal::vte::ansi::Rgb {
+                    r: 0x35,
+                    g: 0x84,
+                    b: 0xe4,
+                }),
+                ..crate::chrome_theme::GtkColors::default()
+            },
+        );
+        let light_css = crate::chrome_theme::recolor(STYLE, &gtk_light);
+        let (light_open, _) = rule(
+            &light_css,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton).header-panel-open {",
+        );
+        assert!(
+            !light_open.contains("#3b4252"),
+            "light theme active panel toggle must recolor: {light_open}"
+        );
     }
 }

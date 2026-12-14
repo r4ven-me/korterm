@@ -130,7 +130,8 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
                     let Some(parent) = button.root().and_downcast::<gtk4::Window>() else {
                         return;
                     };
-                    plugin_dialog(&parent, title, &configure(&state, &edit));
+                    let scale = state.borrow().interface_scale;
+                    plugin_dialog_for_scale(&parent, title, &configure(&state, &edit), scale);
                 });
                 gear.upcast()
             }
@@ -172,7 +173,17 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
 }
 
 /// A modal window with a plugin's settings; Escape and Close shut it.
+#[cfg(test)]
 fn plugin_dialog(parent: &gtk4::Window, title: &str, content: &gtk4::Widget) -> gtk4::Window {
+    plugin_dialog_for_scale(parent, title, content, 100)
+}
+
+fn plugin_dialog_for_scale(
+    parent: &gtk4::Window,
+    title: &str,
+    content: &gtk4::Widget,
+    scale_percent: u32,
+) -> gtk4::Window {
     let monitor = parent
         .surface()
         .and_then(|surface| gtk4::prelude::WidgetExt::display(parent).monitor_at_surface(&surface));
@@ -181,9 +192,17 @@ fn plugin_dialog(parent: &gtk4::Window, title: &str, content: &gtk4::Widget) -> 
     let (width, height) = monitor
         .map(|monitor| {
             let geometry = monitor.geometry();
-            dialog_size(geometry.width(), geometry.height())
+            dialog_size_for_scale(geometry.width(), geometry.height(), 620, 640, scale_percent)
         })
-        .unwrap_or_else(|| dialog_size(parent.width().max(640), parent.height().max(480)));
+        .unwrap_or_else(|| {
+            dialog_size_for_scale(
+                parent.width().max(640),
+                parent.height().max(480),
+                620,
+                640,
+                scale_percent,
+            )
+        });
 
     let window = gtk4::Window::builder()
         .title(if is_russian() {
@@ -241,28 +260,71 @@ fn plugin_dialog(parent: &gtk4::Window, title: &str, content: &gtk4::Widget) -> 
     window
 }
 
+#[cfg(test)]
 fn dialog_size(width: i32, height: i32) -> (i32, i32) {
-    ((width - 64).clamp(1, 620), (height - 96).clamp(1, 640))
+    dialog_size_for_scale(width, height, 620, 640, 100)
 }
 
-/// The SSH hosts plugin settings: file manager, panel shortcut, and automatic tab grouping.
-pub(crate) fn startup_panel_row(
-    grid: &gtk4::Grid,
-    line: i32,
+pub(crate) fn dialog_size_for_scale(
+    width: i32,
+    height: i32,
+    base_width: i32,
+    base_height: i32,
+    scale_percent: u32,
+) -> (i32, i32) {
+    let scale = i32::try_from(scale_percent.max(100)).unwrap_or(100);
+    let target_width = (base_width * scale + 50) / 100;
+    let target_height = (base_height * scale + 50) / 100;
+    (
+        (width - 64).clamp(1, target_width),
+        (height - 96).clamp(1, target_height),
+    )
+}
+
+/// Unified top-of-dialog toggle bar ("Show the panel in new windows") shared by
+/// AI assistant, SSH hosts, and Quick commands plugin settings.
+pub(crate) fn startup_panel_bar(
     active: bool,
     edit: &Edit,
     set: fn(&mut Settings, bool),
-) {
-    let label = text(
+) -> gtk4::Box {
+    let label_text = text(
         "Show the panel in new windows",
         "Показывать панель в новых окнах",
     );
+    let label = gtk4::Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
     let visible = switch(active, {
         let edit = Rc::clone(edit);
         move |on| edit(&move |settings| set(settings, on))
     });
-    visible.update_property(&[gtk4::accessible::Property::Label(label)]);
-    row(grid, line, label, &visible);
+    visible.set_halign(gtk4::Align::End);
+    visible.set_valign(gtk4::Align::Center);
+    visible.update_property(&[gtk4::accessible::Property::Label(label_text)]);
+
+    let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    bar.set_margin_top(12);
+    bar.set_margin_bottom(8);
+    bar.set_margin_start(12);
+    bar.set_margin_end(12);
+    bar.append(&label);
+    bar.append(&visible);
+    bar
+}
+
+fn plugin_note(body: &str) -> gtk4::Label {
+    let note = gtk4::Label::new(Some(body));
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    note.set_width_chars(56);
+    note.set_max_width_chars(56);
+    note.add_css_class("dim-label");
+    note.set_margin_top(8);
+    note.set_margin_bottom(12);
+    note.set_margin_start(12);
+    note.set_margin_end(12);
+    note
 }
 
 fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
@@ -353,17 +415,8 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     group_note.set_max_width_chars(40);
     group_note.add_css_class("dim-label");
     grid.attach(&group_note, 0, 4, 2, 1);
-    startup_panel_row(
-        &grid,
-        5,
-        state.borrow().ssh_manager_panel_visible,
-        edit,
-        |s, on| {
-            s.ssh_manager_panel_visible = on;
-        },
-    );
 
-    let note = gtk4::Label::new(Some(text(
+    let note = plugin_note(text(
         "“Open SFTP in file manager” in a host's menu runs the command with an sftp:// address \
          added to it (a program and its options, no shell). Without one, the system's default \
          for such links is used. Click the key to set another \
@@ -374,17 +427,17 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
          задана, используется системная программа по умолчанию для таких ссылок. Щёлкните \
          сочетание клавиш, чтобы задать другое (Backspace отключает его). Функциональные клавиши \
          можно использовать отдельно, но тогда программы в терминале их не получают.",
-    )));
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.set_width_chars(56);
-    note.set_max_width_chars(56);
-    note.add_css_class("dim-label");
-    note.set_margin_top(8);
-    note.set_margin_start(12);
-    note.set_margin_end(12);
+    ));
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.append(&startup_panel_bar(
+        state.borrow().ssh_manager_panel_visible,
+        edit,
+        |s, on| {
+            s.ssh_manager_panel_visible = on;
+        },
+    ));
+    column.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     column.append(&grid);
     column.append(&note);
     column.upcast()
@@ -420,7 +473,7 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
     recordings.set_margin_top(8);
     recordings.set_margin_start(12);
 
-    let note = gtk4::Label::new(Some(text(
+    let note = plugin_note(text(
         "What the terminal shows is recorded, not the keys pressed: typed text is kept as it is \
          echoed on the screen, and a password typed at a prompt, which is not shown, is not \
          kept. KorTerm records each pane itself; an external korec executable is not required. \
@@ -435,15 +488,7 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
          «korterm». Они находятся в собственном хранилище KorTerm, поэтому korec их не выводит. \
          При включённом параметре «Всегда записывать всё» каждая область каждого окна записывается \
           с момента запуска. Для зашифрованных записей нужна переменная KORTERM_RECORDINGS_PASSWORD.",
-    )));
-    note.set_xalign(0.0);
-    note.set_wrap(true);
-    note.set_width_chars(56);
-    note.set_max_width_chars(56);
-    note.add_css_class("dim-label");
-    note.set_margin_top(8);
-    note.set_margin_start(12);
-    note.set_margin_end(12);
+    ));
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     column.append(&grid);
@@ -456,6 +501,12 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
 /// and the key that shows or hides it. The list is saved at once, in its own file.
 fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.append(&startup_panel_bar(
+        state.borrow().quick_commands_bar_visible,
+        edit,
+        |s, on| s.quick_commands_bar_visible = on,
+    ));
+    column.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
     let path = crate::settings::config_dir().map(|dir| korterm_quick::default_path(&dir));
 
     let list = gtk4::ListBox::new();
@@ -519,11 +570,11 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
                 list.append(&row);
             }
             for (_, command) in commands.iter_commands() {
-                let text = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
-                text.set_margin_top(4);
-                text.set_margin_bottom(4);
-                text.set_margin_start(8);
-                text.set_margin_end(8);
+                let entry = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+                entry.set_margin_top(4);
+                entry.set_margin_bottom(4);
+                entry.set_margin_start(8);
+                entry.set_margin_end(8);
                 let name = gtk4::Label::new(Some(&command.name));
                 name.set_xalign(0.0);
                 let first = gtk4::Label::new(Some(&quick_dialogs::preview(&command.text, 1)));
@@ -531,15 +582,20 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
                 first.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 first.add_css_class("dim-label");
                 first.add_css_class("monospace");
-                text.append(&name);
-                text.append(&first);
-                list.append(&text);
+                entry.append(&name);
+                entry.append(&first);
+                if command.hidden_from_bar {
+                    let status = gtk4::Label::new(Some(text("Not on bar", "Не на панели")));
+                    status.set_xalign(0.0);
+                    entry.append(&status);
+                }
+                list.append(&entry);
             }
             let last = commands.iter_commands().count().saturating_sub(1);
+            *shown.borrow_mut() = commands;
             if let Some(row) = select.and_then(|i| list.row_at_index(i.min(last) as i32)) {
                 list.select_row(Some(&row));
             }
-            *shown.borrow_mut() = commands;
         })
     };
     fill(None);
@@ -572,12 +628,14 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         "korterm-tabler-copy-symbolic",
         text("Duplicate the command", "Дублировать команду"),
     );
+    let visibility =
+        gtk4::Button::with_label(text("Show or hide on bar", "Показать или убрать с панели"));
     let delete = button(
         "korterm-tabler-trash-symbolic",
-        text("Delete the command", "Удалить команду"),
+        text("Delete from list", "Полностью удалить из списка"),
     );
     let tools = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    for b in [&add, &change, &copy, &delete] {
+    for b in [&add, &change, &copy, &visibility, &delete] {
         tools.append(b);
     }
 
@@ -649,6 +707,49 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     {
         let path = path.clone();
         let fill = Rc::clone(&fill);
+        let shown = Rc::clone(&shown);
+        let selected = selected.clone();
+        visibility.set_sensitive(false);
+        let visibility_weak = visibility.downgrade();
+        let shown_for_label = Rc::clone(&shown);
+        list.connect_row_selected(move |_, row| {
+            if let Some(button) = visibility_weak.upgrade() {
+                button.set_sensitive(row.is_some());
+                let hidden = row
+                    .and_then(|row| usize::try_from(row.index()).ok())
+                    .is_some_and(|index| {
+                        shown_for_label
+                            .borrow()
+                            .iter_commands()
+                            .nth(index)
+                            .is_some_and(|(_, command)| command.hidden_from_bar)
+                    });
+                button.set_label(if hidden {
+                    text("Show on bar", "Вернуть на панель")
+                } else {
+                    text("Remove from bar", "Убрать с панели")
+                });
+            }
+        });
+        visibility.connect_clicked(move |button| {
+            let (Some(path), Some((location, command))) = (path.as_ref(), selected()) else {
+                return;
+            };
+            let snapshot = shown.borrow().clone();
+            let index = snapshot.iter_commands().position(|(at, _)| at == location);
+            let parent = button.root().and_downcast::<gtk4::Window>();
+            let fill = Rc::clone(&fill);
+            let done: Rc<dyn Fn()> = Rc::new(move || fill(index));
+            quick_dialogs::change(parent.as_ref(), path, &done, |list| {
+                let at = list.locate_in_snapshot(&snapshot, location, &command)?;
+                list.set_hidden_from_bar(at, !command.hidden_from_bar)
+            });
+        });
+    }
+    {
+        let path = path.clone();
+        let fill = Rc::clone(&fill);
+        let shown = Rc::clone(&shown);
         delete.connect_clicked(move |b| {
             let (Some(parent), Some(path), Some((index, command))) = (
                 b.root().and_downcast::<gtk4::Window>(),
@@ -658,7 +759,14 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
                 return;
             };
             let fill = Rc::clone(&fill);
-            quick_dialogs::delete(&parent, path, index, command, Rc::new(move || fill(None)));
+            quick_dialogs::delete(
+                &parent,
+                path,
+                index,
+                command,
+                shown.borrow().clone(),
+                Rc::new(move || fill(None)),
+            );
         });
     }
 
@@ -674,26 +782,13 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     column.append(&error);
 
     let grid = grid();
-    let initially_visible = switch(state.borrow().quick_commands_bar_visible, {
-        let edit = Rc::clone(edit);
-        move |on: bool| edit(&move |s: &mut Settings| s.quick_commands_bar_visible = on)
-    });
-    row(
-        &grid,
-        0,
-        text(
-            "Show the bar in new windows",
-            "Показывать панель в новых окнах",
-        ),
-        &initially_visible,
-    );
     let (bar_key, bar_reset) = shortcut_buttons(state, edit, "toggle-quick-bar", "");
     let bar_keys = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     bar_keys.append(&bar_key);
     bar_keys.append(&bar_reset);
     row(
         &grid,
-        1,
+        0,
         text("Show or hide the bar", "Показать или скрыть панель"),
         &bar_keys,
     );
@@ -703,7 +798,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     list_keys.append(&list_reset);
     row(
         &grid,
-        2,
+        1,
         text("List every command", "Показать все команды"),
         &list_keys,
     );
@@ -756,6 +851,15 @@ mod tests {
         assert_eq!(dialog_size(1024, 768), (620, 640));
         assert_eq!(dialog_size(800, 600), (620, 504));
         assert_eq!(dialog_size(640, 480), (576, 384));
+    }
+
+    #[test]
+    fn plugin_dialog_scales_with_interface_zoom_and_clamps_to_monitor() {
+        assert_eq!(dialog_size_for_scale(1920, 1080, 620, 640, 125), (775, 800));
+        assert_eq!(dialog_size_for_scale(1920, 1080, 620, 640, 150), (930, 960));
+        // Never shrinks below the 100% baseline and never overflows small monitors.
+        assert_eq!(dialog_size_for_scale(1920, 1080, 620, 640, 75), (620, 640));
+        assert_eq!(dialog_size_for_scale(800, 600, 620, 640, 150), (736, 504));
     }
 
     #[test]

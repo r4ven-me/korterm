@@ -1,4 +1,4 @@
-//! The quick commands bar: a thin row under the terminal with a button for each command of
+//! The quick commands bar: a thin row under the terminal with buttons for visible commands of
 //! `quick-commands.yaml`. A click types the command into the focused pane (and runs it when its
 //! text ends with a line break). The first button lists every command, with a search; a right
 //! click adds, edits, moves and deletes them. The file is watched, so every window shows a change
@@ -1133,7 +1133,7 @@ fn show_error(inner: &Rc<Inner>, message: &str) {
 }
 
 /// What a command's button says when the pointer rests on it.
-fn tooltip(command: &Command) -> String {
+fn tooltip_parts(command: &Command) -> (&str, String, &str) {
     let what = if command.runs() {
         text("Click to run", "Щёлкните, чтобы запустить")
     } else {
@@ -1142,15 +1142,30 @@ fn tooltip(command: &Command) -> String {
             "Щёлкните, чтобы ввести без Enter",
         )
     };
-    let preview = quick_dialogs::preview(&command.text, PREVIEW_LINES);
-    if preview.trim().is_empty() || preview.trim() == command.name.trim() {
-        format!("{}\n{what}", command.name)
-    } else {
-        format!("{}\n{}\n{what}", command.name, preview)
-    }
+    (
+        &command.name,
+        quick_dialogs::preview(&command.text, PREVIEW_LINES),
+        what,
+    )
 }
 
-/// Show a non-interactive preview above the item.
+fn attach_command_preview(widget: &impl IsA<gtk4::Widget>, command: &Command) {
+    let (name, body, hint) = tooltip_parts(command);
+    let escape = glib::markup_escape_text;
+    crate::chrome::attach_hover_preview_markup(
+        widget,
+        format!(
+            "<b>{}</b>\n\n<tt>{}</tt>\n\n<small>{}</small>",
+            escape(name),
+            escape(&body),
+            escape(hint)
+        ),
+        gtk4::PositionType::Top,
+        "quick-preview-popup",
+    );
+}
+
+/// Show a plain non-interactive preview above the item.
 fn attach_preview(widget: &impl IsA<gtk4::Widget>, text: String) {
     crate::chrome::attach_hover_preview(
         widget,
@@ -1160,22 +1175,33 @@ fn attach_preview(widget: &impl IsA<gtk4::Widget>, text: String) {
     );
 }
 
+fn item_on_bar(item: &Item) -> bool {
+    match item {
+        Item::Command(command) => !command.hidden_from_bar,
+        Item::Group(_) => true,
+    }
+}
+
 fn rebuild(inner: &Rc<Inner>) {
     trace("rebuild", None);
     inner.rendered.set(true);
     stop_autoscroll(inner);
     clear(&inner.buttons);
     let list = inner.commands.borrow().clone();
-    if list.items.is_empty() {
+    if !list.items.iter().any(item_on_bar) {
         let hint = gtk4::Label::new(Some(text(
-            "Right-click to add a quick command",
-            "Щёлкните правой кнопкой, чтобы добавить быструю команду",
+            "No buttons on the bar. Open all quick commands (F3).",
+            "На панели нет кнопок. Откройте все быстрые команды (F3).",
         )));
         hint.add_css_class("quick-hint");
         inner.buttons.append(&hint);
-        return;
     }
-    for (position, item) in list.items.into_iter().enumerate() {
+    for (position, item) in list
+        .items
+        .into_iter()
+        .enumerate()
+        .filter(|(_, item)| item_on_bar(item))
+    {
         match item {
             Item::Command(command) => inner.buttons.append(&command_button(
                 inner,
@@ -1188,15 +1214,15 @@ fn rebuild(inner: &Rc<Inner>) {
                 let members = group
                     .commands
                     .iter()
-                    .cloned()
                     .enumerate()
+                    .filter(|(_, command)| !command.hidden_from_bar)
                     .map(|(command, value)| {
                         (
                             CommandLocation::Group {
                                 group: position,
                                 command,
                             },
-                            value,
+                            value.clone(),
                         )
                     })
                     .collect();
@@ -1463,7 +1489,12 @@ fn viewport_slot(inner: &Inner, x: f64, y: f64) -> Option<(DropDestination, bool
     )?;
     let commands = inner.commands.borrow();
     let mut child = inner.buttons.first_child();
-    for (position, item) in commands.items.iter().enumerate() {
+    for (position, item) in commands
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item_on_bar(item))
+    {
         let widget = child?;
         child = widget.next_sibling();
         let start = widget
@@ -2497,7 +2528,7 @@ fn command_button(
     // The keyboard stays with the terminal.
     button.set_focus_on_click(false);
     button.set_focusable(false);
-    crate::chrome::set_tooltip_top(&button, &tooltip(&command));
+    attach_command_preview(&button, &command);
     make_draggable(
         inner,
         &button,
@@ -2566,6 +2597,7 @@ fn command_button(
                 .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
             command_menu(
                 &inner,
+                inner.widget.upcast_ref(),
                 point.0,
                 point.1,
                 location,
@@ -2783,27 +2815,63 @@ fn make_list_row(
     {
         heading.append(&image);
     }
+    name.set_ellipsize(pango::EllipsizeMode::End);
+    name.set_max_width_chars(48);
     heading.append(&name);
     let first = quick_dialogs::preview(&command.text, 1);
-    let text = gtk4::Label::new(Some(&first));
-    text.set_xalign(0.0);
-    text.set_ellipsize(pango::EllipsizeMode::End);
-    text.set_max_width_chars(48);
-    text.add_css_class("quick-preview");
+    let body = gtk4::Label::new(Some(&first));
+    body.set_xalign(0.0);
+    body.set_ellipsize(pango::EllipsizeMode::End);
+    body.set_max_width_chars(48);
+    body.add_css_class("quick-preview");
     column.append(&heading);
-    column.append(&text);
+    column.append(&body);
+    if command.hidden_from_bar {
+        let status = gtk4::Label::new(Some(text("Not on bar", "Не на панели")));
+        status.set_xalign(0.0);
+        column.append(&status);
+    }
+    let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    column.set_hexpand(true);
+    content.append(&column);
+    let more = tabler_icons::named_button("korterm-tabler-dots-vertical-symbolic");
+    more.add_css_class("flat");
+    more.set_size_request(28, 28);
+    more.set_valign(gtk4::Align::Center);
+    let label = text("Command actions", "Действия с командой");
+    more.update_property(&[gtk4::accessible::Property::Label(label)]);
+    crate::chrome::set_tooltip(&more, label);
+    content.append(&more);
     let row = gtk4::ListBoxRow::new();
-    row.set_child(Some(&column));
-    attach_preview(&row, tooltip(command));
-    make_draggable(
-        inner,
-        &row,
-        DraggedItem::Command {
-            location,
-            command: command.clone(),
-        },
-        Some(&inner.list_popover),
-    );
+    row.set_child(Some(&content));
+    attach_command_preview(&row, command);
+    if !command.hidden_from_bar {
+        make_draggable(
+            inner,
+            &row,
+            DraggedItem::Command {
+                location,
+                command: command.clone(),
+            },
+            Some(&inner.list_popover),
+        );
+    }
+    {
+        let weak = Rc::downgrade(inner);
+        let command = command.clone();
+        more.connect_clicked(move |button| {
+            if let Some(inner) = weak.upgrade() {
+                list_command_menu(
+                    &inner,
+                    button,
+                    f64::from(button.width()) / 2.0,
+                    0.0,
+                    location,
+                    &command,
+                );
+            }
+        });
+    }
     let right = gtk4::GestureClick::new();
     right.set_button(gdk::BUTTON_SECONDARY);
     {
@@ -2815,18 +2883,41 @@ fn make_list_row(
             let (Some(inner), Some(row)) = (weak.upgrade(), target.upgrade()) else {
                 return;
             };
-            let point = row
-                .compute_point(
-                    &inner.widget,
-                    &gtk4::graphene::Point::new(x as f32, y as f32),
-                )
-                .map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
-            let list = inner.list_popover.clone();
-            command_menu(&inner, point.0, point.1, location, &command, Some(list));
+            list_command_menu(&inner, &row, x, y, location, &command);
         });
     }
     row.add_controller(right);
     row
+}
+
+fn list_command_menu(
+    inner: &Rc<Inner>,
+    widget: &impl IsA<gtk4::Widget>,
+    x: f64,
+    y: f64,
+    location: CommandLocation,
+    command: &Command,
+) {
+    let Some(parent) = inner.list_popover.parent() else {
+        return;
+    };
+    // A second autohiding popover cannot take the grab reliably while the list owns it.
+    let (x, y) = widget
+        .compute_point(&parent, &gtk4::graphene::Point::new(x as f32, y as f32))
+        .map(|point| (f64::from(point.x()), f64::from(point.y())))
+        .unwrap_or_else(|| {
+            let (_, rect) = inner.list_popover.pointing_to();
+            (f64::from(rect.x()), f64::from(rect.y()))
+        });
+    let parent = parent.downgrade();
+    let weak = Rc::downgrade(inner);
+    let command = command.clone();
+    inner.list_popover.popdown();
+    glib::idle_add_local_once(move || {
+        if let (Some(inner), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+            command_menu(&inner, &parent, x, y, location, &command, None);
+        }
+    });
 }
 
 fn command_at(inner: &Rc<Inner>, location: CommandLocation) -> Option<Command> {
@@ -2956,6 +3047,7 @@ fn delete_command(inner: &Rc<Inner>, location: CommandLocation, command: &Comman
         path,
         location,
         command.clone(),
+        inner.commands.borrow().clone(),
         bind(inner, reload),
     );
 }
@@ -3038,6 +3130,7 @@ fn set_group_icon(inner: &Rc<Inner>, name: &str) {
 /// any menu; a click elsewhere closes only the menu, and the owner stays and keeps working.
 fn command_menu(
     inner: &Rc<Inner>,
+    parent: &gtk4::Widget,
     x: f64,
     y: f64,
     location: CommandLocation,
@@ -3089,12 +3182,13 @@ fn command_menu(
     {
         let weak = Rc::downgrade(inner);
         let command = command.clone();
+        let parent = parent.downgrade();
         items.push(item(
             text("Move to group…", "Переместить в группу…"),
             "korterm-tabler-folder-symbolic",
             Rc::new(move || {
-                if let Some(inner) = weak.upgrade() {
-                    move_to_group_menu(&inner, x, y, location, &command);
+                if let (Some(inner), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
+                    move_to_group_menu(&inner, &parent, x, y, location, &command);
                 }
             }),
         ));
@@ -3111,17 +3205,30 @@ fn command_menu(
         bind(inner, new_group),
     ));
     items.push(MenuItem::Separator);
+    items.push(item(
+        if command.hidden_from_bar {
+            text("Show on bar", "Вернуть на панель")
+        } else {
+            text("Remove from bar", "Убрать с панели")
+        },
+        "korterm-tabler-list-symbolic",
+        on(|inner, location, command| {
+            change_at(inner, location, command, |list, at| {
+                list.set_hidden_from_bar(at, !command.hidden_from_bar)
+            });
+        }),
+    ));
     items.push(danger(
-        text("Delete…", "Удалить…"),
+        text("Delete from list…", "Полностью удалить из списка…"),
         "korterm-tabler-trash-symbolic",
         on(delete_command),
     ));
-    popup_menu_owned(&inner.widget, x, y, items, owner);
+    popup_menu_owned(parent, x, y, items, owner);
 }
 
 /// A menu for something in `owner`. See `command_menu`.
 fn popup_menu_owned(
-    parent: &gtk4::Box,
+    parent: &impl IsA<gtk4::Widget>,
     x: f64,
     y: f64,
     items: Vec<MenuItem>,
@@ -3182,6 +3289,7 @@ fn popup_menu_owned(
 /// own "Move to group…" (`hosts_panel.rs::move_menu`).
 fn move_to_group_menu(
     inner: &Rc<Inner>,
+    parent: &gtk4::Widget,
     x: f64,
     y: f64,
     location: CommandLocation,
@@ -3264,7 +3372,7 @@ fn move_to_group_menu(
             Rc::new(|| {}),
         ));
     }
-    popup_menu(&inner.widget, x, y, items);
+    popup_menu(parent, x, y, items);
 }
 
 fn new_group(inner: &Rc<Inner>) {
@@ -3370,6 +3478,7 @@ mod tests {
             text: text.into(),
             icon: None,
             confirm: false,
+            hidden_from_bar: false,
         }
     }
 
@@ -3394,12 +3503,132 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "needs a GTK display"]
+    fn gtk_library_only_commands_are_hidden_from_bar_and_restorable_from_list() {
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let bar = QuickBar::new();
+        let inner = &bar.inner;
+        let mut hidden = command("Library only", "printf example");
+        hidden.hidden_from_bar = true;
+        let mut grouped = hidden.clone();
+        grouped.name = "Group library only".into();
+        inner.commands.borrow_mut().items = vec![
+            Item::Command(hidden),
+            Item::Command(command("Visible", "printf visible")),
+            Item::Group(korterm_quick::Group {
+                name: "Tools".into(),
+                icon: None,
+                commands: vec![grouped, command("Grouped", "printf grouped")],
+            }),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(korterm_quick::FILE_NAME);
+        inner.commands.borrow().save(&path).unwrap();
+        *inner.path.borrow_mut() = Some(path.clone());
+        let window = gtk4::Window::new();
+        let area = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        area.append(&bar.widget);
+        area.append(&gtk4::Label::new(Some("Terminal placeholder")));
+        bar.widget.set_visible(false);
+        window.set_child(Some(&area));
+        window.set_default_size(700, 500);
+        inner.list_popover.set_parent(&area);
+        inner
+            .list_popover
+            .set_pointing_to(Some(&gdk::Rectangle::new(20, 460, 1, 1)));
+        window.present();
+        reload(inner);
+        let visible = inner.buttons.first_child().unwrap();
+        assert!(visible.is::<gtk4::Button>());
+        let group = visible
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk4::MenuButton>()
+            .unwrap();
+        let scroll = group
+            .popover()
+            .unwrap()
+            .child()
+            .and_downcast::<gtk4::ScrolledWindow>()
+            .unwrap();
+        let viewport = scroll.child().and_downcast::<gtk4::Viewport>().unwrap();
+        let group_content = viewport.child().unwrap();
+        let member = group_content.first_child().unwrap();
+        assert!(member.is::<gtk4::Button>());
+        assert!(member.next_sibling().is_none());
+        prepare_list(inner);
+        assert_eq!(inner.list_rows.borrow().len(), 4);
+        inner.list_popover.popup();
+        let pump = || {
+            let until = std::time::Instant::now() + Duration::from_millis(100);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        pump();
+        let row = inner.list.row_at_index(0).unwrap();
+        let more = row
+            .child()
+            .unwrap()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        more.emit_clicked();
+        pump();
+        let menu = area
+            .last_child()
+            .unwrap()
+            .downcast::<gtk4::Popover>()
+            .unwrap();
+        assert_ne!(menu, inner.list_popover);
+        assert!(menu.is_mapped());
+        let mut child = menu.child().unwrap().first_child();
+        let restore = loop {
+            let widget = child.expect("restore action");
+            if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+                if button
+                    .child()
+                    .and_then(|row| row.last_child())
+                    .and_downcast::<gtk4::Label>()
+                    .is_some_and(|label| label.text() == text("Show on bar", "Вернуть на панель"))
+                {
+                    break button.clone();
+                }
+            }
+            child = widget.next_sibling();
+        };
+        restore.emit_clicked();
+        pump();
+        let saved = Commands::load(&path).unwrap();
+        assert!(
+            !saved
+                .command_at(CommandLocation::Bar(0))
+                .unwrap()
+                .hidden_from_bar
+        );
+        assert!(
+            saved
+                .command_at(CommandLocation::Group {
+                    group: 2,
+                    command: 0
+                })
+                .unwrap()
+                .hidden_from_bar
+        );
+        inner.list_popover.unparent();
+        window.close();
+    }
+
+    #[test]
     fn command_tooltip_starts_with_its_full_name() {
         let command = command("A complete and descriptive command name", "printf short");
-        let tip = tooltip(&command);
-        assert_eq!(tip.lines().next(), Some(command.name.as_str()));
-        assert!(tip.contains("printf short"));
-        assert!(tip.contains("Click to type"));
+        let (name, body, hint) = tooltip_parts(&command);
+        assert_eq!(name, command.name);
+        assert_eq!(body, "printf short");
+        assert!(hint.contains("Click to type"));
     }
 
     #[test]
@@ -3448,8 +3677,9 @@ mod tests {
         gtk4::init().unwrap();
         tabler_icons::init();
         let bar = QuickBar::new();
-        let command = command("Hover command", "printf hover-preview-must-not-run");
-        let expected = tooltip(&command);
+        let command = command("Hover <command>", "printf '<b>&</b>'");
+        let (name, body, hint) = tooltip_parts(&command);
+        let expected = format!("{name}\n\n{body}\n\n{hint}");
         let button = command_button(&bar.inner, CommandLocation::Bar(0), command, None, None);
         let window = gtk4::Window::new();
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -4115,8 +4345,10 @@ mod tests {
 
     #[test]
     fn tooltip_says_what_a_click_does() {
-        assert!(tooltip(&command("a", "ls\n")).contains("Click to run"));
-        assert!(tooltip(&command("a", "ls")).contains("no Enter"));
+        assert!(tooltip_parts(&command("a", "ls\n"))
+            .2
+            .contains("Click to run"));
+        assert!(tooltip_parts(&command("a", "ls")).2.contains("no Enter"));
     }
 
     fn session(token: &str) -> Option<ActiveDrag> {
