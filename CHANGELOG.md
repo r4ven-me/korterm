@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.4
+
 - Deleting a quick-command group removes all its buttons from the bar while keeping the commands in the F3 list.
 - Choose a startup profile separately from the active profile.
 - Reorganize header bar controls: place terminal controls on the left (with a subtle pill track for sessions) and plugin controls on the right, and highlight open panel toggles.
