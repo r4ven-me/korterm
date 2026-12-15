@@ -737,6 +737,22 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     );
     let visibility =
         gtk4::Button::with_label(text("Show or hide on bar", "Показать или убрать с панели"));
+    // The label changes with the selection ("Show on bar" / "Remove from bar"); reserve the
+    // widest wording so the tool column and the list beside it never resize on selection.
+    if let Some(label) = visibility.child().and_downcast::<gtk4::Label>() {
+        let widest = [
+            text("Show or hide on bar", "Показать или убрать с панели"),
+            text("Show on bar", "Вернуть на панель"),
+            text("Remove from bar", "Убрать с панели"),
+        ]
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(19);
+        label.set_width_chars(i32::try_from(widest).unwrap_or(19));
+        label.set_max_width_chars(i32::try_from(widest).unwrap_or(19));
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    }
     let delete = button(
         "korterm-tabler-trash-symbolic",
         text("Delete from list", "Полностью удалить из списка"),
@@ -1213,6 +1229,39 @@ mod tests {
             "quick commands list should expand beyond its 220px minimum to fill dialog space, got {}",
             list_scroll.height()
         );
+        // Selecting a command changes the wording of the visibility button; the list and the
+        // tool column must keep their widths (no visible "jump" of the dialog layout).
+        let width_before = list_scroll.width();
+        let dialog_before = window.width();
+        let list_box = list_scroll
+            .child()
+            .and_then(|c| {
+                c.clone().downcast::<gtk4::ListBox>().ok().or_else(|| {
+                    c.downcast::<gtk4::Viewport>()
+                        .ok()?
+                        .child()?
+                        .downcast()
+                        .ok()
+                })
+            })
+            .expect("quick list box");
+        let selectable = (0..)
+            .map_while(|i| list_box.row_at_index(i))
+            .find(|r| r.is_selectable());
+        if let Some(row) = selectable {
+            list_box.select_row(Some(&row));
+            pump(150);
+            assert_eq!(
+                list_scroll.width(),
+                width_before,
+                "selecting a command must not resize the command list"
+            );
+            assert_eq!(
+                window.width(),
+                dialog_before,
+                "selecting a command must not resize the dialog"
+            );
+        }
         window.close();
         parent.close();
     }
