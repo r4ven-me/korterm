@@ -374,11 +374,12 @@ impl Tab {
         }
     }
 
+    fn pane_entry(&self, id: usize) -> Option<&Pane> {
+        self.panes.iter().find(|pane| pane.id == id)
+    }
+
     fn pane(&self, id: usize) -> Option<&Session> {
-        self.panes
-            .iter()
-            .find(|pane| pane.id == id)
-            .map(|pane| &pane.session)
+        self.pane_entry(id).map(|pane| &pane.session)
     }
 
     /// The session of the focused pane. A tab always has at least one pane.
@@ -502,6 +503,18 @@ pub(crate) struct PasteTarget {
     pane: usize,
 }
 
+/// Stable identity of a live paste target captured at action invocation, before async
+/// clipboard reads or confirmation dialogs can observe focus, tab, or workspace changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundPasteTarget {
+    workspace: usize,
+    tab_id: u64,
+    pane_id: usize,
+    identity: u64,
+    /// True when the paste targets a pointer-chosen pane (`paste_primary`), false for focused paste.
+    pointer_targeted: bool,
+}
+
 /// Every open window of the process, in the order they were opened.
 type Windows = Rc<RefCell<Vec<Rc<Ui>>>>;
 
@@ -531,6 +544,169 @@ impl Terminal {
 
     fn session_under(&self, x: f32, y: f32) -> Option<&Session> {
         self.session_of(self.pane_target_at(x, y)?)
+    }
+
+    /// The focused pane of the visible tab. A tab always has at least one pane.
+    fn focused_pane(&self) -> &Pane {
+        let tab = &self.tabs[self.active];
+        tab.pane_entry(tab.active_pane).unwrap_or(&tab.panes[0])
+    }
+
+    /// The live pane for `target`, or the focused pane when `target` is `None`.
+    fn live_pane(&self, target: Option<PasteTarget>) -> Option<&Pane> {
+        let pane = match target {
+            Some(target) => self
+                .tabs_ref(target.group)?
+                .get(target.tab)?
+                .pane_entry(target.pane)?,
+            None => self.focused_pane(),
+        };
+        (pane.exited.is_none() && !pane.session.is_replay()).then_some(pane)
+    }
+
+    /// Captures a stable binding to the live pane for `target` (or the focused pane when `None`).
+    fn bind_paste_target(&self, target: Option<PasteTarget>) -> Option<BoundPasteTarget> {
+        match target {
+            Some(target) => {
+                let tab = self.tabs_ref(target.group)?.get(target.tab)?;
+                let pane = tab.pane_entry(target.pane)?;
+                if pane.exited.is_some() || pane.session.is_replay() {
+                    return None;
+                }
+                Some(BoundPasteTarget {
+                    workspace: self.current_id(),
+                    tab_id: tab.id,
+                    pane_id: pane.id,
+                    identity: pane.session.identity(),
+                    pointer_targeted: true,
+                })
+            }
+            None => {
+                let pane = self.live_pane(None)?;
+                Some(BoundPasteTarget {
+                    workspace: self.current_id(),
+                    tab_id: self.tabs[self.active].id,
+                    pane_id: pane.id,
+                    identity: pane.session.identity(),
+                    pointer_targeted: false,
+                })
+            }
+        }
+    }
+
+    /// Resolves `bound` only if the same workspace, visible tab, pane, and live session identity
+    /// are still active.
+    fn resolve_bound_paste(&self, bound: BoundPasteTarget) -> Option<&Pane> {
+        if self.current_id() != bound.workspace {
+            return None;
+        }
+        if !bound.pointer_targeted {
+            let tab = &self.tabs[self.active];
+            if tab.id != bound.tab_id || tab.active_pane != bound.pane_id {
+                return None;
+            }
+            let pane = tab.pane_entry(bound.pane_id)?;
+            return (pane.exited.is_none()
+                && !pane.session.is_replay()
+                && pane.session.identity() == bound.identity)
+                .then_some(pane);
+        }
+        for group in self.arrangement.leaves() {
+            let Some((tabs, active)) = self.tabs_of(group) else {
+                continue;
+            };
+            let Some(tab) = tabs.get(active) else {
+                continue;
+            };
+            if tab.id != bound.tab_id {
+                continue;
+            }
+            let pane = tab.pane_entry(bound.pane_id)?;
+            return (pane.exited.is_none()
+                && !pane.session.is_replay()
+                && pane.session.identity() == bound.identity)
+                .then_some(pane);
+        }
+        None
+    }
+
+    /// Real tab index at visual top-row slot `slot` in group `group`, resolving tab stacks to
+    /// their last active tab.
+    fn tab_index_at_visual_slot(&self, group: usize, slot: usize) -> Option<usize> {
+        let tabs = self.tabs_ref(group)?;
+        let ids: Vec<u64> = tabs.iter().map(|tab| tab.id).collect();
+        self.tab_stacks
+            .top_row(&ids)
+            .get(slot)
+            .map(|(index, _)| *index)
+    }
+
+    /// Moves pane focus to the neighbor on `side` in the active tab, or across split tab groups
+    /// when the active tab has no neighbor on that edge. Returns whether focus changed.
+    fn focus_pane_side(&mut self, side: layout::Side) -> bool {
+        let areas = self.group_areas();
+        let active_panes = areas
+            .iter()
+            .find(|group| group.id == self.focus)
+            .map_or_else(
+                || layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.viewport[0],
+                    h: self.viewport[1],
+                },
+                |group| group.panes,
+            );
+        let intra = {
+            let tab = &self.tabs[self.active];
+            let (panes, _) = tab.layout.layout(active_panes, self.behavior.divider_width);
+            layout::neighbor(&panes, tab.active_pane, side)
+        };
+        if let Some(id) = intra {
+            if id != self.tabs[self.active].active_pane {
+                focus_pane(self, id);
+                return true;
+            }
+            return false;
+        }
+        if areas.len() < 2 {
+            return false;
+        }
+        let mut entries: Vec<(usize, usize, layout::Rect)> = Vec::new();
+        let mut current_idx: Option<usize> = None;
+        for group in &areas {
+            let Some((tabs, active)) = self.tabs_of(group.id) else {
+                continue;
+            };
+            let Some(tab) = tabs.get(active) else {
+                continue;
+            };
+            let (panes, _) = tab.layout.layout(group.panes, self.behavior.divider_width);
+            for (pane_id, rect) in panes {
+                if group.id == self.focus && pane_id == tab.active_pane {
+                    current_idx = Some(entries.len());
+                }
+                entries.push((group.id, pane_id, rect));
+            }
+        }
+        let Some(current_idx) = current_idx else {
+            return false;
+        };
+        let indexed: Vec<(usize, layout::Rect)> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, _, rect))| (idx, *rect))
+            .collect();
+        let Some(next_idx) = layout::neighbor(&indexed, current_idx, side) else {
+            return false;
+        };
+        let (next_group, next_pane, _) = entries[next_idx];
+        if next_group == self.focus && next_pane == self.tabs[self.active].active_pane {
+            return false;
+        }
+        self.focus_group(next_group);
+        focus_pane(self, next_pane);
+        true
     }
 
     /// The session a paste is aimed at, or `None` if its tab or pane has gone since.
@@ -1765,7 +1941,7 @@ fn open_window(
             // Function keys are the exception: they type nothing, and F2 must hide the host list
             // even from its own search field.
             let in_text_field = gtk4::prelude::GtkWindowExt::focus(&window)
-                .is_some_and(|w| w.is::<gtk4::Editable>());
+                .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
             if in_text_field && !shortcut::is_function_key(keyval) {
                 return glib::Propagation::Proceed;
             }
@@ -2349,7 +2525,7 @@ impl Ui {
             return;
         }
         if gtk4::prelude::RootExt::focus(&self.window)
-            .is_some_and(|widget| widget.is::<gtk4::Editable>())
+            .is_some_and(|widget| widget.is::<gtk4::Editable>() || widget.is::<gtk4::TextView>())
         {
             return;
         }
@@ -2538,11 +2714,61 @@ impl Ui {
         self.app.quit();
     }
 
-    /// Asks a question with Cancel and `accept` buttons, and runs `on_accept` on accept.
-    fn ask(&self, text: &str, detail: &str, accept: &str, on_accept: Rc<dyn Fn(&Ui)>) {
-        if self.exit_prompt_open.replace(true) {
+    /// Returns `true` when another confirmation dialog or overlay already guards this window.
+    fn confirmation_active(&self) -> bool {
+        confirm_overlay::is_active(&self.window)
+            || paste_dialog::is_active(self.window.upcast_ref())
+            || self.exit_prompt_open.get()
+    }
+
+    /// Asks a question with an editable shell command block, Cancel and `accept` buttons.
+    fn ask_command(
+        &self,
+        text: &str,
+        detail: Option<&str>,
+        command: &str,
+        accept: &str,
+        require_non_empty: bool,
+        on_accept: impl FnOnce(&Ui, String) + 'static,
+    ) {
+        if self.confirmation_active() {
             return;
         }
+        self.exit_prompt_open.set(true);
+        let ui = self.this.clone();
+        let (family, points) = {
+            let t = self.terminal.borrow();
+            (t.font.family.clone(), focused_points(&t))
+        };
+        modal::confirm_command(
+            modal::CommandConfirm {
+                parent: Some(self.window.upcast_ref()),
+                title: text,
+                detail,
+                command,
+                font: Some((&family, points)),
+                cancel_label: i18n::text("Cancel", "Отмена"),
+                accept_label: accept,
+                style: modal::ConfirmStyle::Primary,
+                require_non_empty,
+            },
+            move |edited| {
+                if let Some(ui) = ui.upgrade() {
+                    ui.exit_prompt_open.set(false);
+                    if let Some(edited) = edited {
+                        on_accept(&ui, edited);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Asks a question with Cancel and `accept` buttons, and runs `on_accept` on accept.
+    fn ask(&self, text: &str, detail: &str, accept: &str, on_accept: Rc<dyn Fn(&Ui)>) {
+        if self.confirmation_active() {
+            return;
+        }
+        self.exit_prompt_open.set(true);
         let ui = self.this.clone();
         // Cancel, Escape and closing the dialog all pass `false`.
         modal::confirm(
@@ -3480,9 +3706,31 @@ impl Ui {
             }
             Action::NextTab => self.step(1),
             Action::PreviousTab => self.step(-1),
+            Action::FocusTab1 => self.focus_tab_index(0),
+            Action::FocusTab2 => self.focus_tab_index(1),
+            Action::FocusTab3 => self.focus_tab_index(2),
+            Action::FocusTab4 => self.focus_tab_index(3),
+            Action::FocusTab5 => self.focus_tab_index(4),
+            Action::FocusTab6 => self.focus_tab_index(5),
+            Action::FocusTab7 => self.focus_tab_index(6),
+            Action::FocusTab8 => self.focus_tab_index(7),
+            Action::FocusTab9 => self.focus_tab_index(8),
+            Action::FocusSession1 => self.focus_session_index(0),
+            Action::FocusSession2 => self.focus_session_index(1),
+            Action::FocusSession3 => self.focus_session_index(2),
+            Action::FocusSession4 => self.focus_session_index(3),
+            Action::FocusSession5 => self.focus_session_index(4),
+            Action::FocusSession6 => self.focus_session_index(5),
+            Action::FocusSession7 => self.focus_session_index(6),
+            Action::FocusSession8 => self.focus_session_index(7),
+            Action::FocusSession9 => self.focus_session_index(8),
             Action::SplitSide => self.split(true),
             Action::SplitStack => self.split(false),
             Action::ClosePane => self.close_pane(),
+            Action::FocusPaneUp => self.focus_pane_side(layout::Side::Top),
+            Action::FocusPaneDown => self.focus_pane_side(layout::Side::Bottom),
+            Action::FocusPaneLeft => self.focus_pane_side(layout::Side::Left),
+            Action::FocusPaneRight => self.focus_pane_side(layout::Side::Right),
             Action::Copy => copy_selection_from_key(&self.area, &self.terminal.borrow()),
             Action::Paste => paste(&self.area, Rc::clone(&self.terminal)),
             Action::ZoomIn | Action::ZoomOut | Action::ZoomReset => {
@@ -3586,45 +3834,90 @@ impl Ui {
         }
     }
 
-    /// Sends a quick command to the focused pane, after asking when the command wants that and
-    /// it is about to run.
+    /// Sends a quick command to the focused pane, after asking when `command.confirm` is enabled.
     fn send_quick(&self, command: &korterm_quick::Command, how: korterm_quick::Send) {
-        if self.terminal.borrow().session().is_replay() {
-            return;
-        }
+        let (expected_identity, target_detail) = {
+            let t = self.terminal.borrow();
+            let Some(pane) = t.live_pane(None) else {
+                return;
+            };
+            (
+                pane.session.identity(),
+                format_quick_target_detail(&t, pane),
+            )
+        };
         let run = command.runs_as(how);
-        if command.confirm && run {
-            let text = command.text.clone();
-            self.ask(
-                &if i18n::is_russian() {
-                    format!("Выполнить «{}»?", command.name)
+        if command.confirm {
+            let name = sanitize_target_label(&command.name);
+            let title = if run {
+                if i18n::is_russian() {
+                    format!("Выполнить «{name}»?")
                 } else {
-                    format!("Run “{}”?", command.name)
+                    format!("Run “{name}”?")
+                }
+            } else if i18n::is_russian() {
+                format!("Вставить «{name}»?")
+            } else {
+                format!("Paste “{name}”?")
+            };
+            let action_label = if run {
+                i18n::text("Run", "Выполнить")
+            } else {
+                i18n::text("Paste", "Вставить")
+            };
+            self.ask_command(
+                &title,
+                Some(&target_detail),
+                &command.text,
+                action_label,
+                true,
+                move |ui: &Ui, edited: String| {
+                    ui.write_quick_to_identity(expected_identity, &edited, run);
                 },
-                &quick_dialogs::preview(&command.text, 10),
-                i18n::text("Run", "Выполнить"),
-                Rc::new(move |ui: &Ui| ui.write_quick(&text, run)),
             );
         } else {
-            self.write_quick(&command.text, run);
+            self.write_quick_to_identity(expected_identity, &command.text, run);
         }
     }
 
-    /// Types `text` into the focused pane as a paste (see `input::quick_bytes`), with Enter
-    /// after it when `run`.
-    fn write_quick(&self, text: &str, run: bool) {
-        {
+    /// Types `text` into the focused pane if it is still the live session `expected_identity`,
+    /// with Enter after it when `run`.
+    fn write_quick_to_identity(&self, expected_identity: u64, text: &str, run: bool) {
+        if text.trim_end_matches(['\r', '\n']).is_empty() {
+            return;
+        }
+        let sent = {
             let t = self.terminal.borrow();
-            let session = t.session();
-            if session.is_replay() {
-                return;
+            match t
+                .live_pane(None)
+                .filter(|pane| pane.session.identity() == expected_identity)
+            {
+                Some(pane) => {
+                    let bracketed = pane
+                        .session
+                        .with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
+                    if t.behavior.scroll_on_keystroke {
+                        pane.session.scroll(Scroll::Bottom);
+                    }
+                    pane.session.write(input::quick_bytes(text, bracketed, run));
+                    true
+                }
+                None => false,
             }
-            let bracketed =
-                session.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
-            if t.behavior.scroll_on_keystroke {
-                session.scroll(Scroll::Bottom);
-            }
-            session.write(input::quick_bytes(text, bracketed, run));
+        };
+        if !sent {
+            modal::alert(
+                Some(self.window.upcast_ref()),
+                i18n::text(
+                    "Target terminal changed or closed",
+                    "Целевой терминал изменился или закрылся",
+                ),
+                i18n::text(
+                    "Nothing was sent because the focused session is no longer the one you confirmed.",
+                    "Ничего не отправлено: активный сеанс больше не соответствует подтверждённому.",
+                ),
+            );
+            return;
         }
         self.area.queue_render();
         self.area.grab_focus();
@@ -4129,6 +4422,21 @@ impl Ui {
         }
     }
 
+    /// Focuses the tab at visual top-row `slot` in the focused group, if one exists and is not
+    /// already active.
+    fn focus_tab_index(&self, slot: usize) {
+        let target = {
+            let t = self.terminal.borrow();
+            let group = t.focus;
+            t.tab_index_at_visual_slot(group, slot)
+                .filter(|&index| index != t.active)
+                .map(|index| (group, index))
+        };
+        if let Some((group, index)) = target {
+            self.select_tab(group, index);
+        }
+    }
+
     /// Focuses group `group` and makes its tab `index` the active one.
     fn select_tab(&self, group: usize, index: usize) {
         {
@@ -4454,6 +4762,29 @@ impl Ui {
             fit_grid(&mut t);
         }
         self.refresh();
+    }
+
+    /// Shows the session at `index` in `workspaces`, if one exists and is not already shown.
+    fn focus_session_index(&self, index: usize) {
+        let id = {
+            let t = self.terminal.borrow();
+            t.workspaces
+                .get(index)
+                .map(|ws| ws.id)
+                .filter(|&id| id != t.current_id())
+        };
+        if let Some(id) = id {
+            self.select_session(id);
+        }
+    }
+
+    /// Moves pane focus to the neighbor on `side` in the active tab or adjacent split group.
+    fn focus_pane_side(&self, side: layout::Side) {
+        if self.terminal.borrow_mut().focus_pane_side(side) {
+            self.refresh_rows();
+            self.restore_terminal_focus_if_allowed();
+            self.area.queue_render();
+        }
     }
 
     /// Starts a session with one tab, shown over the whole window.
@@ -5591,12 +5922,63 @@ fn set_font_points_for_pane(
     area.queue_render();
 }
 
+fn sanitize_target_label(raw: &str) -> String {
+    raw.lines()
+        .next()
+        .unwrap_or(raw)
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch,
+                    '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Builds a confirmation target description solely from KorTerm-owned metadata (never OSC titles).
+fn format_quick_target_detail(t: &Terminal, pane: &Pane) -> String {
+    let tab_num = t.active + 1;
+    let pane_num = pane.id + 1;
+    let session_id = pane.session.identity();
+    let tab = &t.tabs[t.active];
+    let label = tab
+        .custom_title
+        .as_deref()
+        .or(tab.ssh_alias.as_deref())
+        .map(sanitize_target_label)
+        .filter(|s| !s.is_empty());
+    if i18n::is_russian() {
+        match label {
+            Some(label) => {
+                format!(
+                    "Цель: вкладка {tab_num} · панель {pane_num} · сеанс {session_id} · {label}"
+                )
+            }
+            None => format!("Цель: вкладка {tab_num} · панель {pane_num} · сеанс {session_id}"),
+        }
+    } else {
+        match label {
+            Some(label) => {
+                format!("Target: tab {tab_num} · pane {pane_num} · session {session_id} · {label}")
+            }
+            None => format!("Target: tab {tab_num} · pane {pane_num} · session {session_id}"),
+        }
+    }
+}
+
 fn copy_selection_from_key(area: &gtk4::GLArea, t: &Terminal) {
     pointer::copy_selection(area, t, false);
 }
 
 fn paste(area: &gtk4::GLArea, terminal: Shared) {
-    read_into_terminal(area.clipboard(), None, terminal, area_window(area), None);
+    let Some(bound) = terminal.borrow().bind_paste_target(None) else {
+        return;
+    };
+    read_into_terminal(area.clipboard(), None, terminal, area_window(area), bound);
 }
 
 /// The window the area is in, which parents the Advanced Paste dialog.
@@ -5608,16 +5990,20 @@ fn area_window(area: &gtk4::GLArea) -> Option<gtk4::Window> {
 /// fall back to the regular clipboard so `copy-on-select: clipboard` remains pasteable by wheel.
 pub(crate) fn paste_primary(area: &gtk4::GLArea, terminal: Shared, x: f64, y: f64) {
     // The pane under the pointer takes the paste, whether or not it has the focus.
-    let target = {
+    let bound = {
         let t = terminal.borrow();
-        t.pane_target_at(x as f32 * t.scale, y as f32 * t.scale)
+        let target = t.pane_target_at(x as f32 * t.scale, y as f32 * t.scale);
+        t.bind_paste_target(target)
+    };
+    let Some(bound) = bound else {
+        return;
     };
     read_into_terminal(
         area.display().primary_clipboard(),
         Some(area.clipboard()),
         terminal,
         area_window(area),
-        target,
+        bound,
     );
 }
 
@@ -5626,18 +6012,32 @@ fn read_into_terminal(
     fallback: Option<gdk::Clipboard>,
     terminal: Shared,
     parent: Option<gtk4::Window>,
-    target: Option<PasteTarget>,
+    bound: BoundPasteTarget,
 ) {
     clipboard.read_text_async(None::<&gio::Cancellable>, move |result| match result {
         Ok(Some(text)) if !text.is_empty() => {
-            deliver_paste(&terminal, parent, text.to_string(), target);
+            deliver_paste(&terminal, parent, text.to_string(), bound);
         }
         _ => {
             if let Some(fallback) = fallback {
-                read_into_terminal(fallback, None, terminal, parent, target);
+                read_into_terminal(fallback, None, terminal, parent, bound);
             }
         }
     });
+}
+
+fn has_other_modal_for(parent: &gtk4::Window) -> bool {
+    if confirm_overlay::is_active(parent) {
+        return true;
+    }
+    if paste_dialog::is_active(parent) {
+        return false;
+    }
+    gtk4::Window::list_toplevels().into_iter().any(|w| {
+        w.downcast::<gtk4::Window>().is_ok_and(|win| {
+            win.is_visible() && win.is_modal() && win.transient_for().as_ref() == Some(parent)
+        })
+    })
 }
 
 /// Pastes `text`. With `paste-confirm` on, multi-line text is first shown in the Advanced Paste
@@ -5646,27 +6046,26 @@ fn deliver_paste(
     terminal: &Shared,
     parent: Option<gtk4::Window>,
     text: String,
-    target: Option<PasteTarget>,
+    bound: BoundPasteTarget,
 ) {
-    {
+    let (confirm, settings, family, points) = {
         let t = terminal.borrow();
-        let session = target.map_or_else(|| Some(t.session()), |target| t.session_of(target));
-        if session.is_none_or(Session::is_replay) {
+        let Some(pane) = t.resolve_bound_paste(bound) else {
             return;
-        }
-    }
-    let confirm = terminal.borrow().settings.paste_confirm;
+        };
+        (
+            t.settings.paste_confirm,
+            t.settings.clone(),
+            t.font.family.clone(),
+            pane.points,
+        )
+    };
     let multiline = text.contains(['\n', '\r']);
     match parent {
         Some(parent) if confirm && multiline => {
-            let (settings, family, points) = {
-                let t = terminal.borrow();
-                (
-                    t.settings.clone(),
-                    t.font.family.clone(),
-                    focused_points(&t),
-                )
-            };
+            if has_other_modal_for(&parent) {
+                return;
+            }
             let shared = Rc::clone(terminal);
             paste_dialog::open(
                 &parent,
@@ -5674,25 +6073,25 @@ fn deliver_paste(
                 &settings,
                 &family,
                 points,
-                Rc::new(move |text| write_paste(&shared.borrow(), &text, target)),
+                Rc::new(move |edited| {
+                    write_paste_to_bound(&shared.borrow(), &edited, bound);
+                }),
             );
         }
-        _ => write_paste(&terminal.borrow(), &text, target),
+        _ => write_paste_to_bound(&terminal.borrow(), &text, bound),
     }
 }
 
-/// Writes `text` to the pane `target`, or to the focused pane when there is none.
-fn write_paste(t: &Terminal, text: &str, target: Option<PasteTarget>) {
-    let session = match target {
-        Some(target) => match t.session_of(target) {
-            Some(session) => session,
-            None => return,
-        },
-        None => t.session(),
-    };
-    if session.is_replay() {
+/// Writes `text` to the confirmed live `bound` target, refusing if the workspace, visible tab,
+/// pane, or session identity changed, exited, or closed.
+fn write_paste_to_bound(t: &Terminal, text: &str, bound: BoundPasteTarget) {
+    if text.is_empty() {
         return;
     }
+    let Some(pane) = t.resolve_bound_paste(bound) else {
+        return;
+    };
+    let session = &pane.session;
     let bracketed = session.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
     // A paste jumps back to the live screen like typing does, so its output is not left off screen.
     if t.behavior.scroll_on_keystroke {
@@ -6416,6 +6815,29 @@ mod tests {
             .collect();
         let themes = Theme::builtin();
         let palette = settings.resolved_palette(&themes).unwrap();
+        let mut terminal = test_terminal(&settings, &themes, palette);
+        use alacritty_terminal::{term::color::Colors, vte::ansi::Color};
+        for enabled in [true, false] {
+            settings.adapt_extended_colors = enabled;
+            terminal.palette = settings.resolved_palette(&themes).unwrap();
+            assert_eq!(
+                terminal
+                    .palette
+                    .resolve(Color::Indexed(21), &Colors::default()),
+                if enabled {
+                    Theme::kornord_dark().ansi[12]
+                } else {
+                    alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 255 }
+                }
+            );
+        }
+        assert_eq!(terminal.all_group_tabs().len(), 4);
+        terminal.switch_workspace(7);
+        terminal.focus_group(1);
+        assert_eq!(terminal.tabs[0].panes[0].points, 12.0);
+    }
+
+    fn test_terminal(settings: &Settings, themes: &[Theme], palette: Palette) -> Terminal {
         let make_tab = |id| Tab::new(id, test_session(), 12.0);
         let mut stored = Workspace::slot(7);
         stored.tabs = vec![make_tab(2)];
@@ -6430,13 +6852,13 @@ mod tests {
                 active: 0,
             },
         ];
-        let mut terminal = Terminal {
-            behavior: Behavior::from_settings(&settings),
+        Terminal {
+            behavior: Behavior::from_settings(settings),
             bindings: shortcut::Bindings::from_settings(&settings.shortcuts),
             tab_names: tab_title::Names::new(&settings.tab_title),
             cwd_polled: Instant::now(),
             settings: settings.clone(),
-            themes: themes.clone(),
+            themes: themes.to_vec(),
             font: settings.font.clone(),
             tabs: vec![make_tab(0)],
             next_tab_id: 4,
@@ -6468,7 +6890,7 @@ mod tests {
             renderer: None,
             scale: 1.0,
             default_points: 12.0,
-            viewport: [0.0; 2],
+            viewport: [800.0, 600.0],
             blink_on: true,
             blink_started: Instant::now(),
             search: find::Search::default(),
@@ -6482,26 +6904,167 @@ mod tests {
             bar_motion_at: Instant::now(),
             trace_key: None,
             trace_wakeup: None,
-        };
-        use alacritty_terminal::{term::color::Colors, vte::ansi::Color};
-        for enabled in [true, false] {
-            settings.adapt_extended_colors = enabled;
-            terminal.palette = settings.resolved_palette(&themes).unwrap();
-            assert_eq!(
-                terminal
-                    .palette
-                    .resolve(Color::Indexed(21), &Colors::default()),
-                if enabled {
-                    Theme::kornord_dark().ansi[12]
-                } else {
-                    alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 255 }
-                }
-            );
         }
-        assert_eq!(terminal.all_group_tabs().len(), 4);
+    }
+
+    fn headless_terminal() -> Terminal {
+        let mut settings = Settings::default();
+        settings.shortcuts = shortcut::ACTIONS
+            .iter()
+            .map(|(_, name, _, _)| (name.to_string(), String::new()))
+            .collect();
+        let themes = Theme::builtin();
+        let palette = settings.resolved_palette(&themes).unwrap();
+        test_terminal(&settings, &themes, palette)
+    }
+
+    #[test]
+    fn tab_index_at_visual_slot_resolves_stacks_to_last_active_and_bounds_checks() {
+        let mut terminal = headless_terminal();
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        terminal.tabs.push(Tab::new(11, test_session(), 12.0));
+        terminal.tabs.push(Tab::new(12, test_session(), 12.0));
+        let stack = terminal
+            .tab_stacks
+            .create(vec![10, 11], "Stack".into(), "#88c0d0".into(), None)
+            .expect("stack created");
+        assert!(terminal.tab_stacks.get(stack).is_some());
+        terminal.tab_stacks.activate(11);
+
+        assert_eq!(terminal.tab_index_at_visual_slot(0, 0), Some(0));
+        assert_eq!(terminal.tab_index_at_visual_slot(0, 1), Some(2));
+        assert_eq!(terminal.tab_index_at_visual_slot(0, 2), Some(3));
+        assert_eq!(terminal.tab_index_at_visual_slot(0, 3), None);
+        assert_eq!(terminal.tab_index_at_visual_slot(99, 0), None);
+    }
+
+    #[test]
+    fn focus_pane_side_moves_within_tab_and_across_split_groups() {
+        let mut terminal = headless_terminal();
+        assert!(!terminal.focus_pane_side(layout::Side::Right));
+
+        // Split tab in group 0 side-by-side: pane 0 (left) and pane 1 (right).
+        assert!(terminal.tabs[0].layout.split(0, true, 1));
+        terminal.tabs[0]
+            .panes
+            .push(Pane::new(1, test_session(), 12.0));
+        assert_eq!(terminal.tabs[0].active_pane, 0);
+
+        assert!(terminal.focus_pane_side(layout::Side::Right));
+        assert_eq!(terminal.tabs[0].active_pane, 1);
+        assert!(!terminal.focus_pane_side(layout::Side::Right));
+        assert!(terminal.focus_pane_side(layout::Side::Left));
+        assert_eq!(terminal.tabs[0].active_pane, 0);
+
+        // Split arrangement side-by-side: group 0 (left) and group 1 (right).
+        terminal.arrangement = layout::Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        assert!(terminal.focus_pane_side(layout::Side::Right));
+        assert_eq!(terminal.focus, 0);
+        assert_eq!(terminal.tabs[0].active_pane, 1);
+
+        // Moving right from the rightmost pane of group 0 crosses into group 1's pane 0.
+        assert!(terminal.focus_pane_side(layout::Side::Right));
+        assert_eq!(terminal.focus, 1);
+        assert_eq!(terminal.tabs[0].active_pane, 0);
+        assert!(!terminal.focus_pane_side(layout::Side::Right));
+
+        // Moving left returns to group 0's rightmost pane (pane 1).
+        assert!(terminal.focus_pane_side(layout::Side::Left));
+        assert_eq!(terminal.focus, 0);
+        assert_eq!(terminal.tabs[0].active_pane, 1);
+
+        // Vertical cross-group split: group 0 (top) and group 1 (bottom).
+        terminal.arrangement = layout::Node::Split {
+            vertical: false,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        assert!(terminal.focus_pane_side(layout::Side::Bottom));
+        assert_eq!(terminal.focus, 1);
+        assert_eq!(terminal.tabs[0].active_pane, 0);
+        assert!(!terminal.focus_pane_side(layout::Side::Bottom));
+        assert!(terminal.focus_pane_side(layout::Side::Top));
+        assert_eq!(terminal.focus, 0);
+    }
+
+    #[test]
+    fn bound_paste_target_verifies_workspace_visibility_focus_and_session_identity() {
+        let mut terminal = headless_terminal();
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        let replay =
+            Session::replay_events(SessionOptions::default(), Vec::new()).expect("replay session");
+        terminal.tabs.push(Tab::new(11, replay, 12.0));
+
+        // Focused paste target rejects focus/tab/workspace/exit changes.
+        let focused = terminal.bind_paste_target(None).expect("focused live pane");
+        assert_eq!(
+            terminal
+                .resolve_bound_paste(focused)
+                .map(|p| p.session.identity()),
+            Some(focused.identity)
+        );
+        terminal.active = 1;
+        assert!(terminal.resolve_bound_paste(focused).is_none());
+        terminal.active = 0;
+        assert!(terminal.resolve_bound_paste(focused).is_some());
+
+        // Switching workspace invalidates even a pointer-targeted binding from the old workspace.
+        terminal.arrangement = layout::Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        let pointer_bound = terminal
+            .bind_paste_target(Some(PasteTarget {
+                group: 1,
+                tab: 0,
+                pane: 0,
+            }))
+            .expect("group 1 live pane");
+        assert!(terminal.resolve_bound_paste(pointer_bound).is_some());
+
+        // Add another tab to group 1 and switch group 1 away from the bound tab: hidden tab is rejected.
+        terminal.groups[1]
+            .tabs
+            .push(Tab::new(12, test_session(), 12.0));
+        terminal.groups[1].active = 1;
+        assert!(terminal.resolve_bound_paste(pointer_bound).is_none());
+        terminal.groups[1].active = 0;
+        assert!(terminal.resolve_bound_paste(pointer_bound).is_some());
+
+        // Switching workspace rejects; switching back restores; exiting rejects.
         terminal.switch_workspace(7);
-        terminal.focus_group(1);
-        assert_eq!(terminal.tabs[0].panes[0].points, 12.0);
+        assert!(terminal.resolve_bound_paste(pointer_bound).is_none());
+        terminal.switch_workspace(0);
+        assert!(terminal.resolve_bound_paste(pointer_bound).is_some());
+
+        terminal.tabs[0].panes[0].exited = Some(0);
+        assert!(terminal.resolve_bound_paste(focused).is_none());
+
+        // Replay tab cannot be bound for paste.
+        terminal.active = 2;
+        assert!(terminal.bind_paste_target(None).is_none());
+    }
+
+    #[test]
+    fn quick_target_detail_never_uses_untrusted_osc_title_and_strips_bidi() {
+        let mut terminal = headless_terminal();
+        terminal.tabs[0].title = "SPOOFED\n\u{202e}rm -rf".into();
+        terminal.tabs[0].custom_title = Some("prod-\u{202e}db\nnext-line".into());
+        let detail = format_quick_target_detail(&terminal, terminal.focused_pane());
+        assert!(!detail.contains("SPOOFED"));
+        assert!(!detail.contains("rm -rf"));
+        assert!(!detail.contains('\u{202e}'));
+        assert!(!detail.contains("next-line"));
+        assert!(detail.contains("prod-db"));
+        assert!(detail.contains(&terminal.focused_pane().session.identity().to_string()));
     }
 
     #[test]

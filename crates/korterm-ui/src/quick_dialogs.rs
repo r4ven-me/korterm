@@ -444,14 +444,14 @@ pub fn editor(form: CommandForm) {
     });
 
     let confirm = gtk4::CheckButton::with_label(text(
-        "Ask before running",
-        "Запрашивать подтверждение перед запуском",
+        "Ask before sending",
+        "Запрашивать подтверждение перед отправкой",
     ));
     crate::chrome::set_tooltip(
         &confirm,
         text(
-            "Asks before the command is sent with Enter; typing it without Enter is never asked about",
-            "Запрашивает подтверждение перед отправкой команды с Enter; при вводе без Enter подтверждение не запрашивается",
+            "Asks for confirmation before sending the command to the terminal",
+            "Запрашивает подтверждение перед отправкой команды в терминал",
         ),
     );
     confirm.set_active(initial.confirm);

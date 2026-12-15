@@ -14,9 +14,31 @@ pub enum Action {
     CloseTab,
     NextTab,
     PreviousTab,
+    FocusTab1,
+    FocusTab2,
+    FocusTab3,
+    FocusTab4,
+    FocusTab5,
+    FocusTab6,
+    FocusTab7,
+    FocusTab8,
+    FocusTab9,
+    FocusSession1,
+    FocusSession2,
+    FocusSession3,
+    FocusSession4,
+    FocusSession5,
+    FocusSession6,
+    FocusSession7,
+    FocusSession8,
+    FocusSession9,
     SplitSide,
     SplitStack,
     ClosePane,
+    FocusPaneUp,
+    FocusPaneDown,
+    FocusPaneLeft,
+    FocusPaneRight,
     Copy,
     Paste,
     ZoomIn,
@@ -70,6 +92,114 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             &["<Primary>Page_Up"],
         ),
         (
+            Action::FocusTab1,
+            "focus-tab-1",
+            crate::i18n::text("Focus tab 1", "Вкладка 1"),
+            &["<Alt>1"],
+        ),
+        (
+            Action::FocusTab2,
+            "focus-tab-2",
+            crate::i18n::text("Focus tab 2", "Вкладка 2"),
+            &["<Alt>2"],
+        ),
+        (
+            Action::FocusTab3,
+            "focus-tab-3",
+            crate::i18n::text("Focus tab 3", "Вкладка 3"),
+            &["<Alt>3"],
+        ),
+        (
+            Action::FocusTab4,
+            "focus-tab-4",
+            crate::i18n::text("Focus tab 4", "Вкладка 4"),
+            &["<Alt>4"],
+        ),
+        (
+            Action::FocusTab5,
+            "focus-tab-5",
+            crate::i18n::text("Focus tab 5", "Вкладка 5"),
+            &["<Alt>5"],
+        ),
+        (
+            Action::FocusTab6,
+            "focus-tab-6",
+            crate::i18n::text("Focus tab 6", "Вкладка 6"),
+            &["<Alt>6"],
+        ),
+        (
+            Action::FocusTab7,
+            "focus-tab-7",
+            crate::i18n::text("Focus tab 7", "Вкладка 7"),
+            &["<Alt>7"],
+        ),
+        (
+            Action::FocusTab8,
+            "focus-tab-8",
+            crate::i18n::text("Focus tab 8", "Вкладка 8"),
+            &["<Alt>8"],
+        ),
+        (
+            Action::FocusTab9,
+            "focus-tab-9",
+            crate::i18n::text("Focus tab 9", "Вкладка 9"),
+            &["<Alt>9"],
+        ),
+        (
+            Action::FocusSession1,
+            "focus-session-1",
+            crate::i18n::text("Focus session 1", "Сеанс 1"),
+            &["<Primary><Alt>1"],
+        ),
+        (
+            Action::FocusSession2,
+            "focus-session-2",
+            crate::i18n::text("Focus session 2", "Сеанс 2"),
+            &["<Primary><Alt>2"],
+        ),
+        (
+            Action::FocusSession3,
+            "focus-session-3",
+            crate::i18n::text("Focus session 3", "Сеанс 3"),
+            &["<Primary><Alt>3"],
+        ),
+        (
+            Action::FocusSession4,
+            "focus-session-4",
+            crate::i18n::text("Focus session 4", "Сеанс 4"),
+            &["<Primary><Alt>4"],
+        ),
+        (
+            Action::FocusSession5,
+            "focus-session-5",
+            crate::i18n::text("Focus session 5", "Сеанс 5"),
+            &["<Primary><Alt>5"],
+        ),
+        (
+            Action::FocusSession6,
+            "focus-session-6",
+            crate::i18n::text("Focus session 6", "Сеанс 6"),
+            &["<Primary><Alt>6"],
+        ),
+        (
+            Action::FocusSession7,
+            "focus-session-7",
+            crate::i18n::text("Focus session 7", "Сеанс 7"),
+            &["<Primary><Alt>7"],
+        ),
+        (
+            Action::FocusSession8,
+            "focus-session-8",
+            crate::i18n::text("Focus session 8", "Сеанс 8"),
+            &["<Primary><Alt>8"],
+        ),
+        (
+            Action::FocusSession9,
+            "focus-session-9",
+            crate::i18n::text("Focus session 9", "Сеанс 9"),
+            &["<Primary><Alt>9"],
+        ),
+        (
             Action::SplitSide,
             "split-side",
             crate::i18n::text("Split side by side", "Разделить по горизонтали"),
@@ -86,6 +216,30 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             "close-pane",
             crate::i18n::text("Close pane", "Закрыть панель"),
             &["<Primary><Shift>x"],
+        ),
+        (
+            Action::FocusPaneUp,
+            "focus-pane-up",
+            crate::i18n::text("Focus pane above", "Фокус на панель выше"),
+            &["<Primary><Alt>Up"],
+        ),
+        (
+            Action::FocusPaneDown,
+            "focus-pane-down",
+            crate::i18n::text("Focus pane below", "Фокус на панель ниже"),
+            &["<Primary><Alt>Down"],
+        ),
+        (
+            Action::FocusPaneLeft,
+            "focus-pane-left",
+            crate::i18n::text("Focus pane left", "Фокус на панель слева"),
+            &["<Primary><Alt>Left"],
+        ),
+        (
+            Action::FocusPaneRight,
+            "focus-pane-right",
+            crate::i18n::text("Focus pane right", "Фокус на панель справа"),
+            &["<Primary><Alt>Right"],
         ),
         (
             Action::Copy,
@@ -280,19 +434,21 @@ impl Bindings {
     pub fn lookup(&self, key: Key, state: ModifierType) -> Option<Action> {
         let mods = shortcut_modifiers(state);
         let key = key.to_lower();
-        // An exact match wins. Otherwise a binding matches when its modifiers are all held:
-        // Ctrl+Shift+= produces '+' with Shift set, and "<Primary>plus" still means it.
+        // An exact match wins. Otherwise only tolerate an added Shift for shifted punctuation
+        // such as Ctrl+Shift+= producing '+' for "<Primary>plus", so extra modifiers never
+        // leak e.g. a disabled "<Primary><Alt>1" into "<Alt>1".
         let exact = self
             .entries
             .iter()
             .find(|(_, bound, bound_mods)| *bound == key && *bound_mods == mods);
         let found = exact.or_else(|| {
-            self.entries
-                .iter()
-                // Not for a binding without modifiers: F2 alone must not answer to Ctrl+F2.
-                .find(|(_, bound, bound_mods)| {
-                    *bound == key && !bound_mods.is_empty() && mods.contains(*bound_mods)
-                })
+            self.entries.iter().find(|(_, bound, bound_mods)| {
+                *bound == key
+                    && !bound_mods.is_empty()
+                    && !bound_mods.contains(ModifierType::SHIFT_MASK)
+                    && mods == (*bound_mods | ModifierType::SHIFT_MASK)
+                    && bound.to_unicode().is_some_and(|c| c.is_ascii_punctuation())
+            })
         });
         found.map(|(action, _, _)| *action)
     }
@@ -463,5 +619,180 @@ mod tests {
             bindings.lookup(Key::grave, modifiers),
             Some(Action::ToggleWindow)
         );
+    }
+
+    #[test]
+    fn focus_shortcuts_exist_and_do_not_leak_across_modifiers() {
+        let tab_actions = [
+            (Action::FocusTab1, "focus-tab-1", "<Alt>1"),
+            (Action::FocusTab2, "focus-tab-2", "<Alt>2"),
+            (Action::FocusTab3, "focus-tab-3", "<Alt>3"),
+            (Action::FocusTab4, "focus-tab-4", "<Alt>4"),
+            (Action::FocusTab5, "focus-tab-5", "<Alt>5"),
+            (Action::FocusTab6, "focus-tab-6", "<Alt>6"),
+            (Action::FocusTab7, "focus-tab-7", "<Alt>7"),
+            (Action::FocusTab8, "focus-tab-8", "<Alt>8"),
+            (Action::FocusTab9, "focus-tab-9", "<Alt>9"),
+        ];
+        let session_actions = [
+            (Action::FocusSession1, "focus-session-1", "<Primary><Alt>1"),
+            (Action::FocusSession2, "focus-session-2", "<Primary><Alt>2"),
+            (Action::FocusSession3, "focus-session-3", "<Primary><Alt>3"),
+            (Action::FocusSession4, "focus-session-4", "<Primary><Alt>4"),
+            (Action::FocusSession5, "focus-session-5", "<Primary><Alt>5"),
+            (Action::FocusSession6, "focus-session-6", "<Primary><Alt>6"),
+            (Action::FocusSession7, "focus-session-7", "<Primary><Alt>7"),
+            (Action::FocusSession8, "focus-session-8", "<Primary><Alt>8"),
+            (Action::FocusSession9, "focus-session-9", "<Primary><Alt>9"),
+        ];
+        let pane_actions = [
+            (Action::FocusPaneUp, "focus-pane-up", "<Primary><Alt>Up"),
+            (
+                Action::FocusPaneDown,
+                "focus-pane-down",
+                "<Primary><Alt>Down",
+            ),
+            (
+                Action::FocusPaneLeft,
+                "focus-pane-left",
+                "<Primary><Alt>Left",
+            ),
+            (
+                Action::FocusPaneRight,
+                "focus-pane-right",
+                "<Primary><Alt>Right",
+            ),
+        ];
+
+        for (action, name, expected_default) in tab_actions
+            .into_iter()
+            .chain(session_actions)
+            .chain(pane_actions)
+        {
+            assert!(is_action_name(name), "missing action name {name}");
+            assert_eq!(default_of(action), expected_default);
+        }
+
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        let bindings = Bindings {
+            entries: vec![
+                (Action::FocusTab1, Key::_1, ModifierType::ALT_MASK),
+                (Action::FocusSession1, Key::_1, ctrl_alt),
+                (Action::FocusPaneUp, Key::Up, ctrl_alt),
+                (Action::FindNext, Key::g, ModifierType::CONTROL_MASK),
+                (Action::ZoomIn, Key::plus, ModifierType::CONTROL_MASK),
+            ],
+        };
+
+        assert_eq!(
+            bindings.lookup(Key::_1, ModifierType::ALT_MASK),
+            Some(Action::FocusTab1)
+        );
+        assert_eq!(
+            bindings.lookup(Key::_1, ctrl_alt),
+            Some(Action::FocusSession1)
+        );
+        // Ctrl+Shift+Alt+Up must not match <Primary><Alt>Up, and Ctrl+Shift+G must not match <Primary>g.
+        assert_eq!(
+            bindings.lookup(Key::Up, ctrl_alt | ModifierType::SHIFT_MASK),
+            None
+        );
+        assert_eq!(
+            bindings.lookup(
+                Key::G,
+                ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+            ),
+            None
+        );
+        // Shifted punctuation fallback remains intact for <Primary>plus.
+        assert_eq!(
+            bindings.lookup(
+                Key::plus,
+                ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+            ),
+            Some(Action::ZoomIn)
+        );
+
+        // Removing FocusSession1 must not cause Ctrl+Alt+1 or Super+Alt+1 to match FocusTab1.
+        let without_session = Bindings {
+            entries: vec![(Action::FocusTab1, Key::_1, ModifierType::ALT_MASK)],
+        };
+        assert_eq!(without_session.lookup(Key::_1, ctrl_alt), None);
+        assert_eq!(
+            without_session.lookup(Key::_1, ModifierType::SUPER_MASK | ModifierType::ALT_MASK),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_focus_shortcuts_parse_and_do_not_leak_disabled_session_to_tab() {
+        gtk4::init().expect("GTK display");
+        let defaults = Bindings::from_settings(&BTreeMap::new());
+        let digits = [
+            Key::_1,
+            Key::_2,
+            Key::_3,
+            Key::_4,
+            Key::_5,
+            Key::_6,
+            Key::_7,
+            Key::_8,
+            Key::_9,
+        ];
+        let tab_actions = [
+            Action::FocusTab1,
+            Action::FocusTab2,
+            Action::FocusTab3,
+            Action::FocusTab4,
+            Action::FocusTab5,
+            Action::FocusTab6,
+            Action::FocusTab7,
+            Action::FocusTab8,
+            Action::FocusTab9,
+        ];
+        let session_actions = [
+            Action::FocusSession1,
+            Action::FocusSession2,
+            Action::FocusSession3,
+            Action::FocusSession4,
+            Action::FocusSession5,
+            Action::FocusSession6,
+            Action::FocusSession7,
+            Action::FocusSession8,
+            Action::FocusSession9,
+        ];
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        for (idx, key) in digits.iter().enumerate() {
+            assert_eq!(
+                defaults.lookup(*key, ModifierType::ALT_MASK),
+                Some(tab_actions[idx])
+            );
+            assert_eq!(defaults.lookup(*key, ctrl_alt), Some(session_actions[idx]));
+        }
+        assert_eq!(
+            defaults.lookup(Key::Up, ctrl_alt),
+            Some(Action::FocusPaneUp)
+        );
+        assert_eq!(
+            defaults.lookup(Key::Down, ctrl_alt),
+            Some(Action::FocusPaneDown)
+        );
+        assert_eq!(
+            defaults.lookup(Key::Left, ctrl_alt),
+            Some(Action::FocusPaneLeft)
+        );
+        assert_eq!(
+            defaults.lookup(Key::Right, ctrl_alt),
+            Some(Action::FocusPaneRight)
+        );
+
+        let disabled_session = BTreeMap::from([("focus-session-1".into(), String::new())]);
+        let bindings = Bindings::from_settings(&disabled_session);
+        assert_eq!(
+            bindings.lookup(Key::_1, ModifierType::ALT_MASK),
+            Some(Action::FocusTab1)
+        );
+        assert_eq!(bindings.lookup(Key::_1, ctrl_alt), None);
     }
 }
