@@ -350,6 +350,7 @@ pub fn command_card(
     target.set_xalign(0.0);
     target.set_wrap(true);
     target.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    target.set_width_chars(1);
     target.add_css_class("dim-label");
     column.append(&target);
     let code = gtk4::Label::new(None);
@@ -357,6 +358,7 @@ pub fn command_card(
     code.set_selectable(true);
     code.set_wrap(true);
     code.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    code.set_width_chars(1);
     code.set_direction(gtk4::TextDirection::Ltr);
     code.add_css_class("monospace");
     code.add_css_class("ai-command-code");
@@ -373,6 +375,7 @@ pub fn command_card(
         label.set_selectable(true);
         label.set_wrap(true);
         label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_width_chars(1);
         metadata.append(&label);
     }
     details.set_child(Some(&metadata));
@@ -443,12 +446,24 @@ pub fn command_card(
         actions.append(&button);
     }
     actions.append(&quick_button);
+    // Start compact so the card never widens narrow side panels before its first allocation.
+    let mut child = actions.first_child();
+    while let Some(widget) = child {
+        if let Some(label) = widget
+            .downcast_ref::<gtk4::Button>()
+            .and_then(|button| button.child())
+            .and_then(|content| content.last_child())
+        {
+            label.set_visible(false);
+        }
+        child = widget.next_sibling();
+    }
     details_actions.append(&actions);
     column.append(&details_actions);
     // GtkWidget has no "width" property to notify on, so the frame width is checked once per
-    // frame. Labels show by default and hide only when the card is narrower than the threshold.
+    // frame. Labels start hidden and reveal only when the card is at least COMPACT_CARD_WIDTH wide.
     let actions_weak = actions.downgrade();
-    let compact = std::cell::Cell::new(false);
+    let compact = std::cell::Cell::new(true);
     frame.add_tick_callback(move |frame, _| {
         let Some(actions) = actions_weak.upgrade() else {
             return glib::ControlFlow::Break;
@@ -501,6 +516,7 @@ fn rich_label(text: &str) -> gtk4::Label {
     label.set_xalign(0.0);
     label.set_wrap(true);
     label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_width_chars(1);
     label.set_selectable(true);
     label.set_use_markup(true);
     label.set_markup(&inline_markup(text));
@@ -522,6 +538,8 @@ fn code_block(language: &str, text: &str) -> gtk4::Widget {
     let language = gtk4::Label::new((!language.is_empty()).then_some(language));
     language.set_xalign(0.0);
     language.set_hexpand(true);
+    language.set_width_chars(1);
+    language.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     language.add_css_class("dim-label");
     header.append(&language);
     let copy = gtk4::Button::with_label(crate::i18n::text("Copy", "Копировать"));

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Kept the AI assistant side panel at a stable width when typing, wrapping long tokens, showing vertical scrollbars, attaching long fragments, or sending messages.
+
 ## 0.9.6
 
 - Extended live shell syntax highlighting in command editors up to 128 KiB (highlighting the prefix beyond that limit and debouncing edits on huge buffers).

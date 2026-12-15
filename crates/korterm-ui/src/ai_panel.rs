@@ -152,6 +152,30 @@ popover.ai-dialog-menu button:hover { background-color: #434c5e; color: #eceff4;
     padding: 0;
     color: inherit;
 }
+.ai-panel dropdown.ai-picker popover > contents {
+    background-color: #2e3440;
+    color: #d8dee9;
+    border: 1px solid #4c566a;
+    border-radius: 10px;
+    padding: 4px;
+}
+.ai-panel dropdown.ai-picker popover listview {
+    background: transparent;
+    color: #d8dee9;
+}
+.ai-panel dropdown.ai-picker popover row {
+    background: transparent;
+    color: #d8dee9;
+    border-radius: 6px;
+}
+.ai-panel dropdown.ai-picker popover row:hover,
+.ai-panel dropdown.ai-picker popover row:selected {
+    background-color: #434c5e;
+    color: #eceff4;
+}
+.ai-panel dropdown.ai-picker popover label {
+    color: inherit;
+}
 .ai-panel .ai-transcript, .ai-panel .ai-attachments { background: transparent; }
 /* Same look as the terminal scrollbar: a thin thumb that widens on hover. */
 .ai-panel scrollbar.vertical {
@@ -344,6 +368,44 @@ fn attachment_button(icon: &str, label: &str) -> gtk4::Button {
     button.update_property(&[gtk4::accessible::Property::Label(label)]);
     button.set_tooltip_text(Some(label));
     button
+}
+
+/// Ellipsizing string-list factory so DropDown buttons keep panel width bounded.
+fn dropdown_label_factory(
+    width_chars: i32,
+    max_width_chars: Option<i32>,
+) -> gtk4::SignalListItemFactory {
+    let factory = gtk4::SignalListItemFactory::new();
+    factory.connect_setup(move |_, item| {
+        let Some(item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let label = gtk4::Label::new(None);
+        label.set_xalign(0.0);
+        label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        if width_chars >= 0 {
+            label.set_width_chars(width_chars);
+        }
+        if let Some(max) = max_width_chars {
+            label.set_max_width_chars(max);
+        }
+        item.set_child(Some(&label));
+    });
+    factory.connect_bind(|_, item| {
+        let Some(item) = item.downcast_ref::<gtk4::ListItem>() else {
+            return;
+        };
+        let Some(label) = item.child().and_downcast::<gtk4::Label>() else {
+            return;
+        };
+        let text = item
+            .item()
+            .and_downcast::<gtk4::StringObject>()
+            .map(|obj| obj.string())
+            .unwrap_or_default();
+        label.set_text(&text);
+    });
+    factory
 }
 
 /// Use the same hover descriptions as the window toolbar, independent of native tooltips.
@@ -657,6 +719,8 @@ impl AiPanel {
         let chat_picker = gtk4::DropDown::new(Some(chat_names.clone()), None::<gtk4::Expression>);
         chat_picker.add_css_class("ai-picker");
         chat_picker.set_hexpand(true);
+        chat_picker.set_factory(Some(&dropdown_label_factory(1, Some(24))));
+        chat_picker.set_list_factory(Some(&dropdown_label_factory(-1, Some(48))));
         chat_picker.set_tooltip_text(Some(text("Conversations", "Диалоги")));
         chat_header.append(&chat_picker);
         let new_chat = crate::tabler_icons::named_button("korterm-tabler-plus-symbolic");
@@ -771,12 +835,15 @@ impl AiPanel {
         let context_label = gtk4::Label::new(None);
         context_label.set_xalign(0.0);
         context_label.set_hexpand(true);
+        context_label.set_width_chars(1);
         context_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         context_label.add_css_class("dim-label");
         header.append(&context_label);
         let profile_names = gtk4::StringList::new(&[]);
         let profile_picker =
             gtk4::DropDown::new(Some(profile_names.clone()), None::<gtk4::Expression>);
+        profile_picker.set_factory(Some(&dropdown_label_factory(4, Some(22))));
+        profile_picker.set_list_factory(Some(&dropdown_label_factory(-1, Some(32))));
         profile_picker.set_tooltip_text(Some(text("AI profile", "Профиль AI")));
         profile_picker.add_css_class("ai-profile-picker");
         profile_picker.add_css_class("ai-picker");
@@ -795,8 +862,11 @@ impl AiPanel {
         messages.set_margin_end(8);
         let scroll = gtk4::ScrolledWindow::builder()
             .child(&messages)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
+            // Prevent child bubbles, code blocks, or command cards from pushing Paned wider.
+            .hscrollbar_policy(gtk4::PolicyType::External)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_width(0)
+            .propagate_natural_width(false)
             .vexpand(true)
             .min_content_height(120)
             .build();
@@ -807,6 +877,8 @@ impl AiPanel {
         status.set_visible(false);
         status.set_xalign(0.0);
         status.set_wrap(true);
+        status.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        status.set_width_chars(1);
         status.add_css_class("dim-label");
         status.add_css_class("ai-status");
         status.set_margin_start(8);
@@ -876,7 +948,11 @@ impl AiPanel {
         input.set_accepts_tab(false);
         let input_scroll = gtk4::ScrolledWindow::builder()
             .child(&input)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
+            // Keep GtkTextView and any non-overlay vertical scrollbar from widening the Paned.
+            .hscrollbar_policy(gtk4::PolicyType::External)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .min_content_width(0)
+            .propagate_natural_width(false)
             .min_content_height(korterm_ai::profiles::DEFAULT_INPUT_HEIGHT)
             .max_content_height(korterm_ai::profiles::DEFAULT_INPUT_HEIGHT)
             .propagate_natural_height(true)
@@ -2736,12 +2812,16 @@ impl Inner {
             )));
             title.add_css_class("ai-empty-title");
             title.set_wrap(true);
+            title.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            title.set_width_chars(1);
             let hint = gtk4::Label::new(Some(text(
                 "Write a question below. Only the terminal excerpts you choose to attach are shared.",
                 "Напишите вопрос ниже. Передаются только фрагменты терминала, которые вы явно приложите.",
             )));
             hint.add_css_class("ai-empty-hint");
             hint.set_wrap(true);
+            hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            hint.set_width_chars(1);
             empty.append(&title);
             empty.append(&hint);
             self.messages.append(&empty);
@@ -3010,6 +3090,8 @@ impl Inner {
                 attachment.title,
                 attachment.text.chars().count()
             )));
+            label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            label.set_max_width_chars(28);
             chip.set_child(Some(&label));
             crate::chrome::set_tooltip(
                 &chip,
@@ -3910,7 +3992,8 @@ impl Inner {
         label.add_css_class("dim-label");
         label.set_xalign(0.0);
         label.set_wrap(true);
-        label.set_wrap_mode(gtk4::pango::WrapMode::Char);
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_width_chars(1);
         label.set_selectable(true);
         self.messages.append(&label);
         self.scroll_to_bottom();
@@ -4652,6 +4735,8 @@ impl Inner {
                 let body_label = gtk4::Label::new(Some(body));
                 body_label.set_xalign(0.0);
                 body_label.set_wrap(true);
+                body_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                body_label.set_width_chars(1);
                 body_label.set_selectable(true);
                 block.append(&body_label);
             } else {
@@ -4741,17 +4826,24 @@ impl Inner {
             }
         }
         for attachment in attachments {
-            let expander = gtk4::Expander::new(Some(&format!(
+            let expander = gtk4::Expander::new(None);
+            let expander_label = gtk4::Label::new(Some(&format!(
                 "{} · {} {}",
                 attachment.title,
                 attachment.text.chars().count(),
                 text("characters attached", "символов приложено")
             )));
+            expander_label.set_xalign(0.0);
+            expander_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            expander_label.set_width_chars(1);
+            expander.set_label_widget(Some(&expander_label));
             expander.set_expanded(false);
             expander.add_css_class("ai-attachment-preview");
             let preview = gtk4::Label::new(Some(&attachment.text));
             preview.set_xalign(0.0);
             preview.set_wrap(true);
+            preview.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            preview.set_width_chars(1);
             preview.set_selectable(true);
             preview.add_css_class("monospace");
             preview.add_css_class("ai-attachment-text");
@@ -4780,6 +4872,8 @@ impl Inner {
         let bubble = gtk4::Label::new(Some(text("Thinking…", "Думаю…")));
         bubble.set_xalign(0.0);
         bubble.set_wrap(true);
+        bubble.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        bubble.set_width_chars(1);
         bubble.set_selectable(true);
         bubble.add_css_class("dim-label");
         block.append(&bubble);
@@ -5944,17 +6038,19 @@ mod tests {
             assert!(minimum <= width, "panel minimum {minimum} exceeds {width}");
             window.set_default_size(width, 600);
             window.present();
-            let until = Instant::now() + Duration::from_millis(100);
-            while Instant::now() < until {
-                glib::MainContext::default().iteration(false);
-            }
+            gtk_settle();
             assert!(window.width() <= width);
             assert!(toolbar.width() <= width - 24);
             let mut child = toolbar.first_child();
             while let Some(widget) = child {
                 if widget.is_visible() {
                     let bounds = widget.compute_bounds(&toolbar).unwrap();
-                    assert!(bounds.x() >= 0.0);
+                    assert!(
+                        bounds.x() >= 0.0,
+                        "width={width} generating={generating} win_w={} toolbar_w={} child={widget:?} bounds={bounds:?}",
+                        window.width(),
+                        toolbar.width()
+                    );
                     assert!(bounds.x() + bounds.width() <= toolbar.width() as f32);
                     if widget.is::<gtk4::Button>() {
                         assert_eq!(widget.height(), 28);
@@ -7532,5 +7628,178 @@ mod tests {
             panel.inner.web_tool_route().unwrap_err(),
             "refused: the request's AI profile changed; send again"
         );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run only on the test VM"]
+    fn gtk_typing_and_sending_keep_panel_width_stable() {
+        gtk4::init().expect("GTK display");
+        crate::tabler_icons::init();
+        crate::chrome_theme::set_theme(
+            &korterm_render::Theme::kornord_dark(),
+            crate::settings::InterfaceColors::Terminal,
+        );
+        if let Some(settings) = gtk4::Settings::default() {
+            settings.set_gtk_overlay_scrolling(false);
+        }
+
+        let panel = AiPanel::new();
+        let dir = tempfile::tempdir().unwrap();
+        *panel.inner.history_path.borrow_mut() = Some(dir.path().join("history.json.zst"));
+        let panel_w_target = korterm_ai::profiles::DEFAULT_PANEL_WIDTH;
+        panel.inner.profiles.borrow_mut().panel_width = panel_w_target;
+
+        let paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        paned.set_start_child(Some(&gtk4::Label::new(Some("Terminal"))));
+        paned.set_end_child(Some(&panel.widget));
+        paned.set_resize_start_child(true);
+        paned.set_resize_end_child(false);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(false);
+        *panel.inner.paned.borrow_mut() = Some(paned.downgrade());
+
+        let window = gtk4::Window::builder()
+            .default_width(1100)
+            .default_height(640)
+            .child(&paned)
+            .build();
+
+        panel.inner.bind_to(Bound {
+            tab: 1,
+            pane: 0,
+            session: 1,
+        });
+        panel.show();
+        window.present();
+        gtk_wait_until(|| !panel.inner.width_restore_pending.get() && panel.widget.width() > 0);
+        gtk_settle();
+
+        let pos0 = paned.position();
+        let slot_w0 = paned.width() - pos0;
+        let w0 = panel.widget.width();
+        assert!(
+            (slot_w0 - panel_w_target).abs() <= 2 && w0 > 0 && w0 <= panel_w_target,
+            "initial paned slot width should match {panel_w_target}, got slot={slot_w0}, panel={w0}"
+        );
+
+        let assert_stable = |stage: &str, expected_pos: i32, expected_w: i32| {
+            let pos = paned.position();
+            let w = panel.widget.width();
+            assert!(
+                (pos - expected_pos).abs() <= 2 && (w - expected_w).abs() <= 2,
+                "{stage}: panel width drifted ({expected_w} -> {w}, pos {expected_pos} -> {pos})"
+            );
+            let hadj = panel.inner.input_scroll.hadjustment();
+            assert!(
+                (hadj.value()).abs() <= 0.5 && hadj.upper() <= hadj.page_size() + 2.0,
+                "{stage}: composer input overflowed horizontally (value={}, upper={}, page={})",
+                hadj.value(),
+                hadj.upper(),
+                hadj.page_size()
+            );
+        };
+
+        let samples = [
+            ("short", "Привет, проверь лог".to_string()),
+            (
+                "long_wrapping_cyrillic",
+                "Это достаточно длинное предложение на русском языке с несколькими словами \
+                 чтобы убедиться что ввод текста никогда не расширяет боковую панель ассистента"
+                    .to_string(),
+            ),
+            (
+                "long_unbroken_url",
+                format!("https://example.com/{}/end", "segment/".repeat(18)),
+            ),
+            ("many_lines_vscroll", "line of input text\n".repeat(20)),
+        ];
+        for (stage, text) in &samples {
+            panel.inner.input.buffer().set_text(text);
+            gtk_settle();
+            assert_stable(stage, pos0, w0);
+        }
+
+        // Shrink the panel to a narrow user-chosen width (280px) and repeat typing checks.
+        let narrow_w = 280;
+        let narrow_pos = paned.width() - narrow_w;
+        paned.set_position(narrow_pos);
+        gtk_settle();
+        let slot_narrow = paned.width() - paned.position();
+        let w_narrow = panel.widget.width();
+        let pos_narrow = paned.position();
+        assert!(
+            (slot_narrow - narrow_w).abs() <= 2 && w_narrow > 0 && w_narrow <= narrow_w,
+            "shrunk paned slot width should settle near {narrow_w}, got slot={slot_narrow}, panel={w_narrow}"
+        );
+        panel.inner.input.buffer().set_text(&format!(
+            "Проверка узкой панели и ссылки https://example.com/{}",
+            "token_".repeat(20)
+        ));
+        gtk_settle();
+        assert_stable("narrow_panel_long_input", pos_narrow, w_narrow);
+
+        // Sending a long (>=48 char) prompt with an unbroken URL and a long-titled attachment
+        // updates chat_picker, user body_label, expander, status, and assistant bubble.
+        panel.inner.attachments.borrow_mut().push(Attachment {
+            title: "VeryLongTerminalAttachmentTitleThatExceedsTheNarrowPanelWidth".into(),
+            text: "unbroken_attachment_line_".repeat(8),
+        });
+        panel.inner.rebuild_attachments();
+        gtk_settle();
+        assert_stable("long_attachment_chip", pos_narrow, w_narrow);
+
+        let prompt = format!(
+            "Почему при отправке длинного сообщения с URL https://example.com/{} панель не расширяется?",
+            "abc/".repeat(16)
+        );
+        panel
+            .inner
+            .commit_and_send(Rc::new(korterm_ai::Mock), prompt);
+        gtk_wait_until(|| panel.inner.running.borrow().is_none());
+        gtk_settle();
+        assert_stable("after_send_and_reply", pos_narrow, w_narrow);
+
+        // Long profile name in profile_picker, command suggestion card, long tool note,
+        // long code block language, and multi-message transcript overflow (non-overlay vscroll).
+        panel
+            .inner
+            .profile_names
+            .append("VeryLongCustomProfileNameThatShouldEllipsizeCleanlyInPicker");
+        panel
+            .inner
+            .profile_picker
+            .set_selected(panel.inner.profile_names.n_items() - 1);
+        gtk_settle();
+        assert_stable("long_profile_picker", pos_narrow, w_narrow);
+
+        panel
+            .inner
+            .append_tool_note("unbroken_tool_output_".repeat(12).as_str());
+        for i in 0..8 {
+            panel.inner.append_message(
+                "assistant",
+                &format!(
+                    "Reply {i}\n```verylongcustomshelllanguageidentifierfortesting\n\
+                     echo unbroken_command_{i}_{}\n```\n\
+                     <command_suggestion>{{\"command\":\"echo unbroken_{i}_{}\",\
+                     \"purpose\":\"Inspect environment without widening\",\"risks\":[]}}</command_suggestion>",
+                    "x".repeat(80),
+                    "y".repeat(60)
+                ),
+                &[Attachment {
+                    title: "ExpandedLongAttachmentTitle".into(),
+                    text: "attached_line_".repeat(12),
+                }],
+            );
+        }
+        gtk_settle();
+        assert_stable("transcript_cards_and_vscroll", pos_narrow, w_narrow);
+        let t_vadj = panel.inner.scroll.vadjustment();
+        assert!(
+            t_vadj.upper() > t_vadj.page_size(),
+            "transcript should overflow vertically to exercise non-overlay vscrollbar"
+        );
+
+        window.close();
     }
 }
