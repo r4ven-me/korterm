@@ -100,8 +100,10 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
         let description = gtk4::Label::new(Some(text(plugin.description, plugin.description_ru)));
         description.set_xalign(0.0);
         description.set_wrap(true);
-        // Both set: GTK sizes a wrapping label by these, not by the room it is given.
-        description.set_width_chars(32);
+        description.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        // Minimum 1 char lets wrapping notes narrow on compact/zoomed screens while capping
+        // comfortable reading measure.
+        description.set_width_chars(1);
         description.set_max_width_chars(32);
         description.add_css_class("dim-label");
         labels.append(&title);
@@ -116,13 +118,13 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
 
         let gear = crate::tabler_icons::named_button("korterm-tabler-settings-symbolic");
         gear.add_css_class("flat");
+        gear.set_size_request(28, 28);
         gear.set_valign(gtk4::Align::Center);
         let gear_host: gtk4::Widget = match plugin.configure {
             Some(configure) => {
-                crate::chrome::set_tooltip(
-                    &gear,
-                    text("Settings of this plugin", "Настройки этого модуля"),
-                );
+                let tooltip = text("Settings of this plugin", "Настройки этого модуля");
+                crate::chrome::set_tooltip(&gear, tooltip);
+                gear.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
                 let state = Rc::clone(state);
                 let edit = Rc::clone(edit);
                 let title = plugin_title;
@@ -130,19 +132,21 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
                     let Some(parent) = button.root().and_downcast::<gtk4::Window>() else {
                         return;
                     };
+                    if present_plugin_dialog(&parent, title) {
+                        return;
+                    }
                     let scale = state.borrow().interface_scale;
                     plugin_dialog_for_scale(&parent, title, &configure(&state, &edit), scale);
                 });
                 gear.upcast()
             }
             None => {
+                let tooltip = text("This plugin has no settings", "У этого модуля нет настроек");
                 gear.set_sensitive(false);
+                gear.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
                 let host = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
                 host.set_valign(gtk4::Align::Center);
-                crate::chrome::set_tooltip(
-                    &host,
-                    text("This plugin has no settings", "У этого модуля нет настроек"),
-                );
+                crate::chrome::set_tooltip(&host, tooltip);
                 host.append(&gear);
                 host.upcast()
             }
@@ -172,7 +176,77 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
     container
 }
 
-/// A modal window with a plugin's settings; Escape and Close shut it.
+type PluginDialogEntry = (
+    glib::WeakRef<gtk4::Window>,
+    String,
+    glib::WeakRef<gtk4::Window>,
+);
+
+thread_local! {
+    static OPEN_PLUGIN_DIALOGS: RefCell<Vec<PluginDialogEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn find_plugin_dialog(parent: &gtk4::Window, title: &str) -> Option<gtk4::Window> {
+    OPEN_PLUGIN_DIALOGS.with_borrow_mut(|dialogs| {
+        dialogs.retain(|(p, _, d)| p.upgrade().is_some() && d.upgrade().is_some());
+        dialogs
+            .iter()
+            .find(|(p, t, _)| p.upgrade().as_ref() == Some(parent) && t == title)
+            .and_then(|(_, _, d)| d.upgrade())
+    })
+}
+
+fn present_plugin_dialog(parent: &gtk4::Window, title: &str) -> bool {
+    if let Some(existing) = find_plugin_dialog(parent, title) {
+        existing.present();
+        true
+    } else {
+        false
+    }
+}
+
+fn remove_plugin_dialog(window: &gtk4::Window) {
+    OPEN_PLUGIN_DIALOGS.with_borrow_mut(|dialogs| {
+        dialogs.retain(|(_, _, d)| d.upgrade().is_some_and(|w| w != *window));
+    });
+}
+
+/// Monitor dimensions for sizing secondary dialogs, falling back to generous desktop defaults
+/// when no monitor surface is available yet.
+pub(crate) fn monitor_work_bounds(parent: Option<&gtk4::Window>) -> (i32, i32) {
+    let monitor = parent
+        .and_then(|parent| {
+            parent.surface().and_then(|surface| {
+                gtk4::prelude::WidgetExt::display(parent).monitor_at_surface(&surface)
+            })
+        })
+        .or_else(|| {
+            gdk::Display::default()
+                .and_then(|display| display.monitors().item(0))
+                .and_downcast::<gdk::Monitor>()
+        });
+    if let Some(monitor) = monitor {
+        let geometry = monitor.geometry();
+        return (geometry.width(), geometry.height());
+    }
+    parent
+        .map(|parent| (parent.width().max(1280), parent.height().max(800)))
+        .unwrap_or((1280, 800))
+}
+
+/// Target dialog size scaled by the effective interface/DPI zoom and clamped inside the monitor.
+pub(crate) fn scaled_dialog_size(
+    parent: Option<&gtk4::Window>,
+    base_width: i32,
+    base_height: i32,
+    scale_percent: u32,
+) -> (i32, i32) {
+    let effective = crate::settings::effective_interface_scale_percent(scale_percent);
+    let (mon_w, mon_h) = monitor_work_bounds(parent);
+    dialog_size_for_scale(mon_w, mon_h, base_width, base_height, effective)
+}
+
+/// A non-modal window with a plugin's settings; Escape and Close shut it.
 #[cfg(test)]
 fn plugin_dialog(parent: &gtk4::Window, title: &str, content: &gtk4::Widget) -> gtk4::Window {
     plugin_dialog_for_scale(parent, title, content, 100)
@@ -184,25 +258,14 @@ fn plugin_dialog_for_scale(
     content: &gtk4::Widget,
     scale_percent: u32,
 ) -> gtk4::Window {
-    let monitor = parent
-        .surface()
-        .and_then(|surface| gtk4::prelude::WidgetExt::display(parent).monitor_at_surface(&surface));
+    if let Some(existing) = find_plugin_dialog(parent, title) {
+        existing.present();
+        return existing;
+    }
     // GTK4 exposes monitor geometry, not the compositor's reserved work area.
     // Leave room for desktop panels and window decorations on every edge.
-    let (width, height) = monitor
-        .map(|monitor| {
-            let geometry = monitor.geometry();
-            dialog_size_for_scale(geometry.width(), geometry.height(), 620, 640, scale_percent)
-        })
-        .unwrap_or_else(|| {
-            dialog_size_for_scale(
-                parent.width().max(640),
-                parent.height().max(480),
-                620,
-                640,
-                scale_percent,
-            )
-        });
+    let (mon_w, _) = monitor_work_bounds(Some(parent));
+    let (mut width, height) = scaled_dialog_size(Some(parent), 620, 640, scale_percent);
 
     let window = gtk4::Window::builder()
         .title(if is_russian() {
@@ -211,11 +274,21 @@ fn plugin_dialog_for_scale(
             format!("{title}: settings")
         })
         .transient_for(parent)
-        .modal(true)
+        .destroy_with_parent(true)
+        .modal(false)
         .resizable(true)
         .default_width(width)
         .default_height(height)
         .build();
+    OPEN_PLUGIN_DIALOGS.with_borrow_mut(|dialogs| {
+        dialogs.push((parent.downgrade(), title.to_string(), window.downgrade()));
+    });
+    window.connect_close_request(|win| {
+        remove_plugin_dialog(win);
+        glib::Propagation::Proceed
+    });
+    window.connect_destroy(remove_plugin_dialog);
+
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let scroll = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -256,6 +329,29 @@ fn plugin_dialog_for_scale(
     window.add_controller(keys);
     crate::modal::style_window(&window, true);
     window.set_child(Some(&column));
+    fn collect_notebooks(widget: &gtk4::Widget, out: &mut Vec<(gtk4::Notebook, bool)>) {
+        if let Some(nb) = widget.downcast_ref::<gtk4::Notebook>() {
+            out.push((nb.clone(), nb.is_scrollable()));
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            collect_notebooks(&current, out);
+            child = current.next_sibling();
+        }
+    }
+    let mut notebooks = Vec::new();
+    collect_notebooks(content, &mut notebooks);
+    for (nb, _) in &notebooks {
+        nb.set_scrollable(false);
+    }
+    let (content_min_w, _, _, _) = content.measure(gtk4::Orientation::Horizontal, -1);
+    for (nb, was_scrollable) in notebooks {
+        nb.set_scrollable(was_scrollable);
+    }
+    if content_min_w + 16 > width {
+        width = (content_min_w + 16).min((mon_w - 64).max(1));
+        window.set_default_size(width, height);
+    }
     window.present();
     window
 }
@@ -317,7 +413,8 @@ fn plugin_note(body: &str) -> gtk4::Label {
     let note = gtk4::Label::new(Some(body));
     note.set_xalign(0.0);
     note.set_wrap(true);
-    note.set_width_chars(56);
+    note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    note.set_width_chars(1);
     note.set_max_width_chars(56);
     note.add_css_class("dim-label");
     note.set_margin_top(8);
@@ -343,7 +440,10 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         "пусто: системная программа по умолчанию; например, nautilus --new-window",
     )));
     let browse = gtk4::Button::with_label("…");
-    crate::chrome::set_tooltip(&browse, text("Choose a program", "Выбрать программу"));
+    browse.set_size_request(28, 28);
+    let browse_label = text("Choose a program", "Выбрать программу");
+    crate::chrome::set_tooltip(&browse, browse_label);
+    browse.update_property(&[gtk4::accessible::Property::Label(browse_label)]);
     {
         let field = field.clone();
         browse.connect_clicked(move |button| {
@@ -373,7 +473,8 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let detected = gtk4::Label::new(Some(&crate::file_manager::describe()));
     detected.set_xalign(0.0);
     detected.set_wrap(true);
-    detected.set_width_chars(40);
+    detected.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    detected.set_width_chars(1);
     detected.set_max_width_chars(40);
     detected.add_css_class("dim-label");
     grid.attach(&detected, 1, 1, 1, 1);
@@ -411,7 +512,8 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     )));
     group_note.set_xalign(0.0);
     group_note.set_wrap(true);
-    group_note.set_width_chars(40);
+    group_note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    group_note.set_width_chars(1);
     group_note.set_max_width_chars(40);
     group_note.add_css_class("dim-label");
     grid.attach(&group_note, 0, 4, 2, 1);
@@ -501,6 +603,7 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
 /// and the key that shows or hides it. The list is saved at once, in its own file.
 fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.set_vexpand(true);
     column.append(&startup_panel_bar(
         state.borrow().quick_commands_bar_visible,
         edit,
@@ -518,6 +621,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         .min_content_height(220)
         .has_frame(true)
         .hexpand(true)
+        .vexpand(true)
         .build();
     let error = gtk4::Label::new(None);
     error.set_xalign(0.0);
@@ -577,6 +681,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
                 entry.set_margin_end(8);
                 let name = gtk4::Label::new(Some(&command.name));
                 name.set_xalign(0.0);
+                name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
                 let first = gtk4::Label::new(Some(&quick_dialogs::preview(&command.text, 1)));
                 first.set_xalign(0.0);
                 first.set_ellipsize(gtk4::pango::EllipsizeMode::End);
@@ -613,7 +718,9 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
 
     let button = |icon: &str, tooltip: &str| {
         let button = crate::tabler_icons::named_button(icon);
+        button.set_size_request(28, 28);
         crate::chrome::set_tooltip(&button, tooltip);
+        button.update_property(&[gtk4::accessible::Property::Label(tooltip)]);
         button
     };
     let add = button(
@@ -635,6 +742,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         text("Delete from list", "Полностью удалить из списка"),
     );
     let tools = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    tools.set_valign(gtk4::Align::Start);
     for b in [&add, &change, &copy, &visibility, &delete] {
         tools.append(b);
     }
@@ -688,18 +796,20 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     {
         let path = path.clone();
         let fill = Rc::clone(&fill);
+        let shown = Rc::clone(&shown);
         let selected = selected.clone();
         copy.connect_clicked(move |button| {
             let (Some(path), Some((location, command))) = (path.clone(), selected()) else {
                 return;
             };
+            let snapshot = shown.borrow().clone();
             let parent = button.root().and_downcast::<gtk4::Window>();
             let done: Rc<dyn Fn()> = {
                 let fill = Rc::clone(&fill);
                 Rc::new(move || fill(None))
             };
             quick_dialogs::change(parent.as_ref(), &path, &done, |list| {
-                let at = list.locate(location, &command)?;
+                let at = list.locate_in_snapshot(&snapshot, location, &command)?;
                 list.duplicate_command(at)
             });
         });
@@ -774,6 +884,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     body.set_margin_top(12);
     body.set_margin_start(12);
     body.set_margin_end(12);
+    body.set_vexpand(true);
     body.append(&scroll);
     body.append(&tools);
     column.append(&body);
@@ -832,10 +943,12 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let note = gtk4::Label::new(Some(&note_text));
     note.set_xalign(0.0);
     note.set_wrap(true);
-    note.set_width_chars(56);
+    note.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    note.set_width_chars(1);
     note.set_max_width_chars(56);
     note.add_css_class("dim-label");
     note.set_margin_top(8);
+    note.set_margin_bottom(12);
     note.set_margin_start(12);
     note.set_margin_end(12);
     column.append(&note);
@@ -892,12 +1005,20 @@ mod tests {
         let edit: Edit = Rc::new(|_| {});
         let content = crate::ai_settings::configure(&state, &edit);
         let window = plugin_dialog(&parent, "AI wheel fixture", &content);
-        let body = content.first_child().unwrap();
-        let tabs = body
-            .first_child()
-            .unwrap()
-            .downcast::<gtk4::Notebook>()
-            .unwrap();
+        fn find_notebook(widget: &gtk4::Widget) -> Option<gtk4::Notebook> {
+            if let Some(nb) = widget.downcast_ref::<gtk4::Notebook>() {
+                return Some(nb.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_notebook(&current) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let tabs = find_notebook(&content).expect("AI settings Notebook");
         tabs.set_current_page(Some(4));
         assert!(
             tabs.nth_page(Some(4)).unwrap().is::<gtk4::Box>(),
@@ -980,12 +1101,20 @@ mod tests {
             close.compute_bounds(&window).unwrap().y() + close.height() as f32
                 <= window.height() as f32
         );
-        let body = content.first_child().unwrap();
-        let tabs = body
-            .first_child()
-            .unwrap()
-            .downcast::<gtk4::Notebook>()
-            .unwrap();
+        fn find_notebook(widget: &gtk4::Widget) -> Option<gtk4::Notebook> {
+            if let Some(nb) = widget.downcast_ref::<gtk4::Notebook>() {
+                return Some(nb.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_notebook(&current) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let tabs = find_notebook(&content).expect("AI settings Notebook");
         assert_eq!(tabs.n_pages(), 5);
         for page in 0..5 {
             tabs.set_current_page(Some(page));
@@ -1025,6 +1154,65 @@ mod tests {
         let bounds = add.compute_bounds(&scroll).unwrap();
         assert!(bounds.y() >= 0.0 && bounds.y() + bounds.height() <= scroll.height() as f32 + 1.0);
         assert!(close.is_mapped());
+        window.close();
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately"]
+    fn gtk_quick_plugin_dialog_fills_vertical_space_scales_and_is_non_modal() {
+        gtk4::init().expect("GTK display");
+        crate::tabler_icons::init();
+        let parent = gtk4::Window::new();
+        parent.set_default_size(1280, 900);
+        parent.present();
+        let state = Rc::new(RefCell::new(Settings::default()));
+        let edit: Edit = Rc::new(|_| {});
+        let content = configure_quick(&state, &edit);
+        let window = plugin_dialog_for_scale(&parent, "Quick commands", &content, 150);
+        let pump = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        pump(200);
+        assert!(!window.is_modal());
+        let (mon_w, _) = monitor_work_bounds(Some(&parent));
+        let expected_min_w = ((620 * 150 + 50) / 100).min(mon_w - 64);
+        assert!(
+            window.width() >= expected_min_w - 2,
+            "scaled quick plugin dialog should widen to at least {expected_min_w}, got {}",
+            window.width()
+        );
+        fn find_quick_list_scroll(widget: &gtk4::Widget) -> Option<gtk4::ScrolledWindow> {
+            if let Some(scroll) = widget.downcast_ref::<gtk4::ScrolledWindow>() {
+                if scroll
+                    .child()
+                    .and_then(|c| c.downcast::<gtk4::Viewport>().ok())
+                    .and_then(|v| v.child())
+                    .is_some_and(|c| c.is::<gtk4::ListBox>())
+                    || scroll.child().is_some_and(|c| c.is::<gtk4::ListBox>())
+                {
+                    return Some(scroll.clone());
+                }
+            }
+            let mut child = widget.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_quick_list_scroll(&current) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+        let list_scroll = find_quick_list_scroll(content.upcast_ref()).expect("quick list scroll");
+        assert!(
+            list_scroll.height() > 260,
+            "quick commands list should expand beyond its 220px minimum to fill dialog space, got {}",
+            list_scroll.height()
+        );
         window.close();
         parent.close();
     }

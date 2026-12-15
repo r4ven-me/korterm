@@ -1,6 +1,6 @@
 //! Advanced Paste: a multi-line paste is shown, and can be edited, before it reaches the terminal.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -58,22 +58,8 @@ pub(crate) fn is_active(parent: &gtk4::Window) -> bool {
     })
 }
 
-/// Opens the dialog for `text`. `on_paste` receives the text as it stands in the dialog when
-/// Paste is pressed. Changing an option rebuilds the text from the original, so edits made
-/// before that are replaced; the option labels say so.
-///
-/// The text is shown in the terminal's font: `family` at `points`.
-pub fn open(
-    parent: &gtk4::Window,
-    text: &str,
-    settings: &Settings,
-    family: &str,
-    points: f32,
-    on_paste: Rc<dyn Fn(String)>,
-) {
-    if crate::confirm_overlay::is_active(parent) {
-        return;
-    }
+/// Brings an open Advanced Paste dialog for `parent` to front, returning `true` if found.
+pub(crate) fn present_active(parent: &gtk4::Window) -> bool {
     let existing = OPEN_DIALOGS.with_borrow_mut(|dialogs| {
         dialogs.retain(|(p, d)| p.upgrade().is_some() && d.upgrade().is_some());
         dialogs
@@ -83,26 +69,59 @@ pub fn open(
     });
     if let Some(dialog) = existing {
         dialog.present();
+        true
+    } else {
+        false
+    }
+}
+
+/// Opens the dialog for `text`. `on_paste` receives the text as it stands in the dialog when
+/// Paste is pressed and returns `Ok(())` when delivered or `Err(reason)` to keep the dialog open
+/// with an inline error. Changing an option rebuilds the text from the original, so edits made
+/// before that are replaced; the option labels say so.
+///
+/// The text is shown in the terminal's font: `family` at `points`.
+pub fn open(
+    parent: &gtk4::Window,
+    text: &str,
+    target_detail: Option<&str>,
+    settings: &Settings,
+    family: &str,
+    points: f32,
+    on_paste: Rc<dyn Fn(String) -> Result<(), String>>,
+) {
+    if crate::confirm_overlay::is_active(parent) || crate::modal::has_modal_transient(parent) {
+        return;
+    }
+    if crate::modal::present_command_confirm(parent) {
+        return;
+    }
+    if present_active(parent) {
         return;
     }
 
+    let (default_w, default_h) =
+        crate::plugins::scaled_dialog_size(Some(parent), 720, 460, settings.interface_scale);
     let window = gtk4::Window::builder()
         .title(crate::i18n::text("Advanced Paste", "Расширенная вставка"))
         .transient_for(parent)
         .destroy_with_parent(true)
-        .modal(true)
-        .default_width(560)
-        .default_height(440)
+        .modal(false)
+        .default_width(default_w)
+        .default_height(default_h)
         .build();
     crate::modal::style_window(&window, true);
     OPEN_DIALOGS.with_borrow_mut(|dialogs| {
         dialogs.push((parent.downgrade(), window.downgrade()));
     });
-    type PendingPaste = Rc<RefCell<Option<Rc<dyn Fn(String)>>>>;
+    type PendingPaste = Rc<RefCell<Option<Rc<dyn Fn(String) -> Result<(), String>>>>>;
     let pending_paste: PendingPaste = Rc::new(RefCell::new(Some(on_paste)));
+    let completed = Rc::new(Cell::new(false));
     {
         let pending_paste = Rc::clone(&pending_paste);
+        let completed = Rc::clone(&completed);
         window.connect_close_request(move |win| {
+            completed.set(true);
             pending_paste.borrow_mut().take();
             remove_dialog(win);
             glib::Propagation::Proceed
@@ -110,7 +129,9 @@ pub fn open(
     }
     {
         let pending_paste = Rc::clone(&pending_paste);
+        let completed = Rc::clone(&completed);
         window.connect_destroy(move |win| {
+            completed.set(true);
             pending_paste.borrow_mut().take();
             remove_dialog(win);
         });
@@ -195,6 +216,24 @@ pub fn open(
     ));
     crlf.set_active(settings.paste_crlf_to_lf);
 
+    let error = gtk4::Label::new(None);
+    error.set_xalign(0.0);
+    error.set_wrap(true);
+    error.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    error.set_width_chars(1);
+    error.set_max_width_chars(76);
+    error.add_css_class("error");
+    error.set_visible(false);
+    error.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
+    {
+        let error_weak = error.downgrade();
+        buffer.connect_changed(move |_| {
+            if let Some(label) = error_weak.upgrade() {
+                label.set_label("");
+            }
+        });
+    }
+
     let controls = Controls {
         tabs: tabs.clone(),
         spaces: spaces.clone(),
@@ -205,7 +244,11 @@ pub fn open(
     let show = {
         let buffer = buffer.clone();
         let controls = controls.clone();
+        let error_weak = error.downgrade();
         Rc::new(move || {
+            if let Some(label) = error_weak.upgrade() {
+                label.set_label("");
+            }
             buffer.set_text(&paste::prepare(&original, controls.options()));
         })
     };
@@ -232,17 +275,36 @@ pub fn open(
         cancel.connect_clicked(move |_| window.close());
     }
     // Shared by the Paste button and Ctrl+Enter.
+    let submitting = Rc::new(Cell::new(false));
     let commit = {
         let window = window.clone();
         let pending_paste = Rc::clone(&pending_paste);
+        let completed = Rc::clone(&completed);
+        let submitting = Rc::clone(&submitting);
+        let error = error.clone();
         Rc::new(move || {
-            let Some(on_paste) = pending_paste.borrow_mut().take() else {
+            if completed.get() || submitting.replace(true) {
+                return;
+            }
+            let Some(on_paste) = pending_paste.borrow().clone() else {
+                submitting.set(false);
                 return;
             };
             let (start, end) = buffer.bounds();
             let text = buffer.text(&start, &end, false);
-            window.close();
-            on_paste(text.to_string());
+            let result = on_paste(text.to_string());
+            submitting.set(false);
+            match result {
+                Ok(()) => {
+                    completed.set(true);
+                    pending_paste.borrow_mut().take();
+                    remove_dialog(&window);
+                    window.close();
+                }
+                Err(msg) => {
+                    error.set_label(&msg);
+                }
+            }
         })
     };
     paste_button.connect_clicked({
@@ -275,8 +337,20 @@ pub fn open(
     content.set_margin_end(12);
     content.set_hexpand(true);
     content.set_vexpand(true);
+    if let Some(detail) = target_detail.filter(|d| !d.is_empty()) {
+        let subtitle = gtk4::Label::new(Some(detail));
+        subtitle.set_xalign(0.0);
+        subtitle.set_direction(gtk4::TextDirection::Ltr);
+        subtitle.set_wrap(true);
+        subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        subtitle.set_width_chars(1);
+        subtitle.set_max_width_chars(76);
+        subtitle.add_css_class("korterm-modal-detail");
+        content.append(&subtitle);
+    }
     content.append(&code_frame);
     content.append(&options);
+    content.append(&error);
     content.append(&buttons);
     window.set_child(Some(&crate::modal::wrap_body(&content)));
 
@@ -359,19 +433,37 @@ mod tests {
         let parent = gtk4::Window::new();
         parent.present();
         let pasted: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let reject_first = Rc::new(Cell::new(true));
         let settings = Settings::default();
 
-        open(&parent, "a\r\nb\r\n", &settings, "Monospace\n", 12.0, {
-            let pasted = Rc::clone(&pasted);
-            Rc::new(move |text| *pasted.borrow_mut() = Some(text))
-        });
+        open(
+            &parent,
+            "a\r\nb\r\n",
+            Some("Target: tab 1 · pane 1 · session 1"),
+            &settings,
+            "Monospace\n",
+            12.0,
+            {
+                let pasted = Rc::clone(&pasted);
+                let reject_first = Rc::clone(&reject_first);
+                Rc::new(move |text| {
+                    if reject_first.replace(false) {
+                        Err("Switch back to the bound tab".into())
+                    } else {
+                        *pasted.borrow_mut() = Some(text);
+                        Ok(())
+                    }
+                })
+            },
+        );
         open(
             &parent,
             "second\r\ntext\r\n",
+            None,
             &settings,
             "Monospace",
             12.0,
-            Rc::new(|_| {}),
+            Rc::new(|_| Ok(())),
         );
 
         let dialogs: Vec<gtk4::Window> = gtk4::Window::list_toplevels()
@@ -385,6 +477,7 @@ mod tests {
             "opening Advanced Paste twice for the same parent must not stack dialogs"
         );
         let dialog = &dialogs[0];
+        assert!(!dialog.is_modal(), "Advanced Paste must be non-modal");
 
         fn walk(widget: &gtk4::Widget, f: &mut impl FnMut(&gtk4::Widget)) {
             f(widget);
@@ -395,11 +488,18 @@ mod tests {
             }
         }
         let mut has_frame = false;
+        let mut has_detail = false;
         let mut text_view: Option<gtk4::TextView> = None;
         let mut paste_btn: Option<gtk4::Button> = None;
+        let mut error_label: Option<gtk4::Label> = None;
         walk(dialog.upcast_ref(), &mut |w| {
             if w.has_css_class("korterm-code-frame") {
                 has_frame = true;
+            }
+            if w.has_css_class("korterm-modal-detail") {
+                if let Some(label) = w.downcast_ref::<gtk4::Label>() {
+                    has_detail = label.text() == "Target: tab 1 · pane 1 · session 1";
+                }
             }
             if w.has_css_class("korterm-code-text") {
                 text_view = w.clone().downcast::<gtk4::TextView>().ok();
@@ -407,15 +507,28 @@ mod tests {
             if w.has_css_class("suggested-action") {
                 paste_btn = w.clone().downcast::<gtk4::Button>().ok();
             }
+            if w.has_css_class("error") {
+                error_label = w.clone().downcast::<gtk4::Label>().ok();
+            }
         });
         assert!(has_frame);
+        assert!(has_detail, "Advanced Paste must show trusted target detail");
         let view = text_view.expect("TextView");
         let buf = view.buffer();
         let (start, end) = buf.bounds();
         assert_eq!(buf.text(&start, &end, false), "a\nb\n");
         assert!(is_active(&parent));
 
-        paste_btn.expect("Paste button").emit_clicked();
+        let paste_btn = paste_btn.expect("Paste button");
+        let error_label = error_label.expect("error label");
+        paste_btn.emit_clicked();
+        while glib::MainContext::default().iteration(false) {}
+        assert!(dialog.is_visible(), "rejected paste must keep dialog open");
+        assert!(pasted.borrow().is_none());
+        assert_eq!(error_label.label(), "Switch back to the bound tab");
+        assert!(is_active(&parent));
+
+        paste_btn.emit_clicked();
         while glib::MainContext::default().iteration(false) {}
         assert_eq!(*pasted.borrow(), Some("a\nb\n".to_string()));
         assert!(!is_active(&parent));

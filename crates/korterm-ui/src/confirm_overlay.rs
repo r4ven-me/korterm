@@ -145,6 +145,16 @@ const STYLE: &str = r#"
 .confirm-code-scroll scrollbar slider:hover {
     background-color: #556076;
 }
+.confirm-code-scroll > junction,
+.confirm-code-scroll > junction:backdrop,
+.confirm-code-scroll junction,
+.confirm-code-scroll junction:backdrop {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-image: none;
+    box-shadow: none;
+}
 .confirm-wrap-toggle {
     color: #fbfdf5;
     font-size: 0.9em;
@@ -1038,21 +1048,7 @@ fn present_fallback_window(
 }
 
 fn sanitize_target_pill(target: &str) -> String {
-    target
-        .lines()
-        .next()
-        .unwrap_or(target)
-        .chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    *ch,
-                    '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
+    crate::sanitize_target_label(target)
 }
 
 fn build_card(

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Extended live shell syntax highlighting in command editors up to 128 KiB (highlighting the prefix beyond that limit and debouncing edits on huge buffers).
+- Scaled Preferences, plugin settings, quick-command editor, confirmation, and Advanced Paste dialogs with effective zoom/DPI and content minimum width; expanded the quick-commands list in plugin settings to fill available height; and hid the bottom-right scrollbar junction square in code editors.
+- Made the quick-command editor, plugin settings, command confirmation, and Advanced Paste dialogs non-modal so terminal selection and copying remain usable while editing, kept CSD shadows stable across focus changes to prevent unexpected resizing, and preserved fail-closed session binding with inline target-mismatch messages.
+
 ## 0.9.5
 
 - Added keyboard shortcuts to focus tabs (`Alt+1`–`Alt+9`), sessions (`Ctrl+Alt+1`–`Ctrl+Alt+9`), and adjacent panes (`Ctrl+Alt+Arrow`), customizable in Preferences → Shortcuts.

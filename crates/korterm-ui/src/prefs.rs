@@ -135,6 +135,22 @@ fn schedule_rebuild(rebuild: &Rc<dyn Fn()>) {
     glib::idle_add_local_once(move || rebuild());
 }
 
+fn preferences_dialog_size(
+    parent: Option<&gtk4::Window>,
+    column: &impl IsA<gtk4::Widget>,
+    notebook: &gtk4::Notebook,
+    scale: u32,
+) -> (i32, i32) {
+    let (base_w, base_h) = crate::plugins::scaled_dialog_size(parent, 620, 620, scale);
+    notebook.set_scrollable(false);
+    let (column_min_w, _, _, _) = column.measure(gtk4::Orientation::Horizontal, -1);
+    notebook.set_scrollable(true);
+    let (mon_w, mon_h) = crate::plugins::monitor_work_bounds(parent);
+    let max_w = (mon_w - 64).max(320);
+    let max_h = (mon_h - 96).max(320);
+    (base_w.max(column_min_w + 16).min(max_w), base_h.min(max_h))
+}
+
 /// Opens the preferences window for `ui`.
 pub fn open(ui: &Ui) {
     if let Some(existing) = ui
@@ -164,6 +180,7 @@ pub fn open(ui: &Ui) {
             // Another preferences window or a plugin may have changed runtime settings.
             let current = ui.terminal.borrow().settings.clone();
             let previous_language = current.language;
+            let previous_scale = current.interface_scale;
             let active = ui.active_profile.borrow().clone();
             match apply_preference_change(
                 &state,
@@ -188,6 +205,44 @@ pub fn open(ui: &Ui) {
             ) {
                 Ok(()) => {
                     failed.set(false);
+                    let new_scale = state.borrow().interface_scale;
+                    if new_scale != previous_scale {
+                        let ui_weak = ui.this.clone();
+                        glib::idle_add_local_once(move || {
+                            let Some(ui) = ui_weak.upgrade() else {
+                                return;
+                            };
+                            let Some(win) = ui
+                                .prefs_window
+                                .borrow()
+                                .as_ref()
+                                .and_then(glib::WeakRef::upgrade)
+                            else {
+                                return;
+                            };
+                            let Some(column) = win.child().and_then(|body| body.first_child())
+                            else {
+                                return;
+                            };
+                            let Some(notebook) =
+                                column.first_child().and_downcast::<gtk4::Notebook>()
+                            else {
+                                return;
+                            };
+                            let parent_win = win.transient_for();
+                            let (want_w, want_h) = preferences_dialog_size(
+                                parent_win.as_ref(),
+                                &column,
+                                &notebook,
+                                new_scale,
+                            );
+                            let cur_w = win.width();
+                            let cur_h = win.height();
+                            if want_w > cur_w || want_h > cur_h {
+                                win.set_default_size(cur_w.max(want_w), cur_h.max(want_h));
+                            }
+                        });
+                    }
                     status.set_label(if state.borrow().language != previous_language {
                         text(
                             "Saved; language changes after restart",
@@ -302,31 +357,8 @@ pub fn open(ui: &Ui) {
 
     let body = crate::modal::wrap_body(&column);
     let scale = state.borrow().interface_scale;
-    let (default_width, default_height) = ui
-        .window
-        .surface()
-        .and_then(|surface| {
-            gtk4::prelude::WidgetExt::display(&ui.window).monitor_at_surface(&surface)
-        })
-        .map(|monitor| {
-            let geometry = monitor.geometry();
-            crate::plugins::dialog_size_for_scale(
-                geometry.width(),
-                geometry.height(),
-                620,
-                620,
-                scale,
-            )
-        })
-        .unwrap_or_else(|| {
-            crate::plugins::dialog_size_for_scale(
-                ui.window.width().max(684),
-                ui.window.height().max(716),
-                620,
-                620,
-                scale,
-            )
-        });
+    let (default_width, default_height) =
+        preferences_dialog_size(Some(ui.window.upcast_ref()), &column, &notebook, scale);
     let window = gtk4::Window::builder()
         .title(text("KorTerm preferences", "Настройки KorTerm"))
         .transient_for(&ui.window)
@@ -1870,7 +1902,8 @@ fn shortcuts_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
     )));
     hint.set_xalign(0.0);
     hint.set_wrap(true);
-    hint.set_width_chars(40);
+    hint.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    hint.set_width_chars(1);
     hint.set_max_width_chars(60);
     hint.set_margin_top(8);
     hint.set_margin_start(12);
@@ -2801,5 +2834,92 @@ mod tests {
         );
 
         window.destroy();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_preferences_layout_fits_zoomed_tabs_and_scales_without_horizontal_scroll() {
+        gtk4::init().expect("GTK display");
+        let parent = gtk4::Window::new();
+        parent.set_default_size(1280, 900);
+        parent.present();
+        let mut settings = Settings::default();
+        settings.interface_scale = 150;
+        let state = Rc::new(RefCell::new(settings));
+        let edit: Edit = Rc::new(|_| {});
+
+        let notebook = gtk4::Notebook::new();
+        notebook.append_page(
+            &scrolled_page(&system_page(&state, &edit)),
+            Some(&gtk4::Label::new(Some(text("System", "Система")))),
+        );
+        notebook.append_page(
+            &scrolled_page(&behaviour_page(&state.borrow(), &edit)),
+            Some(&gtk4::Label::new(Some(text("Behavior", "Поведение")))),
+        );
+        notebook.append_page(
+            &scrolled_page(&crate::plugins::page(&state, &edit)),
+            Some(&gtk4::Label::new(Some(text("Plugins", "Плагины")))),
+        );
+        notebook.append_page(
+            &scrolled_page(&shortcuts_page(&state, &edit)),
+            Some(&gtk4::Label::new(Some(text(
+                "Shortcuts",
+                "Сочетания клавиш",
+            )))),
+        );
+        let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        footer.append(&close_button());
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        column.set_margin_top(12);
+        column.set_margin_bottom(12);
+        column.set_margin_start(12);
+        column.set_margin_end(12);
+        column.set_hexpand(true);
+        column.set_vexpand(true);
+        notebook.set_hexpand(true);
+        notebook.set_vexpand(true);
+        column.append(&notebook);
+        column.append(&footer);
+
+        let (default_w, default_h) =
+            preferences_dialog_size(Some(&parent), &column, &notebook, 150);
+        notebook.set_scrollable(false);
+        let (column_min_w, _, _, _) = column.measure(gtk4::Orientation::Horizontal, -1);
+        notebook.set_scrollable(true);
+        let (mon_w, _) = crate::plugins::monitor_work_bounds(Some(&parent));
+
+        let body = crate::modal::wrap_body(&column);
+        let window = gtk4::Window::builder()
+            .transient_for(&parent)
+            .default_width(default_w)
+            .default_height(default_h)
+            .resizable(true)
+            .child(&body)
+            .build();
+        crate::modal::style_window(&window, true);
+        window.present();
+
+        let pump = |millis| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        pump(200);
+        let expected_min = ((620 * 150 + 50) / 100).min((mon_w - 64).max(320));
+        assert!(
+            window.width() >= expected_min - 2,
+            "zoomed preferences should expand to >= {expected_min}, got {}",
+            window.width()
+        );
+        assert!(
+            window.width() >= column_min_w,
+            "preferences width {} should fit column_min_w {column_min_w}",
+            window.width()
+        );
+        window.destroy();
+        parent.close();
     }
 }

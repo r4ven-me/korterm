@@ -4928,6 +4928,20 @@ fn present_transfer_confirmation(
     target: &str,
     done: impl FnOnce(bool) + 'static,
 ) {
+    if let Some(window) = parent {
+        if crate::confirm_overlay::is_active(window) {
+            window.present();
+            done(false);
+            return;
+        }
+        if crate::modal::present_command_confirm(window)
+            || crate::paste_dialog::present_active(window)
+            || crate::modal::present_modal_transient(window)
+        {
+            done(false);
+            return;
+        }
+    }
     crate::confirm_overlay::present(parent, command, target, done);
 }
 

@@ -93,6 +93,22 @@ pub(crate) fn interface_scale_percent() -> u32 {
     INTERFACE_SCALE_PERCENT.with(std::cell::Cell::get)
 }
 
+fn dpi_scale_percent(dpi: i32) -> u32 {
+    if dpi <= 0 {
+        return 100;
+    }
+    ((i64::from(dpi) * 100 + 96 * 512) / (96 * 1024)).clamp(100, 400) as u32
+}
+
+/// Effective UI scale percent, honoring both KorTerm's `interface-scale` setting and any larger
+/// desktop GTK font DPI scaling (`gtk-xft-dpi`).
+pub(crate) fn effective_interface_scale_percent(configured_scale: u32) -> u32 {
+    let dpi_scale = gtk4::Settings::default()
+        .map(|settings| dpi_scale_percent(settings.gtk_xft_dpi()))
+        .unwrap_or(100);
+    configured_scale.max(dpi_scale).max(100)
+}
+
 fn interface_dpi(baseline: i32, percent: u32) -> i32 {
     let base = if baseline > 0 { baseline } else { 96 * 1024 };
     ((i64::from(base) * i64::from(percent)) / 100).clamp(1, MAX_GTK_DPI) as i32
@@ -1783,6 +1799,12 @@ profiles:
         assert_eq!(Settings::default().interface_scale, 100);
         assert_eq!(interface_dpi(600 * 1024, 200), 1024 * 1024);
         assert_eq!(interface_dpi(-1, 150), 144 * 1024);
+        assert_eq!(dpi_scale_percent(-1), 100);
+        assert_eq!(dpi_scale_percent(0), 100);
+        assert_eq!(dpi_scale_percent(96 * 1024), 100);
+        assert_eq!(dpi_scale_percent(120 * 1024), 125);
+        assert_eq!(dpi_scale_percent(144 * 1024), 150);
+        assert_eq!(dpi_scale_percent(192 * 1024), 200);
         assert!(!serde_yaml_ng::to_string(&Settings::default())
             .unwrap()
             .contains("interface-scale"));

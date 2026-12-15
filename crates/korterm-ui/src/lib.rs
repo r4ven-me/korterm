@@ -595,8 +595,8 @@ impl Terminal {
     }
 
     /// Resolves `bound` only if the same workspace, visible tab, pane, and live session identity
-    /// are still active.
-    fn resolve_bound_paste(&self, bound: BoundPasteTarget) -> Option<&Pane> {
+    /// are still active, returning `(tab_index, tab, pane)`.
+    fn resolve_bound_target(&self, bound: BoundPasteTarget) -> Option<(usize, &Tab, &Pane)> {
         if self.current_id() != bound.workspace {
             return None;
         }
@@ -609,7 +609,7 @@ impl Terminal {
             return (pane.exited.is_none()
                 && !pane.session.is_replay()
                 && pane.session.identity() == bound.identity)
-                .then_some(pane);
+                .then_some((self.active, tab, pane));
         }
         for group in self.arrangement.leaves() {
             let Some((tabs, active)) = self.tabs_of(group) else {
@@ -625,9 +625,35 @@ impl Terminal {
             return (pane.exited.is_none()
                 && !pane.session.is_replay()
                 && pane.session.identity() == bound.identity)
-                .then_some(pane);
+                .then_some((active, tab, pane));
         }
         None
+    }
+
+    /// Resolves `bound` only if the same workspace, visible tab, pane, and live session identity
+    /// are still active.
+    fn resolve_bound_paste(&self, bound: BoundPasteTarget) -> Option<&Pane> {
+        self.resolve_bound_target(bound).map(|(_, _, pane)| pane)
+    }
+
+    /// Returns `true` when any live (non-exited, non-replay) pane across tabs, split groups, or
+    /// workspaces still holds `identity`.
+    fn has_live_session(&self, identity: u64) -> bool {
+        let in_tabs = |tabs: &[Tab]| {
+            tabs.iter().any(|tab| {
+                tab.panes.iter().any(|pane| {
+                    pane.exited.is_none()
+                        && !pane.session.is_replay()
+                        && pane.session.identity() == identity
+                })
+            })
+        };
+        in_tabs(&self.tabs)
+            || self.groups.iter().any(|group| in_tabs(&group.tabs))
+            || self
+                .workspaces
+                .iter()
+                .any(|ws| in_tabs(&ws.tabs) || ws.groups.iter().any(|group| in_tabs(&group.tabs)))
     }
 
     /// Real tab index at visual top-row slot `slot` in group `group`, resolving tab stacks to
@@ -2716,12 +2742,27 @@ impl Ui {
 
     /// Returns `true` when another confirmation dialog or overlay already guards this window.
     fn confirmation_active(&self) -> bool {
+        let parent = self.window.upcast_ref();
         confirm_overlay::is_active(&self.window)
-            || paste_dialog::is_active(self.window.upcast_ref())
+            || paste_dialog::is_active(parent)
+            || modal::is_command_confirm_active(parent)
+            || modal::has_modal_transient(parent)
             || self.exit_prompt_open.get()
     }
 
+    fn present_active_confirmation(&self) {
+        let parent = self.window.upcast_ref();
+        if confirm_overlay::is_active(&self.window) {
+            self.window.present();
+            return;
+        }
+        if !paste_dialog::present_active(parent) && !modal::present_command_confirm(parent) {
+            let _ = modal::present_modal_transient(parent);
+        }
+    }
+
     /// Asks a question with an editable shell command block, Cancel and `accept` buttons.
+    /// Returning `Err(reason)` from `on_accept` keeps the dialog open with an inline error.
     fn ask_command(
         &self,
         text: &str,
@@ -2729,18 +2770,20 @@ impl Ui {
         command: &str,
         accept: &str,
         require_non_empty: bool,
-        on_accept: impl FnOnce(&Ui, String) + 'static,
+        mut on_accept: impl FnMut(&Ui, String) -> Result<(), String> + 'static,
     ) {
         if self.confirmation_active() {
+            self.present_active_confirmation();
             return;
         }
         self.exit_prompt_open.set(true);
-        let ui = self.this.clone();
+        let ui_accept = self.this.clone();
+        let ui_closed = self.this.clone();
         let (family, points) = {
             let t = self.terminal.borrow();
             (t.font.family.clone(), focused_points(&t))
         };
-        modal::confirm_command(
+        modal::confirm_command_checked(
             modal::CommandConfirm {
                 parent: Some(self.window.upcast_ref()),
                 title: text,
@@ -2753,11 +2796,18 @@ impl Ui {
                 require_non_empty,
             },
             move |edited| {
-                if let Some(ui) = ui.upgrade() {
+                let Some(ui) = ui_accept.upgrade() else {
+                    return Err(i18n::text(
+                        "The terminal window is no longer available.",
+                        "Окно терминала больше недоступно.",
+                    )
+                    .to_string());
+                };
+                on_accept(&ui, edited)
+            },
+            move || {
+                if let Some(ui) = ui_closed.upgrade() {
                     ui.exit_prompt_open.set(false);
-                    if let Some(edited) = edited {
-                        on_accept(&ui, edited);
-                    }
                 }
             },
         );
@@ -2766,6 +2816,7 @@ impl Ui {
     /// Asks a question with Cancel and `accept` buttons, and runs `on_accept` on accept.
     fn ask(&self, text: &str, detail: &str, accept: &str, on_accept: Rc<dyn Fn(&Ui)>) {
         if self.confirmation_active() {
+            self.present_active_confirmation();
             return;
         }
         self.exit_prompt_open.set(true);
@@ -3836,15 +3887,15 @@ impl Ui {
 
     /// Sends a quick command to the focused pane, after asking when `command.confirm` is enabled.
     fn send_quick(&self, command: &korterm_quick::Command, how: korterm_quick::Send) {
-        let (expected_identity, target_detail) = {
+        let (bound, target_detail) = {
             let t = self.terminal.borrow();
-            let Some(pane) = t.live_pane(None) else {
+            let Some(bound) = t.bind_paste_target(None) else {
                 return;
             };
-            (
-                pane.session.identity(),
-                format_quick_target_detail(&t, pane),
-            )
+            let Some(detail) = format_bound_target_detail(&t, bound) else {
+                return;
+            };
+            (bound, detail)
         };
         let run = command.runs_as(how);
         if command.confirm {
@@ -3871,27 +3922,34 @@ impl Ui {
                 &command.text,
                 action_label,
                 true,
-                move |ui: &Ui, edited: String| {
-                    ui.write_quick_to_identity(expected_identity, &edited, run);
-                },
+                move |ui: &Ui, edited: String| ui.try_write_quick_to_bound(bound, &edited, run),
             );
-        } else {
-            self.write_quick_to_identity(expected_identity, &command.text, run);
+        } else if let Err(detail) = self.try_write_quick_to_bound(bound, &command.text, run) {
+            modal::alert(
+                Some(self.window.upcast_ref()),
+                i18n::text(
+                    "Target terminal changed or closed",
+                    "Целевой терминал изменился или закрылся",
+                ),
+                &detail,
+            );
         }
     }
 
-    /// Types `text` into the focused pane if it is still the live session `expected_identity`,
-    /// with Enter after it when `run`.
-    fn write_quick_to_identity(&self, expected_identity: u64, text: &str, run: bool) {
+    /// Types `text` into the bound live pane if it is still active and matches `bound`, with Enter
+    /// after it when `run`. Returns `Err(reason)` without writing when the target moved or closed.
+    fn try_write_quick_to_bound(
+        &self,
+        bound: BoundPasteTarget,
+        text: &str,
+        run: bool,
+    ) -> Result<(), String> {
         if text.trim_end_matches(['\r', '\n']).is_empty() {
-            return;
+            return Ok(());
         }
-        let sent = {
+        let outcome = {
             let t = self.terminal.borrow();
-            match t
-                .live_pane(None)
-                .filter(|pane| pane.session.identity() == expected_identity)
-            {
+            match t.resolve_bound_paste(bound) {
                 Some(pane) => {
                     let bracketed = pane
                         .session
@@ -3900,27 +3958,16 @@ impl Ui {
                         pane.session.scroll(Scroll::Bottom);
                     }
                     pane.session.write(input::quick_bytes(text, bracketed, run));
-                    true
+                    Ok(())
                 }
-                None => false,
+                None => Err(target_mismatch_message(&t, bound.identity)),
             }
         };
-        if !sent {
-            modal::alert(
-                Some(self.window.upcast_ref()),
-                i18n::text(
-                    "Target terminal changed or closed",
-                    "Целевой терминал изменился или закрылся",
-                ),
-                i18n::text(
-                    "Nothing was sent because the focused session is no longer the one you confirmed.",
-                    "Ничего не отправлено: активный сеанс больше не соответствует подтверждённому.",
-                ),
-            );
-            return;
+        if outcome.is_ok() {
+            self.area.queue_render();
+            self.area.grab_focus();
         }
-        self.area.queue_render();
-        self.area.grab_focus();
+        outcome
     }
 
     /// Applies a changed settings value to the running window and remembers it. Returns the
@@ -5922,8 +5969,8 @@ fn set_font_points_for_pane(
     area.queue_render();
 }
 
-fn sanitize_target_label(raw: &str) -> String {
-    raw.lines()
+pub(crate) fn sanitize_target_label(raw: &str) -> String {
+    raw.split(['\n', '\r', '\u{2028}', '\u{2029}'])
         .next()
         .unwrap_or(raw)
         .chars()
@@ -5931,7 +5978,11 @@ fn sanitize_target_label(raw: &str) -> String {
             !ch.is_control()
                 && !matches!(
                     *ch,
-                    '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    '\u{061c}'
+                        | '\u{200b}'..='\u{200f}'
+                        | '\u{2028}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
                 )
         })
         .collect::<String>()
@@ -5939,12 +5990,9 @@ fn sanitize_target_label(raw: &str) -> String {
         .to_string()
 }
 
-/// Builds a confirmation target description solely from KorTerm-owned metadata (never OSC titles).
-fn format_quick_target_detail(t: &Terminal, pane: &Pane) -> String {
-    let tab_num = t.active + 1;
+fn format_target_metadata(tab_num: usize, pane: &Pane, tab: &Tab) -> String {
     let pane_num = pane.id + 1;
     let session_id = pane.session.identity();
-    let tab = &t.tabs[t.active];
     let label = tab
         .custom_title
         .as_deref()
@@ -5970,6 +6018,34 @@ fn format_quick_target_detail(t: &Terminal, pane: &Pane) -> String {
     }
 }
 
+/// Builds a confirmation target description solely from KorTerm-owned metadata (never OSC titles).
+#[cfg(test)]
+fn format_quick_target_detail(t: &Terminal, pane: &Pane) -> String {
+    format_target_metadata(t.active + 1, pane, &t.tabs[t.active])
+}
+
+/// Builds a confirmation target description for a bound live target using KorTerm-owned metadata.
+fn format_bound_target_detail(t: &Terminal, bound: BoundPasteTarget) -> Option<String> {
+    t.resolve_bound_target(bound)
+        .map(|(tab_index, tab, pane)| format_target_metadata(tab_index + 1, pane, tab))
+}
+
+fn target_mismatch_message(t: &Terminal, identity: u64) -> String {
+    if t.has_live_session(identity) {
+        i18n::text(
+            "Switch back to the confirmed terminal tab and pane to send, or cancel.",
+            "Вернитесь на подтверждённую вкладку и панель терминала для отправки или отмените действие.",
+        )
+        .to_string()
+    } else {
+        i18n::text(
+            "The target terminal session has closed. Copy any edits you need and cancel.",
+            "Целевой сеанс терминала закрылся. При необходимости скопируйте текст и отмените действие.",
+        )
+        .to_string()
+    }
+}
+
 fn copy_selection_from_key(area: &gtk4::GLArea, t: &Terminal) {
     pointer::copy_selection(area, t, false);
 }
@@ -5978,7 +6054,14 @@ fn paste(area: &gtk4::GLArea, terminal: Shared) {
     let Some(bound) = terminal.borrow().bind_paste_target(None) else {
         return;
     };
-    read_into_terminal(area.clipboard(), None, terminal, area_window(area), bound);
+    read_into_terminal(
+        area.clipboard(),
+        None,
+        terminal,
+        area_window(area),
+        area.downgrade(),
+        bound,
+    );
 }
 
 /// The window the area is in, which parents the Advanced Paste dialog.
@@ -6003,6 +6086,7 @@ pub(crate) fn paste_primary(area: &gtk4::GLArea, terminal: Shared, x: f64, y: f6
         Some(area.clipboard()),
         terminal,
         area_window(area),
+        area.downgrade(),
         bound,
     );
 }
@@ -6012,32 +6096,25 @@ fn read_into_terminal(
     fallback: Option<gdk::Clipboard>,
     terminal: Shared,
     parent: Option<gtk4::Window>,
+    area: glib::WeakRef<gtk4::GLArea>,
     bound: BoundPasteTarget,
 ) {
     clipboard.read_text_async(None::<&gio::Cancellable>, move |result| match result {
         Ok(Some(text)) if !text.is_empty() => {
-            deliver_paste(&terminal, parent, text.to_string(), bound);
+            deliver_paste(&terminal, parent, area, text.to_string(), bound);
         }
         _ => {
             if let Some(fallback) = fallback {
-                read_into_terminal(fallback, None, terminal, parent, bound);
+                read_into_terminal(fallback, None, terminal, parent, area, bound);
             }
         }
     });
 }
 
 fn has_other_modal_for(parent: &gtk4::Window) -> bool {
-    if confirm_overlay::is_active(parent) {
-        return true;
-    }
-    if paste_dialog::is_active(parent) {
-        return false;
-    }
-    gtk4::Window::list_toplevels().into_iter().any(|w| {
-        w.downcast::<gtk4::Window>().is_ok_and(|win| {
-            win.is_visible() && win.is_modal() && win.transient_for().as_ref() == Some(parent)
-        })
-    })
+    confirm_overlay::is_active(parent)
+        || modal::is_command_confirm_active(parent)
+        || modal::has_modal_transient(parent)
 }
 
 /// Pastes `text`. With `paste-confirm` on, multi-line text is first shown in the Advanced Paste
@@ -6045,10 +6122,11 @@ fn has_other_modal_for(parent: &gtk4::Window) -> bool {
 fn deliver_paste(
     terminal: &Shared,
     parent: Option<gtk4::Window>,
+    area: glib::WeakRef<gtk4::GLArea>,
     text: String,
     bound: BoundPasteTarget,
 ) {
-    let (confirm, settings, family, points) = {
+    let (confirm, settings, family, points, target_detail) = {
         let t = terminal.borrow();
         let Some(pane) = t.resolve_bound_paste(bound) else {
             return;
@@ -6058,38 +6136,60 @@ fn deliver_paste(
             t.settings.clone(),
             t.font.family.clone(),
             pane.points,
+            format_bound_target_detail(&t, bound),
         )
     };
     let multiline = text.contains(['\n', '\r']);
-    match parent {
-        Some(parent) if confirm && multiline => {
-            if has_other_modal_for(&parent) {
-                return;
-            }
-            let shared = Rc::clone(terminal);
-            paste_dialog::open(
-                &parent,
-                &text,
-                &settings,
-                &family,
-                points,
-                Rc::new(move |edited| {
-                    write_paste_to_bound(&shared.borrow(), &edited, bound);
-                }),
-            );
+    if confirm && multiline {
+        let Some(parent) = parent else {
+            // Fail closed: never send unconfirmed multi-line paste when no parent window can host
+            // the required Advanced Paste confirmation dialog.
+            return;
+        };
+        if modal::present_command_confirm(&parent) {
+            return;
         }
-        _ => write_paste_to_bound(&terminal.borrow(), &text, bound),
+        if has_other_modal_for(&parent) {
+            return;
+        }
+        let shared = Rc::clone(terminal);
+        paste_dialog::open(
+            &parent,
+            &text,
+            target_detail.as_deref(),
+            &settings,
+            &family,
+            points,
+            Rc::new(move |edited| {
+                let outcome = try_write_paste_to_bound(&shared.borrow(), &edited, bound);
+                if outcome.is_ok() {
+                    if let Some(area) = area.upgrade() {
+                        area.queue_render();
+                        area.grab_focus();
+                    }
+                }
+                outcome
+            }),
+        );
+    } else if try_write_paste_to_bound(&terminal.borrow(), &text, bound).is_ok() {
+        if let Some(area) = area.upgrade() {
+            area.queue_render();
+        }
     }
 }
 
 /// Writes `text` to the confirmed live `bound` target, refusing if the workspace, visible tab,
 /// pane, or session identity changed, exited, or closed.
-fn write_paste_to_bound(t: &Terminal, text: &str, bound: BoundPasteTarget) {
+fn try_write_paste_to_bound(
+    t: &Terminal,
+    text: &str,
+    bound: BoundPasteTarget,
+) -> Result<(), String> {
     if text.is_empty() {
-        return;
+        return Ok(());
     }
     let Some(pane) = t.resolve_bound_paste(bound) else {
-        return;
+        return Err(target_mismatch_message(t, bound.identity));
     };
     let session = &pane.session;
     let bracketed = session.with_term(|term| term.mode().contains(TermMode::BRACKETED_PASTE));
@@ -6098,6 +6198,7 @@ fn write_paste_to_bound(t: &Terminal, text: &str, bound: BoundPasteTarget) {
         session.scroll(Scroll::Bottom);
     }
     session.write(input::paste_bytes(text, bracketed));
+    Ok(())
 }
 
 /// Builds the frame from the VT state and draws it into a `viewport` of device pixels.
@@ -7065,6 +7166,79 @@ mod tests {
         assert!(!detail.contains("next-line"));
         assert!(detail.contains("prod-db"));
         assert!(detail.contains(&terminal.focused_pane().session.identity().to_string()));
+    }
+
+    #[test]
+    fn bound_delivery_distinguishes_switched_target_from_closed_session_and_keeps_metadata_safe() {
+        let mut terminal = headless_terminal();
+        terminal.tabs[0].title = "FAKE_OSC_TITLE\n\u{202e}evil".into();
+        terminal.tabs[0].custom_title =
+            Some("prod\u{061c}-\u{200b}\u{feff}host\u{2028}injected".into());
+        let focused = terminal.bind_paste_target(None).expect("focused pane");
+        assert!(terminal.has_live_session(focused.identity));
+        let detail = format_bound_target_detail(&terminal, focused).expect("target detail");
+        assert!(detail.contains("prod-host"));
+        assert!(!detail.contains("injected"));
+        assert!(!detail.contains("FAKE_OSC_TITLE"));
+
+        // Fail closed when multi-line paste confirmation is enabled but no parent window exists.
+        terminal.settings.paste_confirm = true;
+        let gen_before = terminal.tabs[0].panes[0].session.input_generation();
+        let shared = Rc::new(RefCell::new(terminal));
+        let area_weak = glib::WeakRef::new();
+        deliver_paste(
+            &shared,
+            None,
+            area_weak,
+            "echo line1\necho line2".into(),
+            focused,
+        );
+        assert_eq!(
+            shared.borrow().tabs[0].panes[0].session.input_generation(),
+            gen_before
+        );
+        let mut terminal = Rc::try_unwrap(shared).ok().expect("unique").into_inner();
+
+        // Switching to another tab keeps the session live, so failure instructs to switch back.
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        terminal.active = 1;
+        assert!(terminal.has_live_session(focused.identity));
+        let err = try_write_paste_to_bound(&terminal, "echo ok", focused).unwrap_err();
+        assert_eq!(err, target_mismatch_message(&terminal, focused.identity));
+
+        // Moving into another workspace still sees the live session in workspace storage.
+        terminal.switch_workspace(3);
+        assert!(terminal.has_live_session(focused.identity));
+        let err_ws = try_write_paste_to_bound(&terminal, "echo ok", focused).unwrap_err();
+        assert_eq!(err_ws, err);
+
+        // Exiting the bound session in the background workspace causes `has_live_session` to return false.
+        terminal.switch_workspace(0);
+        terminal.tabs[0].panes[0].exited = Some(0);
+        assert!(!terminal.has_live_session(focused.identity));
+        let closed_err = try_write_paste_to_bound(&terminal, "echo ok", focused).unwrap_err();
+        assert_ne!(closed_err, err);
+
+        // Pointer-targeted split group metadata resolves cleanly without exposing OSC titles.
+        terminal.groups[1].tabs[0].title = "SPOOF_GROUP_OSC".into();
+        terminal.groups[1].tabs[0].ssh_alias = Some("db-eu".into());
+        terminal.arrangement = layout::Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        let split_bound = terminal
+            .bind_paste_target(Some(PasteTarget {
+                group: 1,
+                tab: 0,
+                pane: 0,
+            }))
+            .expect("split pane");
+        let split_detail =
+            format_bound_target_detail(&terminal, split_bound).expect("split detail");
+        assert!(split_detail.contains("db-eu"));
+        assert!(!split_detail.contains("SPOOF_GROUP_OSC"));
     }
 
     #[test]

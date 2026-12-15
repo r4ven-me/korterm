@@ -1,6 +1,10 @@
 //! Restricted Markdown rendering for assistant messages. It deliberately supports a small,
 //! readable subset and never interprets arbitrary HTML.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Duration;
+
 use gtk4::glib;
 use gtk4::prelude::*;
 
@@ -119,22 +123,61 @@ fn ensure_shell_tag(
     tag
 }
 
+const KIND_COUNT: usize = 13;
+/// Synchronous highlighting threshold (in characters) so huge scripts stay responsive while
+/// typing; above this, live edits debounce briefly.
+const SYNC_HIGHLIGHT_CHARS: i32 = 16_384;
+
+fn kind_index(kind: crate::ai_highlight::Kind) -> usize {
+    use crate::ai_highlight::Kind;
+    match kind {
+        Kind::Plain => 0,
+        Kind::Comment => 1,
+        Kind::String => 2,
+        Kind::Number => 3,
+        Kind::Keyword => 4,
+        Kind::Function => 5,
+        Kind::Variable => 6,
+        Kind::Flag => 7,
+        Kind::Key => 8,
+        Kind::Type => 9,
+        Kind::Added => 10,
+        Kind::Removed => 11,
+        Kind::Hunk => 12,
+    }
+}
+
+fn tag_for_kind<'a>(
+    buffer: &gtk4::TextBuffer,
+    theme: &korterm_render::Theme,
+    tags: &'a mut [Option<gtk4::TextTag>; KIND_COUNT],
+    kind: crate::ai_highlight::Kind,
+) -> Option<&'a gtk4::TextTag> {
+    let idx = kind_index(kind);
+    if tags[idx].is_none() {
+        let rgb = crate::ai_highlight::token_color(kind, theme)?;
+        tags[idx] = Some(ensure_shell_tag(buffer, kind, rgb));
+    }
+    tags[idx].as_ref()
+}
+
 fn highlight_shell_buffer(buffer: &gtk4::TextBuffer, theme: &korterm_render::Theme) {
     let (start, end) = buffer.bounds();
     let text = buffer.text(&start, &end, true);
     buffer.remove_all_tags(&start, &end);
-    let mut offset = 0i32;
+    let mut tags: [Option<gtk4::TextTag>; KIND_COUNT] = std::array::from_fn(|_| None);
+    let mut start_iter = start;
+    let mut end_iter = start_iter;
     for (kind, piece) in crate::ai_highlight::shell_tokens(&text) {
         let chars = piece.chars().count() as i32;
-        if let Some(rgb) = crate::ai_highlight::token_color(kind, theme) {
-            if chars > 0 {
-                let tag = ensure_shell_tag(buffer, kind, rgb);
-                let start_iter = buffer.iter_at_offset(offset);
-                let end_iter = buffer.iter_at_offset(offset + chars);
-                buffer.apply_tag(&tag, &start_iter, &end_iter);
-            }
+        if chars <= 0 {
+            continue;
         }
-        offset += chars;
+        end_iter.forward_chars(chars);
+        if let Some(tag) = tag_for_kind(buffer, theme, &mut tags, kind) {
+            buffer.apply_tag(tag, &start_iter, &end_iter);
+        }
+        start_iter = end_iter;
     }
 }
 
@@ -142,17 +185,39 @@ fn highlight_shell_buffer(buffer: &gtk4::TextBuffer, theme: &korterm_render::The
 /// with the active theme.
 pub fn apply_shell_buffer(buffer: &gtk4::TextBuffer) {
     highlight_shell_buffer(buffer, &crate::chrome_theme::active_theme());
-    THEMED_BUFFERS.with_borrow_mut(|buffers| {
+    let already_attached = THEMED_BUFFERS.with_borrow_mut(|buffers| {
         buffers.retain(|entry| entry.upgrade().is_some());
-        if !buffers
+        if buffers
             .iter()
             .any(|entry| entry.upgrade().as_ref() == Some(buffer))
         {
+            true
+        } else {
             buffers.push(buffer.downgrade());
+            false
         }
     });
-    buffer.connect_changed(|buffer| {
-        highlight_shell_buffer(buffer, &crate::chrome_theme::active_theme());
+    if already_attached {
+        return;
+    }
+    let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    buffer.connect_changed(move |buffer| {
+        if let Some(id) = pending.borrow_mut().take() {
+            id.remove();
+        }
+        if buffer.char_count() <= SYNC_HIGHLIGHT_CHARS {
+            highlight_shell_buffer(buffer, &crate::chrome_theme::active_theme());
+            return;
+        }
+        let weak = buffer.downgrade();
+        let pending_slot = Rc::clone(&pending);
+        let id = glib::timeout_add_local_once(Duration::from_millis(50), move || {
+            *pending_slot.borrow_mut() = None;
+            if let Some(buffer) = weak.upgrade() {
+                highlight_shell_buffer(&buffer, &crate::chrome_theme::active_theme());
+            }
+        });
+        *pending.borrow_mut() = Some(id);
     });
 }
 

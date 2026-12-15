@@ -1,6 +1,7 @@
 //! Dialogs of the quick commands: the editor of a command, and the confirmations and error
 //! messages that the bar and the plugin's settings share.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -8,12 +9,65 @@ use gtk4::prelude::*;
 use gtk4::{gdk, glib};
 use korterm_quick::{Command, CommandDestination, CommandLocation, Commands, Error, Group, Item};
 
-use crate::hosts_dialogs::{dialog, dialog_with_resizable, field, footer};
+use crate::hosts_dialogs::{dialog, dialog_with_options, field, footer};
 use crate::i18n::{is_russian, text};
 use crate::prefs::{grid, row};
 
 /// Longest name made from the first line of a command when none is given.
 const DERIVED_NAME_CHARS: usize = 32;
+const EDITOR_BASE_WIDTH: i32 = 760;
+const EDITOR_BASE_HEIGHT: i32 = 540;
+
+type OpenEditorEntry = (
+    PathBuf,
+    CommandLocation,
+    Command,
+    glib::WeakRef<gtk4::Window>,
+);
+type OpenNewEditorEntry = (
+    glib::WeakRef<gtk4::Window>,
+    PathBuf,
+    glib::WeakRef<gtk4::Window>,
+);
+
+thread_local! {
+    static OPEN_EDITORS: RefCell<Vec<OpenEditorEntry>> = const { RefCell::new(Vec::new()) };
+    static OPEN_NEW_EDITORS: RefCell<Vec<OpenNewEditorEntry>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+fn find_open_editor(
+    path: &Path,
+    location: CommandLocation,
+    expected: &Command,
+) -> Option<gtk4::Window> {
+    OPEN_EDITORS.with_borrow_mut(|editors| {
+        editors.retain(|(_, _, _, win)| win.upgrade().is_some());
+        editors
+            .iter()
+            .find(|(p, loc, cmd, _)| p == path && *loc == location && cmd == expected)
+            .and_then(|(_, _, _, win)| win.upgrade())
+    })
+}
+
+fn find_open_new_editor(parent: &gtk4::Window, path: &Path) -> Option<gtk4::Window> {
+    OPEN_NEW_EDITORS.with_borrow_mut(|editors| {
+        editors.retain(|(p, _, win)| p.upgrade().is_some() && win.upgrade().is_some());
+        editors
+            .iter()
+            .find(|(p, open_path, _)| p.upgrade().as_ref() == Some(parent) && open_path == path)
+            .and_then(|(_, _, win)| win.upgrade())
+    })
+}
+
+fn remove_open_editor(window: &gtk4::Window) {
+    OPEN_EDITORS.with_borrow_mut(|editors| {
+        editors.retain(|(_, _, _, win)| win.upgrade().is_some_and(|w| w != *window));
+    });
+    OPEN_NEW_EDITORS.with_borrow_mut(|editors| {
+        editors.retain(|(_, _, win)| win.upgrade().is_some_and(|w| w != *window));
+    });
+}
 
 #[derive(Clone)]
 pub enum NewCommandAt {
@@ -208,42 +262,74 @@ pub fn editor(form: CommandForm) {
         font,
         done,
     } = form;
-    let groups = if editing.is_none() {
-        match Commands::load(&path) {
-            Ok(commands) => commands
-                .items
-                .into_iter()
-                .filter_map(|item| match item {
-                    Item::Group(group) => Some(group.name),
-                    Item::Command(_) => None,
-                })
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                report(
-                    Some(&parent),
-                    text(
-                        "Could not load quick commands",
-                        "Не удалось загрузить быстрые команды",
-                    ),
-                    &error.to_string(),
-                );
-                return;
-            }
+    if let Some((location, old)) = &editing {
+        if let Some(existing) = find_open_editor(&path, *location, old) {
+            existing.present();
+            return;
         }
+    } else if let Some(existing) = find_open_new_editor(&parent, &path) {
+        existing.present();
+        return;
+    }
+    let loaded = match Commands::load(&path) {
+        Ok(commands) => commands,
+        Err(error) => {
+            report(
+                Some(&parent),
+                text(
+                    "Could not load quick commands",
+                    "Не удалось загрузить быстрые команды",
+                ),
+                &error.to_string(),
+            );
+            return;
+        }
+    };
+    let groups = if editing.is_none() {
+        loaded
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Group(group) => Some(group.name.clone()),
+                Item::Command(_) => None,
+            })
+            .collect::<Vec<_>>()
     } else {
         Vec::new()
     };
-    let window = dialog_with_resizable(
+    let edit_snapshot = editing.as_ref().map(|_| loaded);
+    let (default_w, default_h) = crate::plugins::scaled_dialog_size(
+        Some(&parent),
+        EDITOR_BASE_WIDTH,
+        EDITOR_BASE_HEIGHT,
+        crate::settings::interface_scale_percent(),
+    );
+    let window = dialog_with_options(
         &parent,
         if editing.is_some() {
             text("Edit quick command", "Изменить быструю команду")
         } else {
             text("New quick command", "Новая быстрая команда")
         },
-        560,
-        // A script may need room.
+        default_w,
+        // A script may need room, and staying non-modal lets users copy from the terminal.
         true,
+        false,
     );
+    if let Some((location, old)) = &editing {
+        OPEN_EDITORS.with_borrow_mut(|editors| {
+            editors.push((path.clone(), *location, old.clone(), window.downgrade()));
+        });
+    } else {
+        OPEN_NEW_EDITORS.with_borrow_mut(|editors| {
+            editors.push((parent.downgrade(), path.clone(), window.downgrade()));
+        });
+    }
+    window.connect_close_request(|win| {
+        remove_open_editor(win);
+        glib::Propagation::Proceed
+    });
+    window.connect_destroy(remove_open_editor);
     // The editor has no icon field, so an edited command keeps its icon.
     let icon = initial.icon.clone();
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
@@ -389,7 +475,7 @@ pub fn editor(form: CommandForm) {
         .propagate_natural_width(false)
         .hexpand(true)
         .vexpand(true)
-        .min_content_width(400)
+        .min_content_width(360)
         .min_content_height(96)
         .build();
     scroll.add_css_class("korterm-code-scroll");
@@ -429,7 +515,7 @@ pub fn editor(form: CommandForm) {
     hint.set_xalign(0.0);
     hint.set_wrap(true);
     hint.set_width_chars(1);
-    hint.set_max_width_chars(56);
+    hint.set_max_width_chars(76);
     hint.add_css_class("dim-label");
     let cmd_meta = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     cmd_meta.append(&wrap_check);
@@ -493,7 +579,7 @@ pub fn editor(form: CommandForm) {
     note.set_xalign(0.0);
     note.set_wrap(true);
     note.set_width_chars(1);
-    note.set_max_width_chars(56);
+    note.set_max_width_chars(76);
     note.add_css_class("dim-label");
     note.set_margin_top(8);
     note.set_margin_bottom(4);
@@ -543,7 +629,10 @@ pub fn editor(form: CommandForm) {
             }
             let result = korterm_quick::update(&path, |list| match &editing {
                 Some((index, old)) => {
-                    let at = list.locate(*index, old)?;
+                    let at = match edit_snapshot.as_ref() {
+                        Some(snapshot) => list.locate_in_snapshot(snapshot, *index, old)?,
+                        None => list.locate(*index, old)?,
+                    };
                     list.replace_command(at, command.clone())
                 }
                 None => {
@@ -621,10 +710,12 @@ pub fn editor(form: CommandForm) {
     }
     window.add_controller(keys);
     window.set_child(Some(&column));
-    let (_, form_nat_h, _, _) = form_box.measure(gtk4::Orientation::Vertical, 560);
-    let (_, win_min_h, _, _) = window.measure(gtk4::Orientation::Vertical, 560);
+    let (_, form_nat_h, _, _) = form_box.measure(gtk4::Orientation::Vertical, default_w);
+    let (_, win_nat_h, _, _) = window.measure(gtk4::Orientation::Vertical, default_w);
     let extra = (form_nat_h - 320).max(0);
-    window.set_default_size(560, (win_min_h + extra).max(520));
+    let (_, mon_h) = crate::plugins::monitor_work_bounds(Some(&parent));
+    let max_h = (mon_h - 96).max(320);
+    window.set_default_size(default_w, (win_nat_h + extra).max(default_h).min(max_h));
     window.present();
     if initial.text.is_empty() {
         view.grab_focus();
@@ -1053,7 +1144,16 @@ fn gtk_quick_command_editor_highlights_shell_and_toggles_wrap() {
 
     let opened_w = editor.width();
     let opened_h = editor.height();
-    editor.set_default_size(900, opened_h);
+    assert!(!editor.is_modal(), "quick command editor must be non-modal");
+    let (mon_w, _) = crate::plugins::monitor_work_bounds(Some(&parent));
+    if mon_w >= 830 {
+        assert!(
+            opened_w >= 700,
+            "quick command editor should open wider (>= 700px), got {opened_w}"
+        );
+    }
+    let widened_target = 900.max(opened_w + 160);
+    editor.set_default_size(widened_target, opened_h);
     let until = std::time::Instant::now() + std::time::Duration::from_millis(120);
     while std::time::Instant::now() < until {
         glib::MainContext::default().iteration(false);
@@ -1135,13 +1235,22 @@ fn gtk_quick_command_editor_edit_mode_shrinks_back_after_widening() {
     pump(80);
     let opened_w = editor.width();
     let opened_h = editor.height();
+    assert!(!editor.is_modal(), "edit command dialog must be non-modal");
+    let (mon_w, _) = crate::plugins::monitor_work_bounds(Some(&parent));
+    if mon_w >= 830 {
+        assert!(
+            opened_w >= 700,
+            "edit command dialog should open wider (>= 700px), got {opened_w}"
+        );
+    }
     let (min_width_at_open, _, _, _) = editor.measure(gtk4::Orientation::Horizontal, opened_h);
     assert!(
         min_width_at_open <= opened_w,
         "opening editor ({opened_w}x{opened_h}) min width at current height ({min_width_at_open}) must not exceed opening width"
     );
 
-    editor.set_default_size(920, opened_h);
+    let widened_target = 920.max(opened_w + 160);
+    editor.set_default_size(widened_target, opened_h);
     pump(120);
     let wide_w = editor.width();
     let wide_h = editor.height();
@@ -1159,6 +1268,141 @@ fn gtk_quick_command_editor_edit_mode_shrinks_back_after_widening() {
         "edit dialog must shrink back from {wide_w} to {opened_w}, got {shrunk_w}"
     );
 
+    editor.close();
+    parent.close();
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn gtk_quick_command_editor_highlights_large_heredoc_and_keeps_size_on_focus_loss() {
+    gtk4::init().unwrap();
+    crate::tabler_icons::init();
+    crate::chrome_theme::set_theme(
+        &korterm_render::Theme::kornord_dark(),
+        crate::settings::InterfaceColors::Terminal,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("quick.yaml");
+    let mut script = String::from(
+        "sudo tee /root/kexec-wipe-run.sh >/dev/null <<'KEXEC_WIPE_SCRIPT_EOF'\n\
+         #!/usr/bin/env bash\n\
+         set -euo pipefail\n",
+    );
+    let comment = "# Проверка дисков перед запуском сценария\n";
+    while script.len() < 26 * 1024 {
+        script.push_str(comment);
+    }
+    script.push_str("TARGET_DISKS=(\"/dev/sda\" \"/dev/sdb\")\n");
+    let cmd = Command {
+        name: "kexec wipe".into(),
+        text: script,
+        icon: None,
+        confirm: true,
+        hidden_from_bar: false,
+    };
+    Commands {
+        items: vec![Item::Command(cmd.clone())],
+    }
+    .save(&path)
+    .unwrap();
+    let parent = gtk4::Window::new();
+    parent.set_default_size(1100, 800);
+    parent.present();
+
+    editor(CommandForm {
+        parent: parent.clone(),
+        path: path.clone(),
+        editing: Some((CommandLocation::Bar(0), cmd.clone())),
+        destination: NewCommandAt::BarEnd,
+        initial: cmd.clone(),
+        font: None,
+        done: Rc::new(|| {}),
+    });
+    // Opening the same existing command again must reuse the open editor instead of stacking.
+    editor(CommandForm {
+        parent: parent.clone(),
+        path,
+        editing: Some((CommandLocation::Bar(0), cmd.clone())),
+        destination: NewCommandAt::BarEnd,
+        initial: cmd,
+        font: None,
+        done: Rc::new(|| {}),
+    });
+    let editors: Vec<gtk4::Window> = gtk4::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|widget| widget.downcast::<gtk4::Window>().ok())
+        .filter(|window| window.transient_for().as_ref() == Some(&parent))
+        .collect();
+    assert_eq!(
+        editors.len(),
+        1,
+        "existing command editor must not duplicate"
+    );
+    let editor = editors.into_iter().next().unwrap();
+    assert!(!editor.is_modal());
+
+    fn find_text_view(widget: &gtk4::Widget) -> Option<gtk4::TextView> {
+        if let Some(view) = widget.downcast_ref::<gtk4::TextView>() {
+            return Some(view.clone());
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if let Some(found) = find_text_view(&current) {
+                return Some(found);
+            }
+            child = current.next_sibling();
+        }
+        None
+    }
+    let view = find_text_view(editor.upcast_ref()).expect("TextView");
+    let buffer = view.buffer();
+    assert!(
+        !buffer.start_iter().tags().is_empty(),
+        "line 1 (`sudo`) must be syntax-highlighted even for >25 KB scripts"
+    );
+    let tail_offset = buffer.char_count() - 32;
+    assert!(
+        !buffer.iter_at_offset(tail_offset).tags().is_empty(),
+        "tail of >25 KB script must stay syntax-highlighted"
+    );
+
+    let pump = |ms: u64| {
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+        while std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    };
+    while editor.width() == 0 {
+        pump(10);
+    }
+    pump(120);
+    let opened_w = editor.width();
+    let opened_h = editor.height();
+
+    // Simulate clicking outside onto another window / parent and back (:backdrop transitions).
+    let outside = gtk4::Window::new();
+    outside.set_default_size(300, 200);
+    outside.present();
+    pump(180);
+    parent.present();
+    pump(180);
+    assert!(
+        (editor.width() - opened_w).abs() <= 2 && (editor.height() - opened_h).abs() <= 2,
+        "editor must not grow when focus moves outside ({opened_w}x{opened_h} -> {}x{})",
+        editor.width(),
+        editor.height()
+    );
+    editor.present();
+    pump(180);
+    assert!(
+        (editor.width() - opened_w).abs() <= 2 && (editor.height() - opened_h).abs() <= 2,
+        "editor must keep size when refocused ({opened_w}x{opened_h} -> {}x{})",
+        editor.width(),
+        editor.height()
+    );
+
+    outside.close();
     editor.close();
     parent.close();
 }

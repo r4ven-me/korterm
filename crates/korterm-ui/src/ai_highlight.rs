@@ -5,9 +5,13 @@
 use alacritty_terminal::vte::ansi::Rgb;
 use korterm_render::Theme;
 
-/// Longest text that gets colours. A longer block stays plain, so one huge reply cannot stall
-/// the interface.
+/// Longest text that gets Pango markup. A longer block stays plain, so one huge reply cannot
+/// stall the interface.
 const MAX_HIGHLIGHT_BYTES: usize = 20_000;
+
+/// Longest shell buffer prefix that gets syntax tags in interactive editors (twice
+/// `korterm_quick::TEXT_MAX`, covering multi-byte UTF-8 scripts cleanly).
+pub const MAX_SHELL_BUFFER_BYTES: usize = 128 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -101,12 +105,19 @@ pub fn markup(language: &str, text: &str, theme: &Theme) -> Option<String> {
     Some(out)
 }
 
-/// Tokenizes `text` as shell tokens, falling back to plain text above `MAX_HIGHLIGHT_BYTES`.
+/// Tokenizes `text` as shell tokens, highlighting up to `MAX_SHELL_BUFFER_BYTES` (split on a line
+/// or UTF-8 boundary) and leaving any trailing remainder plain.
 pub fn shell_tokens(text: &str) -> Vec<(Kind, &str)> {
-    if text.len() > MAX_HIGHLIGHT_BYTES {
-        return vec![(Kind::Plain, text)];
+    if text.len() <= MAX_SHELL_BUFFER_BYTES {
+        return tokens(Lang::Shell, text);
     }
-    tokens(Lang::Shell, text)
+    let cap = text.floor_char_boundary(MAX_SHELL_BUFFER_BYTES);
+    let split = text[..cap].rfind('\n').map_or(cap, |nl| nl + 1);
+    let mut out = tokens(Lang::Shell, &text[..split]);
+    if split < text.len() {
+        out.push((Kind::Plain, &text[split..]));
+    }
+    out
 }
 
 /// Colour of a token kind under `theme`, if distinct from plain foreground text.
@@ -631,5 +642,59 @@ mod tests {
         let comment = color(Kind::Comment, &theme).unwrap();
         assert_ne!(comment, theme.background);
         assert_ne!(comment, theme.foreground);
+    }
+
+    #[test]
+    fn shell_highlights_quoted_heredoc_script_header() {
+        let text = concat!(
+            "sudo tee /root/kexec-wipe-run.sh >/dev/null <<'KEXEC_WIPE_SCRIPT_EOF'\n",
+            "#!/usr/bin/env bash\n",
+            "set -euo pipefail\n",
+            "TARGET_DISKS=(\"/dev/sda\" \"/dev/sdb\")\n",
+        );
+        assert!(has("bash", text, Kind::Function, "sudo"));
+        assert!(has("bash", text, Kind::String, "'KEXEC_WIPE_SCRIPT_EOF'"));
+        assert!(has("bash", text, Kind::Comment, "#!/usr/bin/env bash"));
+        assert!(has("bash", text, Kind::Keyword, "set"));
+        assert!(has("bash", text, Kind::Flag, "-euo"));
+        assert!(has("bash", text, Kind::Variable, "TARGET_DISKS"));
+        assert!(has("bash", text, Kind::String, "\"/dev/sda\""));
+    }
+
+    #[test]
+    fn shell_tokens_highlights_large_scripts_and_caps_at_utf8_boundary() {
+        let header = "sudo tee /root/kexec-wipe-run.sh >/dev/null <<'KEXEC_WIPE_SCRIPT_EOF'\n#!/usr/bin/env bash\nset -euo pipefail\n";
+        let comment = "# Проверка дисков перед запуском скрипта на русском языке\n";
+        let mut medium = String::from(header);
+        while medium.len() < 40 * 1024 {
+            medium.push_str(comment);
+        }
+        medium.push_str("TARGET_DISKS=(\"/dev/sda\")\n");
+        assert!(medium.len() > MAX_HIGHLIGHT_BYTES);
+        assert!(medium.len() <= MAX_SHELL_BUFFER_BYTES);
+
+        let med_tokens = shell_tokens(&medium);
+        assert!(med_tokens
+            .iter()
+            .any(|(k, p)| *k == Kind::Function && *p == "sudo"));
+        assert!(med_tokens
+            .iter()
+            .any(|(k, p)| *k == Kind::Variable && *p == "TARGET_DISKS"));
+        let rejoined_medium: String = med_tokens.iter().map(|(_, p)| *p).collect();
+        assert_eq!(rejoined_medium, medium);
+
+        // Exceed MAX_SHELL_BUFFER_BYTES with a multi-byte UTF-8 boundary spanning the cap.
+        let mut huge = String::from(header);
+        while huge.len() < MAX_SHELL_BUFFER_BYTES - 1 {
+            huge.push('ы');
+        }
+        huge.push_str(" # after-cap\necho done\n");
+        let huge_tokens = shell_tokens(&huge);
+        assert!(huge_tokens
+            .iter()
+            .any(|(k, p)| *k == Kind::Function && *p == "sudo"));
+        assert_eq!(huge_tokens.last().map(|(k, _)| *k), Some(Kind::Plain));
+        let rejoined_huge: String = huge_tokens.iter().map(|(_, p)| *p).collect();
+        assert_eq!(rejoined_huge, huge);
     }
 }

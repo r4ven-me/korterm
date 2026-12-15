@@ -60,10 +60,22 @@ pub(crate) fn dialog_with_resizable(
     width: i32,
     resizable: bool,
 ) -> gtk4::Window {
+    dialog_with_options(parent, title, width, resizable, true)
+}
+
+/// A transient dialog window with configurable resizability and modality that Escape closes.
+pub(crate) fn dialog_with_options(
+    parent: &gtk4::Window,
+    title: &str,
+    width: i32,
+    resizable: bool,
+    modal: bool,
+) -> gtk4::Window {
     let window = gtk4::Window::builder()
         .title(title)
         .transient_for(parent)
-        .modal(true)
+        .destroy_with_parent(true)
+        .modal(modal)
         .resizable(resizable)
         .default_width(width)
         .build();
