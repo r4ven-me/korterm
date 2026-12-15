@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.5
+
 - Added keyboard shortcuts to focus tabs (`Alt+1`–`Alt+9`), sessions (`Ctrl+Alt+1`–`Ctrl+Alt+9`), and adjacent panes (`Ctrl+Alt+Arrow`), customizable in Preferences → Shortcuts.
 - Upgraded quick-command confirmation (`Ask before sending`, for both Run and Paste) to a resizable, syntax-highlighted editable dialog bound to the originating terminal session, and bound Advanced Paste confirmation to the originating session identity.
 
