@@ -518,6 +518,59 @@ struct BoundPasteTarget {
 /// Every open window of the process, in the order they were opened.
 type Windows = Rc<RefCell<Vec<Rc<Ui>>>>;
 
+thread_local! {
+    static RECORD_WINDOWS: RefCell<Weak<RefCell<Vec<Rc<Ui>>>>> =
+        const { RefCell::new(Weak::new()) };
+}
+
+fn live_record_windows() -> Vec<Rc<Ui>> {
+    RECORD_WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .upgrade()
+            .map(|list| {
+                list.borrow()
+                    .iter()
+                    .filter(|ui| !ui.quitting.get() && ui.window.application().is_some())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    })
+}
+
+/// Retries recording and refreshes recording controls across all open windows after recording
+/// configuration or keyring credentials change.
+pub(crate) fn notify_recording_config_changed() {
+    for ui in live_record_windows() {
+        ui.retry_recording();
+        ui.refresh();
+    }
+    plugins::refresh_open_record_settings();
+}
+
+/// Opens the Session recordings browser for the active terminal window associated with `parent`.
+pub(crate) fn open_session_recordings(parent: Option<&gtk4::Window>) {
+    let live = live_record_windows();
+    let target = parent
+        .and_then(|win| {
+            let direct_parent = win.transient_for();
+            let ancestor = direct_parent
+                .as_ref()
+                .and_then(|p| p.transient_for())
+                .or(direct_parent);
+            ancestor.and_then(|owner| {
+                live.iter()
+                    .find(|ui| ui.window.upcast_ref::<gtk4::Window>() == &owner)
+                    .cloned()
+            })
+        })
+        .or_else(|| live.into_iter().next());
+    if let Some(ui) = target {
+        recordings::open(&ui);
+    }
+}
+
 impl Terminal {
     /// The session of the visible tab.
     fn session(&self) -> &Session {
@@ -982,6 +1035,7 @@ pub fn run(
     // The run stack is the sole strong owner of the current UI. GTK callbacks and tray commands
     // retain only weak references, so they cannot keep terminal sessions alive after shutdown.
     let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+    RECORD_WINDOWS.with(|slot| *slot.borrow_mut() = Rc::downgrade(&windows));
     let startup_failed = Rc::new(Cell::new(false));
     let start_hidden = Rc::new(Cell::new(false));
     let (tray_tx, tray_rx) = mpsc::sync_channel(32);
@@ -1454,6 +1508,7 @@ fn open_window(
         windows: Rc::downgrade(windows),
     });
     windows.borrow_mut().push(Rc::clone(&ui));
+    RECORD_WINDOWS.with(|slot| *slot.borrow_mut() = Rc::downgrade(windows));
     ui.build_ended_bar();
     session_restore::attach_restore_controls(&ui);
     {
@@ -4110,8 +4165,10 @@ impl Ui {
     /// After the user changed what is recorded or how: recordings that failed are tried again,
     /// and their errors are worth showing again.
     fn retry_recording(&self) {
+        record::retry_keyring_if_missing();
         record::retry(&mut self.terminal.borrow_mut());
         self.record_error.replace(None);
+        self.record_error_pending.replace(None);
     }
 
     /// Switches recording of the session shown, every tab in it, on or off.
@@ -4149,8 +4206,31 @@ impl Ui {
 
     /// Starts and stops recordings to match what is switched on.
     fn sync_recording(&self) {
-        let errors = record::sync(&mut self.terminal.borrow_mut());
-        self.show_record_errors(errors);
+        let outcome = record::sync(&mut self.terminal.borrow_mut());
+        if outcome.needs_keyring_lookup {
+            let weak_windows: Vec<Weak<Ui>> = self
+                .all_window_uis()
+                .into_iter()
+                .map(|ui| Rc::downgrade(&ui))
+                .collect();
+            record::load_keyring_password(move || {
+                let live = live_record_windows();
+                if !live.is_empty() {
+                    for ui in live {
+                        ui.sync_recording();
+                    }
+                } else {
+                    for weak in weak_windows {
+                        if let Some(ui) = weak.upgrade() {
+                            if !ui.quitting.get() && ui.window.application().is_some() {
+                                ui.sync_recording();
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        self.show_record_errors(outcome.errors);
         self.show_record_state();
     }
 

@@ -37,11 +37,19 @@ const STYLE: &str = r#"
 .recordings row:last-child {
     border-bottom: none;
 }
-.recordings .recording-live {
+window.korterm-modal-window .recordings label.recording-live,
+.recordings label.recording-live {
     color: #ebcb8b;
 }
-.recordings .recording-failed {
-    color: #bf616a;
+window.korterm-modal-window .recordings label.recording-failed,
+.recordings label.recording-failed {
+    color: #fbfdf0;
+}
+.recordings-window button:not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
+    min-width: 26px;
+    min-height: 28px;
+    padding: 4px 10px;
+    margin: 0;
 }
 "#;
 
@@ -79,24 +87,44 @@ pub fn open(ui: &Rc<Ui>) {
     let header = gtk4::HeaderBar::new();
     header.set_show_title_buttons(true);
     let refresh = crate::tabler_icons::named_button("korterm-tabler-refresh-symbolic");
-    crate::chrome::set_tooltip(&refresh, text("Refresh", "Обновить"));
+    let refresh_tip = text("Refresh", "Обновить");
+    crate::chrome::set_tooltip(&refresh, refresh_tip);
+    refresh.update_property(&[gtk4::accessible::Property::Label(refresh_tip)]);
     header.pack_start(&refresh);
     window.set_titlebar(Some(&header));
     crate::modal::style_window(&window, true);
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.add_css_class("recordings-window");
     let explanation = gtk4::Label::new(Some(text(
-        "Timed read-only playback. Space: pause/resume; R: restart (with terminal focused). One viewing password is stored; replacing it may require manual entry for older archives. It does not enable encryption for new recordings or repair.",
-        "Воспроизведение по времени только для чтения. Пробел: пауза/продолжение; R: перезапуск (когда терминал в фокусе). Сохраняется один пароль для просмотра; после его замены для старых архивов может потребоваться ручной ввод. Это не включает шифрование новых записей и не восстанавливает повреждённые записи.",
+        "Timed read-only playback. Space: pause/resume; R: restart (with terminal focused). One recording password in the system keyring is shared by encrypted recording and playback; replacing it may require manual entry for older archives.",
+        "Воспроизведение по времени только для чтения. Пробел: пауза/продолжение; R: перезапуск (когда терминал в фокусе). Один пароль в системном хранилище ключей используется и для шифрования новых записей, и для воспроизведения; после его замены для старых архивов может потребоваться ручной ввод.",
     )));
+    explanation.set_xalign(0.0);
     explanation.set_wrap(true);
+    explanation.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    explanation.set_margin_top(12);
+    explanation.set_margin_bottom(6);
+    explanation.set_margin_start(12);
+    explanation.set_margin_end(12);
     column.append(&explanation);
     let forget = gtk4::Button::with_label(text(
         "Forget saved recording password",
         "Забыть сохранённый пароль записей",
     ));
+    forget.set_halign(gtk4::Align::Start);
+    forget.set_size_request(26, 28);
+    forget.set_margin_start(12);
+    forget.set_margin_end(12);
+    forget.set_margin_bottom(6);
     let status = gtk4::Label::new(None);
+    status.set_xalign(0.0);
     status.set_wrap(true);
+    status.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    status.set_margin_start(12);
+    status.set_margin_end(12);
+    status.set_margin_bottom(6);
+    status.set_visible(false);
     column.append(&forget);
     column.append(&status);
     let weak_status = status.downgrade();
@@ -107,7 +135,15 @@ pub fn open(ui: &Rc<Ui>) {
         let status = weak_status.clone();
         glib::spawn_future_local(async move {
             let result = crate::keyring::remove_recording_password().await;
+            if result.is_ok() {
+                crate::record::set_cached_keyring_password(None);
+                crate::notify_recording_config_changed();
+            }
             if let Some(status) = status.upgrade() {
+                match &result {
+                    Ok(()) => status.remove_css_class("error"),
+                    Err(_) => status.add_css_class("error"),
+                }
                 status.set_label(&match result {
                     Ok(()) => text(
                         "Saved recording password forgotten.",
@@ -122,6 +158,7 @@ pub fn open(ui: &Rc<Ui>) {
                         }
                     }
                 });
+                status.set_visible(true);
             }
             if let Some(button) = button.upgrade() {
                 button.set_sensitive(true);
@@ -287,15 +324,18 @@ fn row(
     }
 
     let view = crate::tabler_icons::named_button("korterm-tabler-player-play-symbolic");
-    crate::chrome::set_tooltip(
-        &view,
-        text(
-            "Read-only playback — Space: pause/resume, R: restart",
-            "Воспроизведение только для чтения — Пробел: пауза/продолжение, R: перезапуск",
-        ),
+    view.set_size_request(28, 28);
+    let view_tip = text(
+        "Read-only playback — Space: pause/resume, R: restart",
+        "Воспроизведение только для чтения — Пробел: пауза/продолжение, R: перезапуск",
     );
+    crate::chrome::set_tooltip(&view, view_tip);
+    view.update_property(&[gtk4::accessible::Property::Label(view_tip)]);
     let delete = crate::tabler_icons::named_button("korterm-tabler-trash-symbolic");
-    crate::chrome::set_tooltip(&delete, text("Delete…", "Удалить…"));
+    delete.set_size_request(28, 28);
+    let delete_tip = text("Delete…", "Удалить…");
+    crate::chrome::set_tooltip(&delete, delete_tip);
+    delete.update_property(&[gtk4::accessible::Property::Label(delete_tip)]);
 
     let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     content.set_margin_top(6);
@@ -625,7 +665,11 @@ fn view_session(session: Session, parent: gtk4::Window, _ui: Rc<Ui>) {
     let weak = parent.downgrade();
     glib::spawn_future_local(async move {
         let password = if session.encrypted {
-            crate::keyring::lookup_recording_password().await
+            if let Some(env_pw) = korterm_record::env_password() {
+                Ok(Some(env_pw))
+            } else {
+                crate::keyring::lookup_recording_password().await
+            }
         } else {
             Ok(None)
         };
@@ -670,13 +714,28 @@ fn ask_password(session: Session, parent: &gtk4::Window, initial_error: Option<S
     column.set_hexpand(true);
     let entry = gtk4::PasswordEntry::new();
     entry.set_show_peek_icon(true);
-    let remember = gtk4::CheckButton::with_label(text(
-        "Replace the one saved viewing password",
-        "Заменить сохранённый пароль для просмотра",
-    ));
+    let entry_label = text("Recording password", "Пароль записи");
+    entry.set_placeholder_text(Some(entry_label));
+    entry.update_property(&[gtk4::accessible::Property::Label(entry_label)]);
+    entry.connect_unmap(|entry| entry.set_text(""));
+    let remember_label = gtk4::Label::new(Some(text(
+        "Save as the recording password in the system keyring (replaces previous)",
+        "Сохранить как пароль записей в системном хранилище ключей (заменит прежний)",
+    )));
+    remember_label.set_wrap(true);
+    remember_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    remember_label.set_max_width_chars(44);
+    remember_label.set_xalign(0.0);
+    let remember = gtk4::CheckButton::new();
+    remember.set_child(Some(&remember_label));
     let error = gtk4::Label::new(initial_error.as_deref());
+    error.set_xalign(0.0);
     error.set_wrap(true);
+    error.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    error.add_css_class("error");
+    error.set_visible(initial_error.is_some());
     let button = gtk4::Button::with_label(text("Open playback", "Открыть воспроизведение"));
+    button.set_size_request(26, 28);
     column.append(&entry);
     column.append(&remember);
     column.append(&error);
@@ -840,10 +899,12 @@ fn load_preview(
                     if let Some(password) = password {
                         match crate::keyring::store_recording_password(&password).await {
                             Ok(()) => {
+                                crate::record::set_cached_keyring_password(Some(password));
+                                crate::notify_recording_config_changed();
                                 save_status = Some(
                                     text(
-                                        "Viewing password saved; previous viewing password replaced.",
-                                        "Пароль для просмотра сохранён; предыдущий пароль заменён.",
+                                        "Recording password saved in system keyring; previous password replaced.",
+                                        "Пароль записей сохранён в системном хранилище ключей; прежний пароль заменён.",
                                     )
                                     .to_string(),
                                 )

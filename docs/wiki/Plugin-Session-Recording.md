@@ -42,10 +42,9 @@ and status. From there you can view a recording's own output and delete it.
 
 ## Encryption
 
-With encryption enabled in KorTerm's recording configuration, set its password in the
-`KORTERM_RECORDINGS_PASSWORD` variable.
+Turn encryption on or off and save the recording password in **Preferences > Plugins > Session recording** (the password is kept in the system's Secret Service keyring and shared with encrypted playback and crash repair), or set `KORTERM_RECORDINGS_PASSWORD` in the environment to override it.
 
-- KorTerm does not store recording passwords in `config.json`.
+- KorTerm refuses plaintext `encryption.password` values in `~/.config/korterm/recordings/config.json` and fails closed instead of recording. If an older config file still contains `encryption.password`, open **Preferences > Plugins > Session recording** to move it to the system keyring or remove it from `config.json`.
 - KorTerm does not read `KORECORD_*` variables.
 - Encryption protects the finished archive. It does not protect the plaintext intermediate file used during recording.
 - A crash, write error or queue overflow can leave that intermediate file behind.

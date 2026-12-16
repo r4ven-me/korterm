@@ -18,7 +18,29 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local};
 use korterm_core::{OutputTap, Screen, TermSize};
 
+pub use format::config::{
+    config_file, env_password, inspect_config, inspect_legacy_password_kind, read_legacy_password,
+    set_encryption_enabled, strip_legacy_password, LegacyPassword, LegacyPasswordKind,
+    RecordingConfigError, RecordingSettings,
+};
 pub use format::index::Session;
+
+/// Returned when recording encryption is enabled but neither `$KORTERM_RECORDINGS_PASSWORD`
+/// nor a caller-provided password (for example from the system keyring) is available.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingRecordingPasswordError;
+
+impl std::fmt::Display for MissingRecordingPasswordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "encryption is enabled for KorTerm recordings, but no password is available \
+             (set one in Preferences → Plugins → Session recording, or set KORTERM_RECORDINGS_PASSWORD)"
+        )
+    }
+}
+
+impl std::error::Error for MissingRecordingPasswordError {}
 
 /// How often the writer thread wakes up with nothing to do, just to notice an overflow promptly.
 const IDLE_CHECK: Duration = Duration::from_millis(500);
@@ -38,8 +60,20 @@ const OVERFLOWED: &str = "The output came faster than it could be written, so re
 /// often — nothing to do is the common case, and it also catches up with anything `korec` or
 /// another korterm process left behind. Returns a line per thing actually done.
 pub fn repair_orphaned_sessions() -> Vec<String> {
+    repair_orphaned_sessions_with_password(None)
+}
+
+/// Same as [`repair_orphaned_sessions`], also supplying an optional password (for example from
+/// Secret Service) used for pending encrypted sessions when `$KORTERM_RECORDINGS_PASSWORD` is
+/// not set and the configuration is valid.
+pub fn repair_orphaned_sessions_with_password(
+    password: Option<zeroize::Zeroizing<String>>,
+) -> Vec<String> {
+    if let Err(err) = format::config::checked_config() {
+        return vec![format!("refused repair: {err}")];
+    }
     match format::index::connect() {
-        Ok(conn) => format::session::repair(&conn),
+        Ok(conn) => format::session::repair_with_password(&conn, password),
         Err(err) => vec![format!("could not open the recordings index: {err}")],
     }
 }
@@ -189,9 +223,20 @@ impl Recorder {
     /// Starts recording a pane under `label` (korecord's `remote_host`) and `tty` — no external
     /// process; a session row is inserted at once, as `korec record`'s own does. Its output
     /// reaches the recording once [`Recorder::tap`] is set on the pane's session. Fails at once
-    /// when encryption is wanted but no password is available: korterm has no password prompt
-    /// of its own, unlike an interactive `korec`.
+    /// when encryption is wanted without `$KORTERM_RECORDINGS_PASSWORD` (see
+    /// [`Self::start_with_password`] to provide a keyring password).
     pub fn start(label: &str, tty: &str) -> io::Result<Self> {
+        Self::start_with_password(label, tty, None)
+    }
+
+    /// Starts recording a pane like [`Self::start`], falling back to `password` when
+    /// encryption is enabled and `$KORTERM_RECORDINGS_PASSWORD` is unset. Invalid configurations
+    /// (including legacy plaintext `encryption.password` in `config.json`) still fail closed.
+    pub fn start_with_password(
+        label: &str,
+        tty: &str,
+        password: Option<zeroize::Zeroizing<String>>,
+    ) -> io::Result<Self> {
         let settings = format::config::checked_config()?;
         let encrypted = settings
             .get("encryption")
@@ -200,12 +245,14 @@ impl Recorder {
             .unwrap_or(false);
         let password = if encrypted {
             Some(
-                format::config::resolve_password_from(&settings).ok_or_else(|| {
-                    io::Error::other(
-                        "encryption is enabled for KorTerm recordings, but no password is \
-                      available (set KORTERM_RECORDINGS_PASSWORD)",
-                    )
-                })?,
+                format::config::resolve_password_from(&settings)
+                    .or_else(|| password.filter(|p| !p.is_empty()))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            MissingRecordingPasswordError,
+                        )
+                    })?,
             )
         } else {
             None
@@ -1144,9 +1191,96 @@ mod tests {
             r#"{"encryption": {"enabled": true}}"#,
         )
         .unwrap();
-        assert!(Recorder::start("host", "t").is_err());
+        let err = Recorder::start("host", "t")
+            .err()
+            .expect("missing password");
+        assert!(err
+            .get_ref()
+            .and_then(|e| e.downcast_ref::<MissingRecordingPasswordError>())
+            .is_some());
         assert!(sessions().is_empty());
         drop(sb);
+    }
+
+    #[test]
+    fn start_with_password_uses_keyring_fallback_and_prefers_env_var() {
+        let _sb = Sandbox::new("start-with-pw");
+        format::config::make_private_dirs(&format::config::config_dir()).unwrap();
+        std::fs::write(
+            format::config::config_file(),
+            r#"{"encryption": {"enabled": true}}"#,
+        )
+        .unwrap();
+
+        let recorder = Recorder::start_with_password(
+            "host",
+            "t1",
+            Some(zeroize::Zeroizing::new("keyring-secret".to_string())),
+        )
+        .unwrap();
+        let mut tap = recorder.tap();
+        tap.start(screen(&[], (0, 0)));
+        tap.output(b"from-keyring\r\n");
+        drop(tap);
+        drop(recorder);
+        assert!(wait_for_writers(Duration::from_secs(20)));
+
+        let row = &sessions()[0];
+        assert!(row.encrypted);
+        assert!(
+            String::from_utf8(read_session_output(row, Some("keyring-secret")).unwrap())
+                .unwrap()
+                .contains("from-keyring")
+        );
+
+        // When env var is set, it overrides the caller-supplied password.
+        // SAFETY: `Sandbox` holds the environment lock and restores the variable on drop.
+        unsafe { std::env::set_var("KORTERM_RECORDINGS_PASSWORD", "env-override-secret") };
+        let recorder = Recorder::start_with_password(
+            "host",
+            "t2",
+            Some(zeroize::Zeroizing::new("keyring-secret".to_string())),
+        )
+        .unwrap();
+        let mut tap = recorder.tap();
+        tap.start(screen(&[], (0, 0)));
+        tap.output(b"from-env\r\n");
+        drop(tap);
+        drop(recorder);
+        assert!(wait_for_writers(Duration::from_secs(20)));
+
+        let row = &sessions()[0];
+        assert!(read_session_output(row, Some("keyring-secret")).is_err());
+        assert!(
+            String::from_utf8(read_session_output(row, Some("env-override-secret")).unwrap())
+                .unwrap()
+                .contains("from-env")
+        );
+    }
+
+    #[test]
+    fn start_with_password_still_refuses_legacy_plaintext_config() {
+        let sb = Sandbox::new("legacy-still-fails");
+        format::config::make_private_dirs(&format::config::config_dir()).unwrap();
+        std::fs::write(
+            format::config::config_file(),
+            r#"{"encryption": {"enabled": true, "password": "legacy-plaintext"}}"#,
+        )
+        .unwrap();
+        let err = Recorder::start_with_password(
+            "host",
+            "t",
+            Some(zeroize::Zeroizing::new("keyring-secret".to_string())),
+        )
+        .err()
+        .expect("legacy config must fail closed");
+        assert!(matches!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<RecordingConfigError>()),
+            Some(RecordingConfigError::PlaintextPasswordForbidden { .. })
+        ));
+        assert_eq!(std::fs::read_dir(&sb.dir).unwrap().count(), 0);
+        assert!(sessions().is_empty());
     }
 
     #[test]

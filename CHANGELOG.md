@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Improved Session recording configuration & encryption support: replaced opaque `invalid recording configuration` errors with exact causes and file paths, added Secret Service keyring support for encrypting recordings and crash repair alongside `KORTERM_RECORDINGS_PASSWORD`, and added encryption/keyring controls plus explicit legacy `encryption.password` migration/cleanup in Preferences → Plugins → Session recording.
 - Added live shell syntax highlighting to the multiline Advanced Paste confirmation dialog.
 - Made assistant command confirmation overlays editable with live shell highlighting and validation, and reported user-edited commands (with secrets masked) back to the assistant.
 - Improved assistant command cards: expanded Details across the full card width, moved Save compactly to the top-right header row, and added a subtle warm orange tint to Run.

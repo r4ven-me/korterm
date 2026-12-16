@@ -18,7 +18,11 @@ You get an answer within a week. KorTerm is a personal project, so fix times var
 
 - Saved SSH passwords use the Secret Service keyring only. KorTerm does not read or write
   plaintext password files.
-- Session recordings: they keep every secret that the terminal printed. See `README.md`.
+- Session recording encryption passwords come from `KORTERM_RECORDINGS_PASSWORD` or the Secret
+  Service keyring only; plaintext `encryption.password` in `~/.config/korterm/recordings/config.json`
+  causes recording and repair to fail closed until moved or removed.
+- Session recordings: they keep every secret that the terminal printed. See
+  [Plugin-Session-Recording.md](docs/wiki/Plugin-Session-Recording.md).
 
 ## AI assistant boundaries
 

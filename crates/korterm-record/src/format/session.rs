@@ -324,20 +324,32 @@ fn repair_session(
     }
 }
 
+#[cfg(test)]
+pub(crate) fn repair(conn: &Connection) -> Vec<String> {
+    repair_with_password(conn, None)
+}
+
 /// Finishes every session whose recorder died before it could — `kill -9`, a crash, a power
 /// cut — so its plain `.cast` (plain even when the session is meant to be encrypted: see
 /// [`raw_cast_path`]) does not stay on disk: it is packed, compressed and encrypted as the
 /// session was meant to be, and the index row gets an end time. A session recorded on another
 /// machine sharing this data dir, or one still alive, is left alone; an encrypted one is only
-/// packed when a password is available without asking — korterm has no prompt of its own.
+/// packed when `$KORTERM_RECORDINGS_PASSWORD` is set (or `password` is supplied and the recording
+/// configuration is valid).
 /// Returns a line per thing done, same as korecord's own `repair()`.
-pub fn repair(conn: &Connection) -> Vec<String> {
+pub fn repair_with_password(
+    conn: &Connection,
+    password: Option<zeroize::Zeroizing<String>>,
+) -> Vec<String> {
+    if let Err(err) = config::checked_config() {
+        return vec![format!("refused repair: {err}")];
+    }
     let dead = match index::dead_pending_sessions(conn) {
         Ok(rows) => rows,
         Err(err) => return vec![format!("could not read the index: {err}")],
     };
     let password = if dead.iter().any(|s| s.encrypted) {
-        config::resolve_password()
+        config::resolve_password().or_else(|| password.filter(|p| !p.is_empty()))
     } else {
         None
     };
@@ -594,6 +606,79 @@ mod tests {
         let report = repair(&conn);
         assert!(report[0].contains("skipped"), "{}", report[0]);
         assert!(raw_cast_path(&rec).exists());
+    }
+
+    #[test]
+    fn repair_with_password_packs_encrypted_session_without_env_var() {
+        let sb = DataDirSandbox::new("enc-with-pw");
+        let conn = index::connect().unwrap();
+        let rec = sb.dir.join("h").join("s.rec");
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(
+            raw_cast_path(&rec),
+            b"{\"version\": 2}\n[0,\"o\",\"secret\"]\n",
+        )
+        .unwrap();
+        index::insert_pending_session(
+            &conn,
+            "2026-01-01T10:00:00+00:00",
+            Some(&local_host()),
+            Some("h"),
+            Some("t"),
+            &rec.to_string_lossy(),
+            dead_pid(),
+            true,
+            true,
+        )
+        .unwrap();
+
+        let report = repair_with_password(
+            &conn,
+            Some(zeroize::Zeroizing::new("keyring-secret".to_string())),
+        );
+        assert_eq!(report.len(), 1);
+        assert!(report[0].contains("packed and encrypted"), "{}", report[0]);
+        assert!(!raw_cast_path(&rec).exists());
+        let rows = index::list_sessions(&conn).unwrap();
+        let out = crate::read_session_output(&rows[0], Some("keyring-secret")).unwrap();
+        assert!(String::from_utf8(out).unwrap().contains("secret"));
+    }
+
+    #[test]
+    fn repair_with_password_refuses_all_sessions_when_config_is_invalid() {
+        let _sb = DataDirSandbox::new("invalid-cfg-repair");
+        let conn = index::connect().unwrap();
+        let rec = _sb.dir.join("h").join("plain.rec");
+        std::fs::create_dir_all(rec.parent().unwrap()).unwrap();
+        std::fs::write(raw_cast_path(&rec), b"{\"version\": 2}\n").unwrap();
+        index::insert_pending_session(
+            &conn,
+            "2026-01-01T10:00:00+00:00",
+            Some(&local_host()),
+            Some("h"),
+            Some("t"),
+            &rec.to_string_lossy(),
+            dead_pid(),
+            false,
+            true,
+        )
+        .unwrap();
+
+        config::make_private_dirs(&config::config_dir()).unwrap();
+        std::fs::write(
+            config::config_file(),
+            r#"{"encryption":{"enabled":true,"password":"legacy-plaintext"}}"#,
+        )
+        .unwrap();
+
+        let report = repair_with_password(
+            &conn,
+            Some(zeroize::Zeroizing::new("keyring-secret".to_string())),
+        );
+        assert_eq!(report.len(), 1);
+        assert!(report[0].contains("refused repair"), "{report:?}");
+        assert!(raw_cast_path(&rec).exists());
+        assert!(!rec.exists());
     }
 
     #[test]

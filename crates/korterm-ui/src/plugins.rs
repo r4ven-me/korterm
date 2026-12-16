@@ -2,11 +2,14 @@
 //! that opens the settings of that plugin alone. A plugin is a built-in module; this list is where
 //! it is registered, so the page needs no change when another one is added.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 
+use gtk4::glib::WeakRef;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
+use korterm_record::{LegacyPassword, LegacyPasswordKind, RecordingConfigError};
+use zeroize::Zeroizing;
 
 use korterm_quick::{Command, CommandLocation, Commands};
 
@@ -545,22 +548,279 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     column.upcast()
 }
 
-/// The settings of the session recording plugin: recording everything always, and the key that
-/// records the tab.
+thread_local! {
+    static OPEN_RECORD_CONTROLS: RefCell<Vec<Weak<RecordControls>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn refresh_open_record_settings() {
+    let live: Vec<Rc<RecordControls>> = OPEN_RECORD_CONTROLS.with(|list| {
+        let mut guard = list.borrow_mut();
+        guard.retain(|weak| weak.strong_count() > 0);
+        guard.iter().filter_map(Weak::upgrade).collect()
+    });
+    for controls in live {
+        if !controls.op_busy.get() {
+            controls.op_gen.set(controls.op_gen.get().wrapping_add(1));
+        }
+        if let Some(present) = crate::record::cached_keyring_has_password() {
+            controls.keyring_known.set(true);
+            controls.has_keyring_pw.set(present);
+            if present && controls.status_is_hint.get() {
+                controls.set_status(false, "");
+            }
+        }
+        controls.refresh_ui();
+    }
+}
+
+struct RecordControls {
+    encrypt: WeakRef<gtk4::Switch>,
+    key_field: WeakRef<gtk4::PasswordEntry>,
+    key_save: WeakRef<gtk4::Button>,
+    key_forget: WeakRef<gtk4::Button>,
+    keyring_label: WeakRef<gtk4::Label>,
+    status_label: WeakRef<gtk4::Label>,
+    banner_frame: WeakRef<gtk4::Frame>,
+    banner_label: WeakRef<gtk4::Label>,
+    migrate_btn: WeakRef<gtk4::Button>,
+    remove_legacy_btn: WeakRef<gtk4::Button>,
+    remove_invalid_btn: WeakRef<gtk4::Button>,
+    recheck_btn: WeakRef<gtk4::Button>,
+    updating_switch: Cell<bool>,
+    has_keyring_pw: Cell<bool>,
+    keyring_known: Cell<bool>,
+    has_env_pw: Cell<bool>,
+    status_is_hint: Cell<bool>,
+    op_busy: Cell<bool>,
+    op_gen: Cell<u64>,
+}
+
+impl RecordControls {
+    fn begin_op(&self) -> u64 {
+        let next = self.op_gen.get().wrapping_add(1);
+        self.op_gen.set(next);
+        self.op_busy.set(true);
+        self.refresh_ui();
+        next
+    }
+
+    fn end_op(&self) {
+        self.op_busy.set(false);
+        self.refresh_ui();
+    }
+
+    fn set_status(&self, is_error: bool, message: &str) {
+        self.status_is_hint.set(false);
+        if let Some(label) = self.status_label.upgrade() {
+            if is_error {
+                label.add_css_class("error");
+                label.remove_css_class("dim-label");
+            } else {
+                label.remove_css_class("error");
+                label.add_css_class("dim-label");
+            }
+            label.set_label(message);
+            label.set_visible(!message.is_empty());
+        }
+    }
+
+    fn update_keyring_label(&self) {
+        let Some(label) = self.keyring_label.upgrade() else {
+            return;
+        };
+        let keyring_part = if !self.keyring_known.get() {
+            text(
+                "System keyring password: checking…",
+                "Пароль в системном хранилище ключей: проверка…",
+            )
+        } else if self.has_keyring_pw.get() {
+            text(
+                "System keyring password: saved",
+                "Пароль в системном хранилище ключей: сохранён",
+            )
+        } else {
+            text(
+                "System keyring password: not saved",
+                "Пароль в системном хранилище ключей: не сохранён",
+            )
+        };
+        let full = if self.has_env_pw.get() {
+            if is_russian() {
+                format!(
+                    "{keyring_part}. Переменная KORTERM_RECORDINGS_PASSWORD задана и переопределяет хранилище ключей для новых записей и восстановления."
+                )
+            } else {
+                format!(
+                    "{keyring_part}. KORTERM_RECORDINGS_PASSWORD is set and overrides the keyring for new recordings and repair."
+                )
+            }
+        } else {
+            keyring_part.to_string()
+        };
+        label.set_label(&full);
+    }
+
+    fn update_button_sensitivity(&self) {
+        let busy = self.op_busy.get();
+        if let Some(field) = self.key_field.upgrade() {
+            field.set_sensitive(!busy);
+        }
+        if let Some(btn) = self.key_save.upgrade() {
+            btn.set_sensitive(!busy);
+        }
+        if let Some(btn) = self.key_forget.upgrade() {
+            btn.set_sensitive(!busy && (!self.keyring_known.get() || self.has_keyring_pw.get()));
+        }
+        for weak in [
+            &self.migrate_btn,
+            &self.remove_legacy_btn,
+            &self.remove_invalid_btn,
+            &self.recheck_btn,
+        ] {
+            if let Some(btn) = weak.upgrade() {
+                btn.set_sensitive(!busy);
+            }
+        }
+        if busy {
+            if let Some(sw) = self.encrypt.upgrade() {
+                sw.set_sensitive(false);
+            }
+        }
+    }
+
+    fn refresh_ui(&self) {
+        self.has_env_pw
+            .set(korterm_record::env_password().is_some());
+        self.update_keyring_label();
+        let busy = self.op_busy.get();
+        let set_vis = |weak: &WeakRef<gtk4::Button>, visible: bool| {
+            if let Some(btn) = weak.upgrade() {
+                btn.set_visible(visible);
+            }
+        };
+        match korterm_record::inspect_config() {
+            Ok(settings) => {
+                self.has_env_pw.set(settings.has_env_password);
+                self.update_keyring_label();
+                if let Some(frame) = self.banner_frame.upgrade() {
+                    frame.set_visible(false);
+                }
+                set_vis(&self.migrate_btn, false);
+                set_vis(&self.remove_legacy_btn, false);
+                set_vis(&self.remove_invalid_btn, false);
+                set_vis(&self.recheck_btn, false);
+                if let Some(sw) = self.encrypt.upgrade() {
+                    self.updating_switch.set(true);
+                    sw.set_active(settings.encrypted);
+                    self.updating_switch.set(false);
+                    sw.set_sensitive(!busy);
+                }
+            }
+            Err(RecordingConfigError::PlaintextPasswordForbidden { path }) => {
+                if let Some(sw) = self.encrypt.upgrade() {
+                    sw.set_sensitive(false);
+                }
+                if let Some(frame) = self.banner_frame.upgrade() {
+                    frame.set_visible(true);
+                }
+                set_vis(&self.recheck_btn, false);
+                let kind = korterm_record::inspect_legacy_password_kind()
+                    .unwrap_or(LegacyPasswordKind::InvalidValue);
+                match kind {
+                    LegacyPasswordKind::Secret => {
+                        if let Some(label) = self.banner_label.upgrade() {
+                            label.set_label(&legacy_secret_banner_text(&path));
+                        }
+                        set_vis(&self.migrate_btn, true);
+                        set_vis(&self.remove_legacy_btn, true);
+                        set_vis(&self.remove_invalid_btn, false);
+                    }
+                    LegacyPasswordKind::InvalidValue | LegacyPasswordKind::None => {
+                        if let Some(label) = self.banner_label.upgrade() {
+                            label.set_label(&legacy_invalid_banner_text(&path));
+                        }
+                        set_vis(&self.migrate_btn, false);
+                        set_vis(&self.remove_legacy_btn, false);
+                        set_vis(&self.remove_invalid_btn, true);
+                    }
+                }
+            }
+            Err(other) => {
+                if let Some(sw) = self.encrypt.upgrade() {
+                    sw.set_sensitive(false);
+                }
+                if let Some(frame) = self.banner_frame.upgrade() {
+                    frame.set_visible(true);
+                }
+                if let Some(label) = self.banner_label.upgrade() {
+                    label.set_label(&crate::record::format_config_error(&other));
+                }
+                set_vis(&self.migrate_btn, false);
+                set_vis(&self.remove_legacy_btn, false);
+                set_vis(&self.remove_invalid_btn, false);
+                set_vis(&self.recheck_btn, true);
+            }
+        }
+        self.update_button_sensitivity();
+    }
+}
+
+fn legacy_secret_banner_text(path: &std::path::Path) -> String {
+    if is_russian() {
+        format!(
+            "В {} найден открытый пароль («encryption.password»), что запрещено политикой \
+             безопасности. Перенесите пароль в системное хранилище ключей или удалите это поле.",
+            path.display()
+        )
+    } else {
+        format!(
+            "Plaintext \"encryption.password\" found in {}, which is not allowed. Move it to \
+             the system keyring or remove this field from the file.",
+            path.display()
+        )
+    }
+}
+
+fn legacy_invalid_banner_text(path: &std::path::Path) -> String {
+    if is_russian() {
+        format!(
+            "В {} найдено некорректное или пустое поле «encryption.password», что запрещено. \
+             Удалите это поле из файла конфигурации.",
+            path.display()
+        )
+    } else {
+        format!(
+            "Invalid or empty \"encryption.password\" field found in {}, which is not allowed. \
+             Remove this field from the configuration file.",
+            path.display()
+        )
+    }
+}
+
+const RECORD_STYLE: &str = r#"
+.record-plugin-settings button {
+    min-width: 26px;
+    min-height: 28px;
+    padding: 4px 10px;
+    margin: 0;
+}
+"#;
+
+/// The settings of the session recording plugin: recording everything always, shortcut,
+/// encryption configuration and system keyring password management.
 fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
+    crate::chrome_theme::register(RECORD_STYLE);
     let grid = grid();
 
+    let always_label = text("Record everything, always", "Всегда записывать всё");
     let always = switch(state.borrow().record_always, {
         let edit = Rc::clone(edit);
         move |on: bool| edit(&move |s: &mut Settings| s.record_always = on)
     });
     always.set_halign(gtk4::Align::Start);
-    row(
-        &grid,
-        0,
-        text("Record everything, always", "Всегда записывать всё"),
-        &always,
-    );
+    always.update_property(&[gtk4::accessible::Property::Label(always_label)]);
+    row(&grid, 0, always_label, &always);
 
     let (key, reset) = shortcut_buttons(state, edit, "record-tab", "");
     let keys = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -568,11 +828,505 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
     keys.append(&reset);
     row(&grid, 1, text("Record the tab", "Записать вкладку"), &keys);
 
+    let encrypt_label = text("Encrypt new recordings", "Шифровать новые записи");
+    let encrypt = gtk4::Switch::new();
+    encrypt.set_widget_name("record-encrypt-switch");
+    encrypt.set_halign(gtk4::Align::Start);
+    encrypt.update_property(&[gtk4::accessible::Property::Label(encrypt_label)]);
+    row(&grid, 2, encrypt_label, &encrypt);
+
+    let password_label = text("Recording password", "Пароль записей");
+    let key_field = gtk4::PasswordEntry::new();
+    key_field.set_show_peek_icon(true);
+    key_field.set_hexpand(true);
+    key_field.update_property(&[gtk4::accessible::Property::Label(password_label)]);
+    key_field.set_placeholder_text(Some(text(
+        "Password for system keyring",
+        "Пароль для системного хранилища ключей",
+    )));
+    let key_save = gtk4::Button::with_label(text("Save", "Сохранить"));
+    key_save.set_size_request(26, 28);
+    let key_forget = gtk4::Button::with_label(text("Forget", "Забыть"));
+    key_forget.set_size_request(26, 28);
+    let key_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+    key_box.append(&key_field);
+    key_box.append(&key_save);
+    key_box.append(&key_forget);
+    row(&grid, 3, password_label, &key_box);
+
+    key_field.connect_unmap(|entry| entry.set_text(""));
+
+    let keyring_label = gtk4::Label::new(None);
+    keyring_label.set_xalign(0.0);
+    keyring_label.set_wrap(true);
+    keyring_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    keyring_label.set_width_chars(1);
+    keyring_label.set_max_width_chars(56);
+    keyring_label.add_css_class("dim-label");
+    keyring_label.set_margin_top(4);
+    keyring_label.set_margin_start(12);
+    keyring_label.set_margin_end(12);
+
+    let status_label = gtk4::Label::new(None);
+    status_label.set_widget_name("record-status-label");
+    status_label.set_xalign(0.0);
+    status_label.set_wrap(true);
+    status_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    status_label.set_width_chars(1);
+    status_label.set_max_width_chars(56);
+    status_label.add_css_class("dim-label");
+    status_label.set_margin_top(4);
+    status_label.set_margin_start(12);
+    status_label.set_margin_end(12);
+    status_label.set_visible(false);
+
+    let banner_label = gtk4::Label::new(None);
+    banner_label.set_xalign(0.0);
+    banner_label.set_wrap(true);
+    banner_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    banner_label.set_width_chars(1);
+    banner_label.set_max_width_chars(56);
+    banner_label.add_css_class("error");
+
+    let migrate_btn = gtk4::Button::with_label(text(
+        "Move password to keyring",
+        "Перенести пароль в хранилище ключей",
+    ));
+    migrate_btn.set_widget_name("record-migrate-button");
+    migrate_btn.add_css_class("suggested-action");
+    migrate_btn.set_size_request(26, 28);
+    migrate_btn.set_halign(gtk4::Align::Start);
+
+    let remove_legacy_btn =
+        gtk4::Button::with_label(text("Remove from config.json", "Удалить из config.json"));
+    remove_legacy_btn.set_widget_name("record-remove-legacy-button");
+    remove_legacy_btn.set_size_request(26, 28);
+    remove_legacy_btn.set_halign(gtk4::Align::Start);
+
+    let remove_invalid_btn = gtk4::Button::with_label(text(
+        "Remove invalid password field",
+        "Удалить некорректное поле password",
+    ));
+    remove_invalid_btn.set_widget_name("record-remove-invalid-button");
+    remove_invalid_btn.set_size_request(26, 28);
+    remove_invalid_btn.set_halign(gtk4::Align::Start);
+
+    let recheck_btn = gtk4::Button::with_label(text("Re-check", "Проверить снова"));
+    recheck_btn.set_widget_name("record-recheck-button");
+    recheck_btn.set_size_request(26, 28);
+    recheck_btn.set_halign(gtk4::Align::Start);
+
+    let banner_actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    banner_actions.set_halign(gtk4::Align::Start);
+    banner_actions.append(&migrate_btn);
+    banner_actions.append(&remove_legacy_btn);
+    banner_actions.append(&remove_invalid_btn);
+    banner_actions.append(&recheck_btn);
+
+    let banner_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    banner_box.set_margin_top(10);
+    banner_box.set_margin_bottom(10);
+    banner_box.set_margin_start(12);
+    banner_box.set_margin_end(12);
+    banner_box.append(&banner_label);
+    banner_box.append(&banner_actions);
+
+    let banner_frame = gtk4::Frame::new(None);
+    banner_frame.set_widget_name("record-config-banner");
+    banner_frame.set_margin_top(8);
+    banner_frame.set_margin_start(12);
+    banner_frame.set_margin_end(12);
+    banner_frame.set_child(Some(&banner_box));
+    banner_frame.set_visible(false);
+
+    let controls = Rc::new(RecordControls {
+        encrypt: encrypt.downgrade(),
+        key_field: key_field.downgrade(),
+        key_save: key_save.downgrade(),
+        key_forget: key_forget.downgrade(),
+        keyring_label: keyring_label.downgrade(),
+        status_label: status_label.downgrade(),
+        banner_frame: banner_frame.downgrade(),
+        banner_label: banner_label.downgrade(),
+        migrate_btn: migrate_btn.downgrade(),
+        remove_legacy_btn: remove_legacy_btn.downgrade(),
+        remove_invalid_btn: remove_invalid_btn.downgrade(),
+        recheck_btn: recheck_btn.downgrade(),
+        updating_switch: Cell::new(false),
+        has_keyring_pw: Cell::new(false),
+        keyring_known: Cell::new(false),
+        has_env_pw: Cell::new(korterm_record::env_password().is_some()),
+        status_is_hint: Cell::new(false),
+        op_busy: Cell::new(false),
+        op_gen: Cell::new(0),
+    });
+
+    OPEN_RECORD_CONTROLS.with(|list| {
+        let mut guard = list.borrow_mut();
+        guard.retain(|weak| weak.strong_count() > 0);
+        guard.push(Rc::downgrade(&controls));
+    });
+
+    controls.refresh_ui();
+
+    // Initial asynchronous Secret Service status check. A newer user action advances `op_gen`
+    // or closing the dialog drops widgets, superseding this result cleanly.
+    {
+        let controls = Rc::clone(&controls);
+        let initial_gen = controls.op_gen.get();
+        glib::spawn_future_local(async move {
+            let result = crate::keyring::lookup_recording_password().await;
+            if controls.op_gen.get() != initial_gen || controls.encrypt.upgrade().is_none() {
+                return;
+            }
+            controls.keyring_known.set(true);
+            match result {
+                Ok(pw) => {
+                    let present = pw.as_ref().is_some_and(|p| !p.is_empty());
+                    controls.has_keyring_pw.set(present);
+                    crate::record::set_cached_keyring_password(pw);
+                    if present && controls.status_is_hint.get() {
+                        controls.set_status(false, "");
+                    }
+                }
+                Err(err) => {
+                    controls.has_keyring_pw.set(false);
+                    if !err.is_unavailable() {
+                        let msg = if is_russian() {
+                            format!("Не удалось проверить хранилище ключей: {err}")
+                        } else {
+                            format!("Could not check system keyring: {err}")
+                        };
+                        controls.set_status(true, &msg);
+                    }
+                }
+            }
+            controls.refresh_ui();
+        });
+    }
+
+    encrypt.connect_active_notify({
+        let controls = Rc::clone(&controls);
+        move |sw| {
+            if controls.updating_switch.get() {
+                return;
+            }
+            let on = sw.is_active();
+            match korterm_record::set_encryption_enabled(on) {
+                Ok(()) => {
+                    crate::notify_recording_config_changed();
+                    if on && !controls.has_keyring_pw.get() && !controls.has_env_pw.get() {
+                        controls.set_status(
+                            false,
+                            text(
+                                "Encryption enabled in config.json. Save a recording password above (or set KORTERM_RECORDINGS_PASSWORD) before recording.",
+                                "Шифрование включено в config.json. Сохраните пароль выше (или задайте KORTERM_RECORDINGS_PASSWORD) перед началом записи.",
+                            ),
+                        );
+                        controls.status_is_hint.set(true);
+                    } else if on {
+                        controls.set_status(
+                            false,
+                            text(
+                                "Encryption enabled for new recordings.",
+                                "Шифрование новых записей включено.",
+                            ),
+                        );
+                    } else {
+                        controls.set_status(
+                            false,
+                            text(
+                                "Encryption disabled for new recordings.",
+                                "Шифрование новых записей отключено.",
+                            ),
+                        );
+                    }
+                }
+                Err(err) => {
+                    controls.updating_switch.set(true);
+                    sw.set_active(!on);
+                    controls.updating_switch.set(false);
+                    let msg = crate::record::format_config_error(&err);
+                    controls.set_status(true, &msg);
+                }
+            }
+            controls.refresh_ui();
+        }
+    });
+
+    let save_password: Rc<dyn Fn()> = {
+        let controls = Rc::clone(&controls);
+        Rc::new(move || {
+            if controls.op_busy.get() {
+                return;
+            }
+            let Some(field) = controls.key_field.upgrade() else {
+                return;
+            };
+            let password = Zeroizing::new(field.text().to_string());
+            field.set_text("");
+            if password.is_empty() {
+                controls.set_status(
+                    true,
+                    text("Enter a password first.", "Сначала введите пароль."),
+                );
+                return;
+            }
+            let gen = controls.begin_op();
+            let controls = Rc::clone(&controls);
+            glib::spawn_future_local(async move {
+                let stored = crate::keyring::store_recording_password(&password).await;
+                if controls.op_gen.get() != gen {
+                    return;
+                }
+                match stored {
+                    Ok(()) => {
+                        crate::record::set_cached_keyring_password(Some(password));
+                        controls.keyring_known.set(true);
+                        controls.has_keyring_pw.set(true);
+                        controls.set_status(
+                            false,
+                            text(
+                                "Recording password saved in system keyring.",
+                                "Пароль записей сохранён в системном хранилище ключей.",
+                            ),
+                        );
+                        crate::notify_recording_config_changed();
+                    }
+                    Err(err) => {
+                        let msg = if is_russian() {
+                            format!("Не удалось сохранить пароль: {err}")
+                        } else {
+                            format!("Could not save recording password: {err}")
+                        };
+                        controls.set_status(true, &msg);
+                    }
+                }
+                controls.end_op();
+            });
+        })
+    };
+    {
+        let save_password = Rc::clone(&save_password);
+        key_save.connect_clicked(move |_| save_password());
+    }
+    key_field.connect_activate(move |_| save_password());
+
+    key_forget.connect_clicked({
+        let controls = Rc::clone(&controls);
+        move |_| {
+            if controls.op_busy.get() {
+                return;
+            }
+            let gen = controls.begin_op();
+            let controls = Rc::clone(&controls);
+            glib::spawn_future_local(async move {
+                let removed = crate::keyring::remove_recording_password().await;
+                if controls.op_gen.get() != gen {
+                    return;
+                }
+                match removed {
+                    Ok(()) => {
+                        crate::record::set_cached_keyring_password(None);
+                        controls.keyring_known.set(true);
+                        controls.has_keyring_pw.set(false);
+                        controls.set_status(
+                            false,
+                            text(
+                                "Saved recording password forgotten.",
+                                "Сохранённый пароль записей удалён.",
+                            ),
+                        );
+                        crate::notify_recording_config_changed();
+                    }
+                    Err(err) => {
+                        let msg = if is_russian() {
+                            format!("Не удалось удалить пароль: {err}")
+                        } else {
+                            format!("Could not forget recording password: {err}")
+                        };
+                        controls.set_status(true, &msg);
+                    }
+                }
+                controls.end_op();
+            });
+        }
+    });
+
+    migrate_btn.connect_clicked({
+        let controls = Rc::clone(&controls);
+        move |_| {
+            if controls.op_busy.get() {
+                return;
+            }
+            match korterm_record::read_legacy_password() {
+                Ok(LegacyPassword::Secret(secret)) => {
+                    let gen = controls.begin_op();
+                    let controls = Rc::clone(&controls);
+                    glib::spawn_future_local(async move {
+                        let stored = crate::keyring::store_recording_password(&secret).await;
+                        if controls.op_gen.get() != gen {
+                            return;
+                        }
+                        match stored {
+                            Ok(()) => {
+                                controls.keyring_known.set(true);
+                                controls.has_keyring_pw.set(true);
+                                crate::record::set_cached_keyring_password(Some(secret));
+                                match korterm_record::strip_legacy_password(None) {
+                                    Ok(()) => {
+                                        controls.set_status(
+                                            false,
+                                            text(
+                                                "Password moved to system keyring and removed from config.json.",
+                                                "Пароль перенесён в системное хранилище ключей и удалён из config.json.",
+                                            ),
+                                        );
+                                        crate::notify_recording_config_changed();
+                                    }
+                                    Err(err) => {
+                                        let msg = crate::record::format_config_error(&err);
+                                        controls.set_status(true, &msg);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                let msg = if is_russian() {
+                                    format!(
+                                        "Не удалось сохранить пароль в хранилище ключей; config.json не изменён: {err}"
+                                    )
+                                } else {
+                                    format!(
+                                        "Could not save password to system keyring; config.json was left unchanged: {err}"
+                                    )
+                                };
+                                controls.set_status(true, &msg);
+                            }
+                        }
+                        controls.end_op();
+                    });
+                }
+                Ok(_) => controls.refresh_ui(),
+                Err(err) => {
+                    let msg = crate::record::format_config_error(&err);
+                    controls.set_status(true, &msg);
+                    controls.refresh_ui();
+                }
+            }
+        }
+    });
+
+    remove_legacy_btn.connect_clicked({
+        let controls = Rc::clone(&controls);
+        move |btn| {
+            if controls.op_busy.get() {
+                return;
+            }
+            let parent = btn.root().and_downcast::<gtk4::Window>();
+            let controls = Rc::clone(&controls);
+            crate::modal::confirm(
+                parent.as_ref(),
+                text(
+                    "Remove plaintext password from config.json?",
+                    "Удалить открытый пароль из config.json?",
+                ),
+                text(
+                    "Removing encryption.password without moving it to the keyring keeps encryption settings as they are, and opening existing encrypted recordings will still require entering that password.",
+                    "Удаление encryption.password без переноса в хранилище ключей оставит настройки шифрования как есть; для просмотра существующих зашифрованных записей по-прежнему понадобится этот пароль.",
+                ),
+                text("Cancel", "Отмена"),
+                text("Remove", "Удалить"),
+                crate::modal::ConfirmStyle::Destructive,
+                move |accepted| {
+                    if !accepted {
+                        return;
+                    }
+                    match korterm_record::strip_legacy_password(None) {
+                        Ok(()) => {
+                            controls.set_status(
+                                false,
+                                text(
+                                    "Plaintext password removed from config.json.",
+                                    "Открытый пароль удалён из config.json.",
+                                ),
+                            );
+                            crate::notify_recording_config_changed();
+                        }
+                        Err(err) => {
+                            let msg = crate::record::format_config_error(&err);
+                            controls.set_status(true, &msg);
+                        }
+                    }
+                    controls.refresh_ui();
+                },
+            );
+        }
+    });
+
+    remove_invalid_btn.connect_clicked({
+        let controls = Rc::clone(&controls);
+        move |_| {
+            if controls.op_busy.get() {
+                return;
+            }
+            match korterm_record::inspect_legacy_password_kind() {
+                Ok(LegacyPasswordKind::InvalidValue | LegacyPasswordKind::None) => {
+                    match korterm_record::strip_legacy_password(None) {
+                        Ok(()) => {
+                            controls.set_status(
+                                false,
+                                text(
+                                    "Invalid password field removed from config.json.",
+                                    "Некорректное поле password удалено из config.json.",
+                                ),
+                            );
+                            crate::notify_recording_config_changed();
+                        }
+                        Err(err) => {
+                            let msg = crate::record::format_config_error(&err);
+                            controls.set_status(true, &msg);
+                        }
+                    }
+                }
+                Ok(LegacyPasswordKind::Secret) => {
+                    controls.set_status(
+                        true,
+                        text(
+                            "config.json now contains a non-empty password; choose Move or Remove above.",
+                            "В config.json теперь указан непустой пароль; выберите перенос или удаление выше.",
+                        ),
+                    );
+                }
+                Err(err) => {
+                    let msg = crate::record::format_config_error(&err);
+                    controls.set_status(true, &msg);
+                }
+            }
+            controls.refresh_ui();
+        }
+    });
+
+    recheck_btn.connect_clicked({
+        let controls = Rc::clone(&controls);
+        move |_| {
+            if controls.op_busy.get() {
+                return;
+            }
+            crate::notify_recording_config_changed();
+            controls.refresh_ui();
+        }
+    });
+
     let recordings =
         gtk4::Button::with_label(text("Open session recordings…", "Открыть записи сеансов…"));
-    recordings.set_action_name(Some("win.show-recordings"));
+    recordings.set_widget_name("record-open-recordings-button");
+    recordings.set_size_request(26, 28);
+    recordings.connect_clicked(|btn| {
+        let parent = btn.root().and_downcast::<gtk4::Window>();
+        crate::open_session_recordings(parent.as_ref());
+    });
     recordings.set_halign(gtk4::Align::Start);
-    recordings.set_margin_top(8);
+    recordings.set_margin_top(10);
     recordings.set_margin_start(12);
 
     let note = plugin_note(text(
@@ -581,19 +1335,26 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
          kept. KorTerm records each pane itself; an external korec executable is not required. \
          Recordings use korecord's format and are filed under the SSH host or “korterm”. They are \
          kept in KorTerm's own storage, so korec does not list them. With “Record everything, always” \
-         every pane of every window is recorded from its start. Encrypted recordings need the \
-          KORTERM_RECORDINGS_PASSWORD set.",
+         every pane of every window is recorded from its start. When encryption is enabled, KorTerm \
+         reads the password from the system keyring (Secret Service) or from KORTERM_RECORDINGS_PASSWORD; \
+         plaintext passwords in config.json are refused.",
         "Записывается содержимое экрана терминала, а не нажатия клавиш: введённый текст \
          сохраняется так, как он отображается на экране, а пароль, вводимый в скрытом поле, не \
          сохраняется. KorTerm самостоятельно записывает каждую область; внешний исполняемый файл \
          korec не требуется. Записи используют формат korecord и сохраняются для SSH-узла или \
          «korterm». Они находятся в собственном хранилище KorTerm, поэтому korec их не выводит. \
          При включённом параметре «Всегда записывать всё» каждая область каждого окна записывается \
-          с момента запуска. Для зашифрованных записей нужна переменная KORTERM_RECORDINGS_PASSWORD.",
+         с момента запуска. При включённом шифровании KorTerm берёт пароль из системного хранилища \
+         ключей (Secret Service) или из переменной KORTERM_RECORDINGS_PASSWORD; открытые пароли в \
+         config.json отклоняются.",
     ));
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.add_css_class("record-plugin-settings");
     column.append(&grid);
+    column.append(&keyring_label);
+    column.append(&status_label);
+    column.append(&banner_frame);
     column.append(&recordings);
     column.append(&note);
     column.upcast()
@@ -1262,6 +2023,302 @@ mod tests {
                 "selecting a command must not resize the dialog"
             );
         }
+        window.close();
+        parent.close();
+    }
+
+    struct RecordTestEnv {
+        root: std::path::PathBuf,
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl RecordTestEnv {
+        fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let root = std::env::temp_dir().join(format!(
+                "korterm-ui-record-{tag}-{}-{nanos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("config/korterm/recordings")).unwrap();
+            std::fs::create_dir_all(root.join("data")).unwrap();
+            let saved = [
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "KORTERM_RECORDINGS_DATA_DIR",
+                "KORTERM_RECORDINGS_PASSWORD",
+                "DBUS_SESSION_BUS_ADDRESS",
+            ]
+            .into_iter()
+            .map(|name| (name, std::env::var_os(name)))
+            .collect();
+            unsafe {
+                std::env::set_var("HOME", root.join("home"));
+                std::env::set_var("XDG_CONFIG_HOME", root.join("config"));
+                std::env::set_var("KORTERM_RECORDINGS_DATA_DIR", root.join("data"));
+                std::env::remove_var("KORTERM_RECORDINGS_PASSWORD");
+                std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
+            }
+            Self { root, saved }
+        }
+
+        fn config_path(&self) -> std::path::PathBuf {
+            self.root.join("config/korterm/recordings/config.json")
+        }
+    }
+
+    impl Drop for RecordTestEnv {
+        fn drop(&mut self) {
+            unsafe {
+                for (name, val) in &self.saved {
+                    match val {
+                        Some(val) => std::env::set_var(name, val),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn named_widget(root: &gtk4::Widget, name: &str) -> Option<gtk4::Widget> {
+        if root.widget_name() == name {
+            return Some(root.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(widget) = child {
+            if let Some(found) = named_widget(&widget, name) {
+                return Some(found);
+            }
+            child = widget.next_sibling();
+        }
+        None
+    }
+
+    fn wait_mapped_and_allocated(
+        window: &gtk4::Window,
+        widget: &impl IsA<gtk4::Widget>,
+        pump: &impl Fn(u64),
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while std::time::Instant::now() < deadline {
+            pump(25);
+            if window.is_mapped() && widget.as_ref().width() > 0 && widget.as_ref().height() > 0 {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_record_settings_shows_legacy_password_banner_and_cleans_config() {
+        use std::os::unix::fs::PermissionsExt;
+        gtk4::init().expect("VM GTK display");
+        let env = RecordTestEnv::new("legacy");
+        let pump = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        std::fs::write(
+            env.config_path(),
+            r#"{"encryption":{"enabled":true,"password":"dummy-legacy-test-value"}}"#,
+        )
+        .unwrap();
+
+        let parent = gtk4::Window::new();
+        parent.set_default_size(900, 700);
+        parent.present();
+        pump(150);
+        let state = Rc::new(RefCell::new(Settings::default()));
+        let edit: Edit = Rc::new(|_| {});
+        let content = configure_record(&state, &edit);
+        let window = plugin_dialog(&parent, "Session recording", &content);
+
+        let banner = named_widget(&content, "record-config-banner").expect("banner");
+        let encrypt = named_widget(&content, "record-encrypt-switch")
+            .unwrap()
+            .downcast::<gtk4::Switch>()
+            .unwrap();
+        let migrate = named_widget(&content, "record-migrate-button")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        let remove_legacy = named_widget(&content, "record-remove-legacy-button")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        let open_recordings = named_widget(&content, "record-open-recordings-button")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+
+        wait_mapped_and_allocated(&window, &migrate, &pump);
+
+        assert!(banner.is_visible());
+        assert!(!encrypt.is_sensitive());
+        assert!(migrate.is_visible());
+        assert!(remove_legacy.is_visible());
+        assert!(open_recordings.is_visible() && open_recordings.is_sensitive());
+        assert!(
+            migrate.width() >= 26 && migrate.height() >= 28,
+            "migrate allocation=({}, {}), mapped={}",
+            migrate.width(),
+            migrate.height(),
+            window.is_mapped()
+        );
+        assert!(
+            remove_legacy.width() >= 26 && remove_legacy.height() >= 28,
+            "remove_legacy allocation=({}, {}), mapped={}",
+            remove_legacy.width(),
+            remove_legacy.height(),
+            window.is_mapped()
+        );
+
+        let scroll = window
+            .child()
+            .unwrap()
+            .downcast::<gtk4::Box>()
+            .unwrap()
+            .first_child()
+            .unwrap()
+            .downcast::<gtk4::ScrolledWindow>()
+            .unwrap();
+        let horiz = scroll.hadjustment();
+        assert!(
+            horiz.upper() <= horiz.page_size() + 1.0,
+            "record dialog requires horizontal scroll: {} > {}",
+            horiz.upper(),
+            horiz.page_size()
+        );
+        window.close();
+        pump(100);
+
+        // Invalid-value legacy password offers direct removal and restores switch usability.
+        std::fs::write(
+            env.config_path(),
+            r#"{"encryption":{"enabled":true,"password":123}}"#,
+        )
+        .unwrap();
+        let content2 = configure_record(&state, &edit);
+        let window2 = plugin_dialog(&parent, "Session recording", &content2);
+
+        let banner2 = named_widget(&content2, "record-config-banner").unwrap();
+        let encrypt2 = named_widget(&content2, "record-encrypt-switch")
+            .unwrap()
+            .downcast::<gtk4::Switch>()
+            .unwrap();
+        let remove_invalid = named_widget(&content2, "record-remove-invalid-button")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+        wait_mapped_and_allocated(&window2, &remove_invalid, &pump);
+
+        assert!(banner2.is_visible());
+        assert!(!encrypt2.is_sensitive());
+        assert!(remove_invalid.is_visible());
+        assert!(!named_widget(&content2, "record-migrate-button")
+            .unwrap()
+            .is_visible());
+
+        remove_invalid.emit_clicked();
+        pump(150);
+        assert!(!banner2.is_visible());
+        assert!(encrypt2.is_sensitive());
+        assert!(encrypt2.is_active());
+        assert_eq!(
+            std::fs::metadata(env.config_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        encrypt2.set_active(false);
+        pump(150);
+        let written: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(env.config_path()).unwrap()).unwrap();
+        assert!(written["encryption"].get("password").is_none());
+        assert_eq!(written["encryption"]["enabled"], false);
+
+        window2.close();
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_record_settings_invalid_json_shows_error_and_rechecks() {
+        gtk4::init().expect("VM GTK display");
+        let env = RecordTestEnv::new("invalid-json");
+        let pump = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+
+        std::fs::write(env.config_path(), "{").unwrap();
+
+        let parent = gtk4::Window::new();
+        parent.set_default_size(900, 700);
+        parent.present();
+        pump(150);
+        let state = Rc::new(RefCell::new(Settings::default()));
+        let edit: Edit = Rc::new(|_| {});
+        let content = configure_record(&state, &edit);
+        let window = plugin_dialog(&parent, "Session recording", &content);
+
+        let banner = named_widget(&content, "record-config-banner").expect("banner");
+        let encrypt = named_widget(&content, "record-encrypt-switch")
+            .unwrap()
+            .downcast::<gtk4::Switch>()
+            .unwrap();
+        let recheck = named_widget(&content, "record-recheck-button")
+            .unwrap()
+            .downcast::<gtk4::Button>()
+            .unwrap();
+
+        wait_mapped_and_allocated(&window, &recheck, &pump);
+
+        assert!(banner.is_visible());
+        assert!(!encrypt.is_sensitive());
+        assert!(recheck.is_visible());
+
+        let mut labels = Vec::new();
+        fn collect_labels(w: &gtk4::Widget, out: &mut Vec<String>) {
+            if let Some(l) = w.downcast_ref::<gtk4::Label>() {
+                out.push(l.label().to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                collect_labels(&child, out);
+                c = child.next_sibling();
+            }
+        }
+        collect_labels(&banner, &mut labels);
+        assert!(
+            labels
+                .iter()
+                .any(|t| t.contains(&env.config_path().display().to_string())),
+            "error banner should name config path: {labels:?}"
+        );
+
+        std::fs::write(env.config_path(), r#"{"encryption":{"enabled":true}}"#).unwrap();
+        recheck.emit_clicked();
+        pump(150);
+
+        assert!(!banner.is_visible());
+        assert!(encrypt.is_sensitive());
+        assert!(encrypt.is_active());
+
         window.close();
         parent.close();
     }

@@ -32,20 +32,51 @@ impl Parent {
     }
 }
 
-/// The resolved form of the longest existing ancestor of the data directory that `path` lies
-/// under, and how many components of `path` it covers.
-fn trusted_prefix(path: &Path) -> Option<(PathBuf, usize)> {
-    let base = super::config::data_dir();
-    if !base.is_absolute() || !path.starts_with(&base) {
-        return None;
+fn absolutize(path: &Path) -> Option<PathBuf> {
+    let raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            Component::CurDir => {}
+            other => normalized.push(other),
+        }
     }
-    let mut ancestor = base.as_path();
+    Some(normalized)
+}
+
+fn longest_existing_ancestor(target: &Path) -> Option<(PathBuf, usize)> {
+    let mut ancestor = target;
     loop {
         if let Ok(resolved) = ancestor.canonicalize() {
             return Some((resolved, ancestor.components().count()));
         }
         ancestor = ancestor.parent()?;
     }
+}
+
+/// The resolved form of the longest existing ancestor of the data directory (or, for config
+/// paths, `config_base()` so `korterm/recordings` itself cannot be a symlink) that `path` lies
+/// under, and how many components of `path` it covers.
+fn trusted_prefix(path: &Path) -> Option<(PathBuf, usize)> {
+    // Check config paths first without reading `config.json`, avoiding any recursion through
+    // `config::data_dir()` -> `load_config()` -> `Parent::open(config_file())`.
+    if let (Some(config_dir), Some(config_base)) = (
+        absolutize(&super::config::config_dir()),
+        absolutize(&super::config::config_base()),
+    ) {
+        if path.starts_with(&config_dir) {
+            return longest_existing_ancestor(&config_base);
+        }
+    }
+    let base = super::config::data_dir();
+    if !base.is_absolute() || !path.starts_with(&base) {
+        return None;
+    }
+    longest_existing_ancestor(&base)
 }
 
 pub(crate) fn directory(path: &Path, create: bool) -> io::Result<File> {
@@ -122,10 +153,34 @@ mod tests {
         let link = sandbox.dir.join("link");
         symlink(&real, &link).unwrap();
         let data = link.join("recordings");
-        std::env::set_var("KORTERM_RECORDINGS_DATA_DIR", &data);
+        unsafe {
+            std::env::set_var("KORTERM_RECORDINGS_DATA_DIR", &data);
+        }
         super::super::config::make_private_dirs(&data.join("host")).unwrap();
         assert!(real.join("recordings/host").is_dir());
         symlink(&real, data.join("escape")).unwrap();
         assert!(super::directory(&data.join("escape").join("x"), true).is_err());
+    }
+
+    #[test]
+    fn a_symlink_above_config_dir_is_followed_but_korterm_or_recordings_is_not() {
+        let sandbox = Sandbox::new("boundary-config-symlink");
+        let root = sandbox.dir.parent().unwrap();
+        let real = root.join("real-cfg");
+        std::fs::create_dir_all(&real).unwrap();
+        let cfg_link = root.join("cfg-link");
+        symlink(&real, &cfg_link).unwrap();
+        unsafe {
+            std::env::set_var("XDG_CONFIG_HOME", &cfg_link);
+        }
+
+        let cfg_dir = super::super::config::config_dir();
+        super::super::config::make_private_dirs(&cfg_dir).unwrap();
+        assert!(real.join("korterm/recordings").is_dir());
+
+        // Replacing `recordings` with a symlink must be refused via O_NOFOLLOW.
+        std::fs::remove_dir_all(real.join("korterm/recordings")).unwrap();
+        symlink(&real, real.join("korterm/recordings")).unwrap();
+        assert!(super::directory(&cfg_dir, false).is_err());
     }
 }
