@@ -152,6 +152,7 @@ pub fn open(
     ))]);
     apply_font(&view, family, points);
     let buffer = view.buffer();
+    crate::ai_markdown::apply_shell_buffer(&buffer);
     let scroll = gtk4::ScrolledWindow::builder()
         .child(&view)
         .hexpand(true)

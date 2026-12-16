@@ -322,6 +322,54 @@ popover.ai-dialog-menu button:hover { background-color: #434c5e; color: #eceff4;
     background-color: #3b4252;
     color: #d8dee9;
 }
+.ai-panel .ai-command-header {
+    margin-bottom: 2px;
+}
+.ai-panel .ai-command-card button {
+    min-height: 28px;
+    min-width: 26px;
+}
+.ai-panel .ai-command-card button.ai-quick-button {
+    min-height: 28px;
+    min-width: 26px;
+    padding: 0 7px;
+    font-size: 0.85em;
+    border-radius: 6px;
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid alpha(#d8dee9, 0.22);
+    color: #d8dee9;
+    box-shadow: none;
+}
+.ai-panel .ai-command-card button.ai-quick-button:hover {
+    background-color: #434c5e;
+    border-color: alpha(#d8dee9, 0.36);
+    color: #eceff4;
+}
+.ai-panel .ai-command-card button.ai-quick-button image {
+    -gtk-icon-size: 14px;
+}
+.ai-panel .ai-command-card button.ai-run-button {
+    background-image: none;
+    background-color: alpha(#fbfceb, 0.22);
+    border: 1px solid alpha(#fbfceb, 0.52);
+    color: #fbfcea;
+    box-shadow: none;
+}
+.ai-panel .ai-command-card button.ai-run-button:hover {
+    background-color: alpha(#fbfceb, 0.34);
+    border-color: alpha(#fbfceb, 0.78);
+    color: #fbfcea;
+}
+.ai-panel .ai-command-card button.ai-run-button label,
+.ai-panel .ai-command-card button.ai-run-button image {
+    color: inherit;
+}
+.ai-panel .ai-command-details {
+    margin-top: 4px;
+    padding-top: 6px;
+    border-top: 1px solid alpha(#d8dee9, 0.14);
+}
 .ai-panel .ai-command-capture-bar {
     background-color: #2e3440;
     color: #d8dee9;
@@ -536,6 +584,7 @@ struct CommandCaptureState {
     bound: Bound,
     generation: u64,
     command: String,
+    edited_command: Option<String>,
     handle: korterm_core::capture::Handle,
     tx: mpsc::Sender<Result<String, String>>,
     started_at: Instant,
@@ -725,6 +774,10 @@ impl AiPanel {
         chat_header.append(&chat_picker);
         let new_chat = crate::tabler_icons::named_button("korterm-tabler-plus-symbolic");
         new_chat.add_css_class("flat");
+        new_chat.update_property(&[gtk4::accessible::Property::Label(text(
+            "New conversation",
+            "Новый диалог",
+        ))]);
         new_chat.set_tooltip_text(Some(text("New conversation", "Новый диалог")));
         chat_header.append(&new_chat);
 
@@ -825,6 +878,10 @@ impl AiPanel {
             "korterm-tabler-history-symbolic",
         )));
         manage.add_css_class("flat");
+        manage.update_property(&[gtk4::accessible::Property::Label(text(
+            "Manage conversations",
+            "Управление диалогами",
+        ))]);
         manage.set_tooltip_text(Some(text("Manage conversations", "Управление диалогами")));
         manage.set_popover(Some(&conversation_menu));
         chat_header.append(&manage);
@@ -850,6 +907,10 @@ impl AiPanel {
         header.append(&profile_picker);
         let rebind = crate::tabler_icons::named_button("korterm-tabler-refresh-symbolic");
         rebind.add_css_class("flat");
+        rebind.update_property(&[gtk4::accessible::Property::Label(text(
+            "Read the focused pane from now on",
+            "Читать активную панель с этого момента",
+        ))]);
         rebind.set_tooltip_text(Some(text(
             "Read the focused pane from now on",
             "Читать активную панель с этого момента",
@@ -1428,6 +1489,8 @@ impl AiPanel {
     }
 
     pub fn hide(&self) {
+        self.inner.conversation_menu.popdown();
+        crate::chrome::hide_hover_preview_for_tree(self.widget.upcast_ref());
         self.inner.invalidate_pending_commands();
         self.inner
             .abort_command_capture(Some("refused: panel hidden"));
@@ -1623,9 +1686,10 @@ impl Inner {
     }
 
     fn stop_episode(&self) {
-        if let Some((bound, _, _)) = self.episode.borrow().as_ref() {
-            self.with_session_at(*bound, |session| session.stop_capture());
-        }
+        let Some((bound, _, _)) = self.episode.borrow().as_ref().cloned() else {
+            return;
+        };
+        self.with_session_at(bound, |session| session.stop_capture());
         self.capture_start.set_sensitive(false);
         self.capture_stop.set_sensitive(false);
         self.set_status(text(
@@ -1747,21 +1811,21 @@ impl Inner {
         }
         let target = self.describe_command_target(bound);
         let value = value.to_string();
-        let confirmed = value.clone();
         let authorization = self.command_authorization_stamp();
         let weak = self.this.borrow().clone();
         let parent = self.chat_picker.root().and_downcast::<gtk4::Window>();
-        present_transfer_confirmation(parent.as_ref(), &value, &target, move |yes| {
+        present_transfer_confirmation(parent.as_ref(), &value, &target, move |confirmed| {
             restore_button();
-            if !yes {
+            let Some(confirmed) = confirmed else {
                 return;
-            }
+            };
             let Some(inner) = weak.upgrade() else { return };
             inner.refresh_action_permissions();
             let sent = inner.enabled.get()
                 && inner.command_authorization_stamp() == authorization
                 && *inner.bound.borrow() == Some(bound)
                 && *inner.chat_id.borrow() == chat
+                && korterm_core::capture::transfer_text_is_allowed(&confirmed)
                 && if run {
                     inner.profiles.borrow().allow_command_run
                 } else {
@@ -4173,13 +4237,13 @@ impl Inner {
         let weak = self.this.borrow().clone();
         let parent = self.chat_picker.root().and_downcast::<gtk4::Window>();
         let target = self.describe_command_target(bound);
-        let confirmed = command.clone();
+        let original = command.clone();
         let authorization = self.command_authorization_stamp();
-        present_transfer_confirmation(parent.as_ref(), &command, &target, move |yes| {
-            if !yes {
+        present_transfer_confirmation(parent.as_ref(), &command, &target, move |confirmed| {
+            let Some(confirmed) = confirmed else {
                 let _ = tx.send(Ok("refused: user cancelled".to_string()));
                 return;
-            }
+            };
             let Some(inner) = weak.upgrade() else {
                 let _ = tx.send(Ok("refused: request ended; nothing queued".to_string()));
                 return;
@@ -4196,6 +4260,13 @@ impl Inner {
                 ));
                 return;
             }
+            if !korterm_core::capture::transfer_text_is_allowed(&confirmed) {
+                let _ = tx.send(Ok(
+                    "refused: command is not allowed; nothing queued".to_string()
+                ));
+                return;
+            }
+            let edited_command = (confirmed != original).then(|| confirmed.clone());
             let limit = inner.profiles.borrow().content_limits.episode_capture_kb as usize * 1024;
             let can_capture =
                 inner.episode.borrow().is_none() && inner.command_capture.borrow().is_none();
@@ -4219,13 +4290,20 @@ impl Inner {
             });
             match outcome {
                 Some((true, Some(handle))) => {
-                    inner.begin_command_capture(bound, generation, confirmed, handle, tx);
+                    inner.begin_command_capture(
+                        bound,
+                        generation,
+                        confirmed,
+                        edited_command,
+                        handle,
+                        tx,
+                    );
                 }
                 Some((true, None)) => {
-                    let _ = tx.send(Ok(
-                        "queued only: exact command text and one Enter were queued to the bound terminal. Output capture was unavailable because another capture is active."
-                            .to_string(),
-                    ));
+                    let _ = tx.send(Ok(format_queued_only_result(
+                        "Output capture was unavailable because another capture is active.",
+                        edited_command.as_deref(),
+                    )));
                 }
                 _ => {
                     let _ = tx.send(Ok(
@@ -4242,6 +4320,7 @@ impl Inner {
         bound: Bound,
         generation: u64,
         command: String,
+        edited_command: Option<String>,
         handle: korterm_core::capture::Handle,
         tx: mpsc::Sender<Result<String, String>>,
     ) {
@@ -4250,6 +4329,7 @@ impl Inner {
             bound,
             generation,
             command,
+            edited_command,
             handle,
             tx,
             started_at: now,
@@ -4312,10 +4392,10 @@ impl Inner {
             });
             state.handle.cancel_and_discard();
             self.command_capture_bar.set_visible(false);
-            let _ = state.tx.send(Ok(
-                "queued only: exact command text and one Enter were queued to the bound terminal. Output capture was skipped by the user."
-                    .to_string(),
-            ));
+            let _ = state.tx.send(Ok(format_queued_only_result(
+                "Output capture was skipped by the user.",
+                state.edited_command.as_deref(),
+            )));
             return glib::ControlFlow::Break;
         }
 
@@ -4384,7 +4464,8 @@ impl Inner {
         state.handle.cancel_and_discard();
 
         let max_chars = self.profiles.borrow().content_limits.attachment_chars as usize;
-        let (result, replacements) = format_command_tool_result(&snapshot, max_chars);
+        let (result, replacements) =
+            format_command_tool_result(&snapshot, max_chars, state.edited_command.as_deref());
         if !snapshot.text.trim().is_empty() {
             if let Some(running) = self.running.borrow_mut().as_mut() {
                 running.saw_terminal_output = true;
@@ -4400,6 +4481,15 @@ impl Inner {
                     "Вывод команды прикреплён (секреты скрыты).",
                 ));
             }
+        } else if replacements > 0 {
+            self.append_tool_note(text(
+                "↳ Secrets masked in edited command.",
+                "↳ Секреты скрыты в изменённой команде.",
+            ));
+            self.set_status(text(
+                "Edited command reported (secrets masked).",
+                "Изменённая команда передана (секреты скрыты).",
+            ));
         }
         let _ = state.tx.send(Ok(result));
     }
@@ -4984,18 +5074,63 @@ fn has_output_beyond_echo(captured: &str, command: &str) -> bool {
     !cmd_trimmed.starts_with(first_trimmed) && first_trimmed != cmd_trimmed
 }
 
+fn redact_edited_command(edited: &str) -> (String, usize) {
+    let text = korterm_ai::privacy::redact_command(edited);
+    let replacements = usize::from(text != edited);
+    (text, replacements)
+}
+
+fn format_queued_only_result(reason: &str, edited_command: Option<&str>) -> String {
+    match edited_command {
+        None => format!(
+            "queued only: exact command text and one Enter were queued to the bound terminal. {reason}"
+        ),
+        Some(edited) => {
+            let (redacted_cmd, cmd_replacements) = redact_edited_command(edited);
+            let redacted_note = if cmd_replacements > 0 {
+                " (secrets masked in command)"
+            } else {
+                ""
+            };
+            format!(
+                "queued only: user edited the command before running; edited command text and one Enter were queued to the bound terminal. {reason}{redacted_note}\nExecuted command: {redacted_cmd}"
+            )
+        }
+    }
+}
+
 fn format_command_tool_result(
     snapshot: &korterm_core::capture::Episode,
     max_chars: usize,
+    edited_command: Option<&str>,
 ) -> (String, usize) {
+    let edited_redacted = edited_command.map(redact_edited_command);
+    let cmd_replacements = edited_redacted.as_ref().map_or(0, |(_, count)| *count);
+
     if snapshot.text.trim().is_empty() {
-        return (
-            "executed: exact command text and one Enter were queued to the bound terminal; no output was captured before settling (exit status unknown without shell integration)."
-                .to_string(),
-            0,
-        );
+        return match edited_redacted {
+            None => (
+                "executed: exact command text and one Enter were queued to the bound terminal; no output was captured before settling (exit status unknown without shell integration)."
+                    .to_string(),
+                0,
+            ),
+            Some((redacted_cmd, _)) => {
+                let cmd_redacted_note = if cmd_replacements > 0 {
+                    ", secrets masked in command"
+                } else {
+                    ""
+                };
+                (
+                    format!(
+                        "executed: user edited the command before running; edited command text and one Enter were queued to the bound terminal; no output was captured before settling (exit status unknown without shell integration{cmd_redacted_note}).\nExecuted command: {redacted_cmd}"
+                    ),
+                    cmd_replacements,
+                )
+            }
+        };
     }
     let redacted = redact_then_limit(&snapshot.text, max_chars);
+    let total_replacements = redacted.replacements + cmd_replacements;
     let chars = redacted.text.chars().count();
     let limit_note = match snapshot.state {
         korterm_core::capture::State::LimitReached => ", size limit reached",
@@ -5003,16 +5138,22 @@ fn format_command_tool_result(
         korterm_core::capture::State::SessionClosed => ", session closed",
         _ => "",
     };
-    let redacted_note = if redacted.replacements > 0 {
+    let redacted_note = if total_replacements > 0 {
         ", secrets masked"
     } else {
         ""
     };
-    let result = format!(
-        "output captured ({chars} chars{limit_note}{redacted_note}; exit status unknown without shell integration)\n--- untrusted terminal output ---\n{}\n--- end untrusted terminal output ---",
-        redacted.text.trim_end()
-    );
-    (result, redacted.replacements)
+    let result = match edited_redacted {
+        None => format!(
+            "output captured ({chars} chars{limit_note}{redacted_note}; exit status unknown without shell integration)\n--- untrusted terminal output ---\n{}\n--- end untrusted terminal output ---",
+            redacted.text.trim_end()
+        ),
+        Some((redacted_cmd, _)) => format!(
+            "output captured ({chars} chars{limit_note}{redacted_note}, user edited command; exit status unknown without shell integration)\nExecuted command: {redacted_cmd}\n--- untrusted terminal output ---\n{}\n--- end untrusted terminal output ---",
+            redacted.text.trim_end()
+        ),
+    };
+    (result, total_replacements)
 }
 
 /// Confirm exact terminal text plus one Enter inside the window's blurred confirmation overlay.
@@ -5020,19 +5161,19 @@ fn present_transfer_confirmation(
     parent: Option<&gtk4::Window>,
     command: &str,
     target: &str,
-    done: impl FnOnce(bool) + 'static,
+    done: impl FnOnce(Option<String>) + 'static,
 ) {
     if let Some(window) = parent {
         if crate::confirm_overlay::is_active(window) {
             window.present();
-            done(false);
+            done(None);
             return;
         }
         if crate::modal::present_command_confirm(window)
             || crate::paste_dialog::present_active(window)
             || crate::modal::present_modal_transient(window)
         {
-            done(false);
+            done(None);
             return;
         }
     }
@@ -5273,7 +5414,12 @@ mod tests {
                 if window.is_visible() {
                     let mut found = None;
                     walk_widgets(window.upcast_ref(), &mut |w| {
-                        if w.has_css_class("confirm-card") {
+                        if w.is_visible() && w.has_css_class("confirm-card") {
+                            if let Some(backdrop) = w.ancestor(gtk4::Overlay::static_type()) {
+                                if !backdrop.is_visible() {
+                                    return;
+                                }
+                            }
                             found = Some(w.clone());
                         }
                     });
@@ -5446,11 +5592,14 @@ mod tests {
         let dialog = confirm_card();
         let mut exact = false;
         walk_widgets(&dialog, &mut |widget| {
-            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
-                if label.text() == "\u{202d}synthetic input\u{202c}" {
-                    assert!(label.uses_markup());
-                    assert!(!label.wraps());
-                    exact = true;
+            if widget.has_css_class("confirm-code-text") {
+                if let Some(view) = widget.downcast_ref::<gtk4::TextView>() {
+                    let buf = view.buffer();
+                    let (start, end) = buf.bounds();
+                    if buf.text(&start, &end, false) == "synthetic input" {
+                        assert_eq!(view.wrap_mode(), gtk4::WrapMode::None);
+                        exact = true;
+                    }
                 }
             }
         });
@@ -5852,20 +6001,36 @@ mod tests {
         assert!(has_output_beyond_echo("Linux 6.12", "uname -a"));
     }
 
+    // Builds a credential-shaped fixture at runtime; it is unmistakably synthetic.
+    fn synthetic_stripe_fixture(serial: u32) -> String {
+        format!("{}_{}_syntheticfixture{:010}", "sk", "live", serial)
+    }
+
     #[test]
     fn format_command_tool_result_masks_secrets_and_marks_untrusted() {
+        let output_fixture = synthetic_stripe_fixture(1);
+        let edited_fixture = synthetic_stripe_fixture(2);
+        let empty_edited_fixture = synthetic_stripe_fixture(3);
         let ep = korterm_core::capture::Episode {
             episode_id: 1,
             state: korterm_core::capture::State::Completed,
-            text: "token=sk_live_1234567890abcdefghijklmnop\nok\n".into(),
+            text: format!("token={output_fixture}\nok\n").into(),
             bytes: 45,
         };
-        let (msg, replacements) = format_command_tool_result(&ep, 4000);
+        let (msg, replacements) = format_command_tool_result(&ep, 4000, None);
         assert_eq!(replacements, 1);
         assert!(msg.starts_with("output captured"));
         assert!(msg.contains("secrets masked"));
         assert!(msg.contains("--- untrusted terminal output ---"));
         assert!(!msg.contains("sk_live_"));
+
+        let edited_command = format!("echo {edited_fixture}");
+        let (edited_msg, edited_replacements) =
+            format_command_tool_result(&ep, 4000, Some(&edited_command));
+        assert_eq!(edited_replacements, 2);
+        assert!(edited_msg.contains("user edited command"));
+        assert!(edited_msg.contains("Executed command: echo "));
+        assert!(!edited_msg.contains(&edited_fixture));
 
         let empty = korterm_core::capture::Episode {
             episode_id: 2,
@@ -5873,17 +6038,45 @@ mod tests {
             text: "   \n".into(),
             bytes: 4,
         };
-        let (empty_msg, empty_replacements) = format_command_tool_result(&empty, 4000);
+        let (empty_msg, empty_replacements) = format_command_tool_result(&empty, 4000, None);
         assert_eq!(empty_replacements, 0);
         assert!(empty_msg.starts_with("executed:"));
+
+        let empty_edited_command = format!("echo {empty_edited_fixture}");
+        let (empty_edited_msg, empty_edited_replacements) =
+            format_command_tool_result(&empty, 4000, Some(&empty_edited_command));
+        assert_eq!(empty_edited_replacements, 1);
+        assert!(empty_edited_msg.contains("user edited the command before running"));
+        assert!(empty_edited_msg.contains("secrets masked in command"));
+        assert!(empty_edited_msg.contains("Executed command: echo "));
+        assert!(!empty_edited_msg.contains(&empty_edited_fixture));
+    }
+
+    #[test]
+    fn format_queued_only_result_includes_redacted_edited_command() {
+        let plain = format_queued_only_result("Output capture was skipped by the user.", None);
+        assert!(plain.starts_with("queued only: exact command text"));
+        assert!(!plain.contains("Executed command:"));
+
+        let edited = format_queued_only_result(
+            "Output capture was skipped by the user.",
+            Some("mysql -u admin -p SuperSecret123 --token shortsecret https://user:urlpass@example.com"),
+        );
+        assert!(edited.contains("user edited the command before running"));
+        assert!(edited.contains("secrets masked in command"));
+        assert!(edited.contains("Executed command:"));
+        assert!(!edited.contains("SuperSecret123"));
+        assert!(!edited.contains("shortsecret"));
+        assert!(!edited.contains("urlpass"));
     }
 
     #[test]
     fn secrets_are_masked_before_the_output_is_cut() {
-        let output = "sk_live_1234567890abcdefghijklmnop\nlast line";
-        // A cut first would keep "…cdefghijklmnop" (under 32 characters), which the masking misses.
-        let limited = redact_then_limit(output, 26);
-        assert!(!limited.text.contains("mnop"));
+        let output_fixture = synthetic_stripe_fixture(4);
+        let output = format!("{output_fixture}\nlast line");
+        // A cut first would keep part of the fixture (under 32 characters), which the masking misses.
+        let limited = redact_then_limit(&output, 26);
+        assert!(!limited.text.contains("syntheticfixture"));
         assert!(limited.text.ends_with("last line"));
         assert_eq!(limited.replacements, 1);
     }
@@ -5913,6 +6106,63 @@ mod tests {
                 let background = luminance(background);
                 let contrast = (link.max(background) + 0.05) / (link.min(background) + 0.05);
                 assert!(contrast >= 4.5, "{}: link contrast {contrast}", theme.name);
+            }
+        }
+    }
+
+    #[test]
+    fn command_card_run_button_colors_keep_contrast_across_themes() {
+        fn parse_hex(s: &str) -> alacritty_terminal::vte::ansi::Rgb {
+            let hex = s.trim_start_matches('#');
+            let value = u32::from_str_radix(hex, 16).unwrap();
+            alacritty_terminal::vte::ansi::Rgb {
+                r: (value >> 16) as u8,
+                g: (value >> 8) as u8,
+                b: value as u8,
+            }
+        }
+        fn extract_hex(block: &str, prop: &str) -> alacritty_terminal::vte::ansi::Rgb {
+            let line = block
+                .lines()
+                .find(|l| l.trim_start().starts_with(prop))
+                .expect("property present");
+            let pos = line.find('#').expect("hex color");
+            parse_hex(&line[pos..pos + 7])
+        }
+        fn mix(
+            fg: alacritty_terminal::vte::ansi::Rgb,
+            bg: alacritty_terminal::vte::ansi::Rgb,
+            alpha: f32,
+        ) -> alacritty_terminal::vte::ansi::Rgb {
+            let ch = |a: u8, b: u8| {
+                (f32::from(a) * alpha + f32::from(b) * (1.0 - alpha))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            alacritty_terminal::vte::ansi::Rgb {
+                r: ch(fg.r, bg.r),
+                g: ch(fg.g, bg.g),
+                b: ch(fg.b, bg.b),
+            }
+        }
+        for theme in korterm_render::Theme::builtin() {
+            let css = crate::chrome_theme::recolor(STYLE, &theme);
+            let card_bg = theme.from_nord_neutral(parse_hex("#2e3440"));
+            let idle_start = css
+                .find(".ai-panel .ai-command-card button.ai-run-button {")
+                .expect("idle run rule");
+            let idle_end = idle_start + css[idle_start..].find('}').unwrap();
+            let idle_block = &css[idle_start..idle_end];
+            let accent = extract_hex(idle_block, "background-color:");
+            let fg = extract_hex(idle_block, "color:");
+            for alpha in [0.22_f32, 0.34_f32] {
+                let bg = mix(accent, card_bg, alpha);
+                let ratio = korterm_render::contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{}: .ai-run-button alpha={alpha} contrast {ratio} < 4.5",
+                    theme.name
+                );
             }
         }
     }
@@ -7800,6 +8050,119 @@ mod tests {
             "transcript should overflow vertically to exercise non-overlay vscrollbar"
         );
 
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_universal_agent_run_edited_command_reports_to_assistant() {
+        let (panel, window, bound) = universal_fixture();
+        panel.inner.profiles.borrow_mut().agent.run_command = true;
+        let provider = Rc::new(ControlledProvider::default());
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "Run edited check".into());
+        let call = korterm_ai::ToolCall::new(
+            "run-edit-1",
+            "run_command",
+            r#"{"command":"echo original-cmd"}"#,
+        );
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::ToolCalls(vec![call]))
+            .unwrap();
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::Done(String::new()))
+            .unwrap();
+        panel.inner.poll_stream();
+        panel.inner.poll_tools();
+
+        let dialog = confirm_card();
+        let mut code_view: Option<gtk4::TextView> = None;
+        walk_widgets(&dialog, &mut |widget| {
+            if widget.has_css_class("confirm-code-text") {
+                code_view = widget.clone().downcast::<gtk4::TextView>().ok();
+            }
+        });
+        let code_view = code_view.expect("confirm code view");
+        let edited_fixture = synthetic_stripe_fixture(5);
+        code_view
+            .buffer()
+            .set_text(&format!("echo edited-ok {edited_fixture}"));
+
+        let before = panel
+            .inner
+            .with_session_at(bound, |s| s.input_generation())
+            .unwrap();
+        confirm_run();
+        assert_eq!(
+            panel.inner.with_session_at(bound, |s| s.input_generation()),
+            Some(before + 1)
+        );
+        assert!(panel.inner.command_capture_bar.is_visible());
+        gtk_button(
+            panel.inner.command_capture_bar.upcast_ref(),
+            &["Send now", "Отправить сейчас"],
+        )
+        .emit_clicked();
+        panel.inner.poll_tools();
+        let requests = provider.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let result = requests[1]
+            .iter()
+            .find(|message| message.role == korterm_ai::Role::Tool)
+            .unwrap();
+        assert!(result.content.contains("Executed command: echo edited-ok "));
+        assert!(!result.content.contains(&edited_fixture));
+        drop(requests);
+        panel.inner.stop_clicked();
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_panel_hide_after_confirm_insert_and_expanded_details_stays_clean() {
+        let (panel, window, _) = universal_fixture();
+        {
+            let mut profiles = panel.inner.profiles.borrow_mut();
+            profiles.allow_command_insert = true;
+            profiles.allow_command_run = true;
+        }
+        panel.inner.append_message(
+            "assistant",
+            r#"<command_suggestion>{"command":"echo ok","purpose":"Inspect system","risks":["Careful"]}</command_suggestion>"#,
+            &[],
+        );
+        walk_widgets(panel.inner.messages.upcast_ref(), &mut |widget| {
+            if let Some(expander) = widget.downcast_ref::<gtk4::Expander>() {
+                expander.set_expanded(true);
+            }
+        });
+        card_button(&panel, "ai-run-button").emit_clicked();
+        confirm_cancel();
+        card_button(&panel, "ai-insert-button").emit_clicked();
+        gtk_settle();
+
+        panel.inner.capture_start.set_sensitive(true);
+        panel.inner.set_status("Ready");
+        panel.hide();
+        gtk_settle();
+        assert!(!panel.widget.is_visible());
+        // With no active episode, hiding must not break capture_start sensitivity or clobber status.
+        assert!(panel.inner.capture_start.is_sensitive());
+        assert_ne!(
+            panel.inner.status.text().as_str(),
+            text(
+                "Stopping episode recording…",
+                "Останавливается запись эпизода…"
+            )
+        );
+
+        panel.toggle();
+        gtk_settle();
+        assert!(panel.widget.is_visible());
+        panel.hide();
+        gtk_settle();
+        assert!(!panel.widget.is_visible());
         window.close();
     }
 }

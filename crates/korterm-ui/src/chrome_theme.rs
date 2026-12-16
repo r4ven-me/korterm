@@ -51,6 +51,8 @@ const MODAL_ERROR_TEXT_TOKEN: &str = "#fbfdf0";
 const MODAL_DESTRUCTIVE_HOVER_TEXT_TOKEN: &str = "#fbfcee";
 const AI_AGENT_TOGGLE_TEXT_TOKEN: &str = "#fbfced";
 const AI_AGENT_TOGGLE_HOVER_TEXT_TOKEN: &str = "#fbfcec";
+const AI_RUN_ACCENT_TOKEN: &str = "#fbfceb";
+const AI_RUN_TEXT_TOKEN: &str = "#fbfcea";
 
 struct Registered {
     css: &'static str,
@@ -300,6 +302,16 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
             let base = theme.from_nord_neutral(parse_rgb("#2e3440"));
             return contrast_color(base, &[theme.ansi[10]], 4.5);
         }
+        AI_RUN_ACCENT_TOKEN => {
+            return blend_rgb(theme.ansi[1], theme.ansi[3], 0.60);
+        }
+        AI_RUN_TEXT_TOKEN => {
+            let accent = blend_rgb(theme.ansi[1], theme.ansi[3], 0.60);
+            let card_bg = theme.from_nord_neutral(parse_rgb("#2e3440"));
+            let idle_bg = blend_rgb(accent, card_bg, 0.22);
+            let hover_bg = blend_rgb(accent, card_bg, 0.34);
+            return contrast_color(theme.foreground, &[idle_bg, hover_bg], 4.5);
+        }
         _ => {}
     }
     if let Some((_, slot)) = NORD_ACCENTS.iter().find(|(nord, _)| *nord == hex) {
@@ -310,6 +322,20 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
         g: (value >> 8) as u8,
         b: value as u8,
     })
+}
+
+fn blend_rgb(fg: Rgb, bg: Rgb, alpha: f32) -> Rgb {
+    let a = alpha.clamp(0.0, 1.0);
+    let mix = |f: u8, b: u8| -> u8 {
+        (f32::from(f) * a + f32::from(b) * (1.0 - a))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgb {
+        r: mix(fg.r, bg.r),
+        g: mix(fg.g, bg.g),
+        b: mix(fg.b, bg.b),
+    }
 }
 
 fn scale_rgb(colour: Rgb, factor: f32) -> Rgb {

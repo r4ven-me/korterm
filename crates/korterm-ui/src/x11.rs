@@ -6,7 +6,6 @@ use std::ffi::{c_char, c_int, c_long, c_ulong, c_void, CString};
 use std::sync::OnceLock;
 
 use gdk4_x11::prelude::*;
-use gtk4::gdk;
 use gtk4::prelude::*;
 use libloading::Library;
 
@@ -23,9 +22,9 @@ const SUBSTRUCTURE_REDIRECT_AND_NOTIFY: c_long = (1 << 19) | (1 << 20);
 /// Source indication of a client message from a pager or a tool, not an application.
 const SOURCE_PAGER: c_long = 2;
 
-/// `XClientMessageEvent`, laid out the way Xlib reads it. Sent through `XSendEvent` as the
-/// first 96 bytes of an `XEvent`.
+/// `XClientMessageEvent`, laid out the way Xlib reads it inside `XEvent`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ClientMessage {
     kind: c_int,
     serial: c_ulong,
@@ -35,6 +34,13 @@ struct ClientMessage {
     message_type: XAtom,
     format: c_int,
     data: [c_long; 5],
+}
+
+/// Full `XEvent` union padded to `long pad[24]` so `XSendEvent` receives a full C `XEvent`.
+#[repr(C)]
+union XEvent {
+    client: ClientMessage,
+    pad: [c_long; 24],
 }
 
 /// The Xlib functions this module calls, loaded from the already-present libX11.
@@ -111,20 +117,26 @@ fn with_x11(window: &gtk4::Window, f: impl FnOnce(&Xlib, *mut XDisplay, XWindow,
     let Some(surface) = window.surface() else {
         return;
     };
+    if surface.is_destroyed() {
+        return;
+    }
     let Ok(x11_surface) = surface.downcast::<gdk4_x11::X11Surface>() else {
         return;
     };
-    let Some(display) = gdk::Display::default() else {
-        return;
-    };
-    let Ok(x11_display) = display.downcast::<gdk4_x11::X11Display>() else {
+    let Ok(x11_display) = x11_surface.display().downcast::<gdk4_x11::X11Display>() else {
         return;
     };
     // SAFETY: `xdisplay()` is the connection GDK uses for this display. It stays open for as long
     // as the GTK main loop runs, and `f` runs on that loop's thread.
     let connection = unsafe { x11_display.xdisplay() as *mut XDisplay };
     let root = x11_display.xrootwindow();
-    f(xlib, connection, root, x11_surface.xid());
+    let xid = x11_surface.xid();
+    if connection.is_null() || root == 0 || xid == 0 {
+        return;
+    }
+    x11_display.error_trap_push();
+    f(xlib, connection, root, xid);
+    x11_display.error_trap_pop_ignored();
 }
 
 /// The atom called `name`.
@@ -165,7 +177,12 @@ unsafe fn read_cardinal(
         &mut after,
         &mut data,
     );
-    let value = if status == 0 && count > 0 && !data.is_null() {
+    let value = if status == 0
+        && actual_type == CARDINAL
+        && actual_format == FORMAT_32
+        && count > 0
+        && !data.is_null()
+    {
         // Format 32 properties hold one C `long` per item.
         Some(*(data as *const c_long))
     } else {
@@ -215,7 +232,8 @@ pub fn move_to_current_desktop(window: &gtk4::Window) {
         return;
     };
     with_x11(window, |xlib, connection, root, window_id| unsafe {
-        let mut event = ClientMessage {
+        let mut event = XEvent { pad: [0; 24] };
+        event.client = ClientMessage {
             kind: CLIENT_MESSAGE,
             serial: 0,
             send_event: 1,
@@ -230,7 +248,7 @@ pub fn move_to_current_desktop(window: &gtk4::Window) {
             root,
             0,
             SUBSTRUCTURE_REDIRECT_AND_NOTIFY,
-            (&mut event as *mut ClientMessage).cast(),
+            (&mut event as *mut XEvent).cast(),
         );
         (xlib.flush)(connection);
     });

@@ -9,7 +9,7 @@ use gtk4::{glib, graphene};
 
 use crate::i18n::text;
 
-type ConfirmDone = Rc<RefCell<Option<Box<dyn FnOnce(bool)>>>>;
+type ConfirmDone = Rc<RefCell<Option<Box<dyn FnOnce(Option<String>)>>>>;
 
 const BLUR_RADIUS: f64 = 7.5;
 const BLUR_IN_MS: f64 = 180.0;
@@ -109,8 +109,17 @@ const STYLE: &str = r#"
     outline-offset: -2px;
 }
 .confirm-code-text {
+    background: transparent;
     color: #fbfdf5;
     padding: 10px 12px 14px 12px;
+}
+.confirm-code-text text {
+    background: transparent;
+    color: inherit;
+}
+label.confirm-edit-error {
+    color: #fbfdf0;
+    font-size: 0.9em;
 }
 .confirm-code-text selection {
     background-color: #434c5e;
@@ -201,6 +210,9 @@ const STYLE: &str = r#"
 .confirm-actions button.suggested-action image,
 .confirm-actions button.suggested-action label {
     color: inherit;
+}
+.confirm-actions button.suggested-action:disabled {
+    opacity: 0.45;
 }
 "#;
 
@@ -518,7 +530,8 @@ struct ActiveConfirm {
     backdrop: gtk4::Widget,
     window: glib::WeakRef<gtk4::Window>,
     key_controller: gtk4::EventControllerKey,
-    finish: Rc<dyn Fn(bool)>,
+    dismissed: Rc<Cell<bool>>,
+    finish: Rc<dyn Fn(Option<String>)>,
 }
 
 pub struct ConfirmHost {
@@ -560,7 +573,7 @@ pub fn wrap_window_content(
         HOSTS.with_borrow_mut(|hosts| {
             hosts.retain(|(existing, _)| existing.upgrade().is_some_and(|w| w != *win));
         });
-        host_ref.dismiss_with_animation(false, false);
+        host_ref.dismiss_with_animation(None, false);
     });
     overlay
 }
@@ -586,7 +599,7 @@ pub fn present(
     parent: Option<&gtk4::Window>,
     command: &str,
     target: &str,
-    done: impl FnOnce(bool) + 'static,
+    done: impl FnOnce(Option<String>) + 'static,
 ) {
     crate::chrome_theme::register(STYLE);
     if let Some(window) = parent {
@@ -599,31 +612,66 @@ pub fn present(
 }
 
 impl ConfirmHost {
-    fn dismiss(&self, confirmed: bool) {
+    fn dismiss(&self, confirmed: Option<String>) {
         self.dismiss_with_animation(confirmed, true);
     }
 
-    fn dismiss_with_animation(&self, confirmed: bool, animate: bool) {
+    fn dismiss_with_animation(&self, confirmed: Option<String>, animate: bool) {
         if let Some(active) = self.active.borrow_mut().take() {
-            if let Some(window) = active.window.upgrade() {
-                window.remove_controller(&active.key_controller);
-            }
-            self.overlay.remove_overlay(&active.backdrop);
+            active.dismissed.set(true);
+            active.backdrop.set_visible(false);
+            active.backdrop.set_can_target(false);
             self.blur.set_can_target(true);
+            if let Some(titlebar) = active.window.upgrade().and_then(|w| w.titlebar()) {
+                titlebar.set_can_target(true);
+            }
             if animate {
                 self.blur.animate_to(0.0, BLUR_OUT_MS);
+                let window_weak = active.window;
+                let key_controller = active.key_controller;
+                let overlay_weak = self.overlay.downgrade();
+                let backdrop = active.backdrop;
+                glib::idle_add_local_once(move || {
+                    if let Some(window) = window_weak.upgrade() {
+                        window.remove_controller(&key_controller);
+                    }
+                    if let Some(overlay) = overlay_weak.upgrade() {
+                        if backdrop
+                            .parent()
+                            .is_some_and(|p| p == *overlay.upcast_ref::<gtk4::Widget>())
+                        {
+                            overlay.remove_overlay(&backdrop);
+                        }
+                    }
+                });
+            } else {
+                if let Some(window) = active.window.upgrade() {
+                    window.remove_controller(&active.key_controller);
+                }
+                if active
+                    .backdrop
+                    .parent()
+                    .is_some_and(|p| p == *self.overlay.upcast_ref::<gtk4::Widget>())
+                {
+                    self.overlay.remove_overlay(&active.backdrop);
+                }
             }
             (active.finish)(confirmed);
         }
     }
 
-    fn present(self: &Rc<Self>, command: &str, target: &str, done: impl FnOnce(bool) + 'static) {
-        self.dismiss(false);
+    fn present(
+        self: &Rc<Self>,
+        command: &str,
+        target: &str,
+        done: impl FnOnce(Option<String>) + 'static,
+    ) {
+        self.dismiss(None);
 
         let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(done))));
-        let finish_once: Rc<dyn Fn(bool)> = {
+        let finish_once: Rc<dyn Fn(Option<String>)> = {
             let done = Rc::clone(&done);
-            Rc::new(move |confirmed: bool| {
+            Rc::new(move |confirmed: Option<String>| {
                 if let Some(callback) = done.borrow_mut().take() {
                     callback(confirmed);
                 }
@@ -631,7 +679,7 @@ impl ConfirmHost {
         };
 
         let host_weak = Rc::downgrade(self);
-        let on_decision: Rc<dyn Fn(bool)> = Rc::new(move |confirmed: bool| {
+        let on_decision: Rc<dyn Fn(Option<String>)> = Rc::new(move |confirmed: Option<String>| {
             if let Some(host) = host_weak.upgrade() {
                 host.dismiss(confirmed);
             }
@@ -833,6 +881,7 @@ impl ConfirmHost {
 
         // Clicking outside the card on the blurred backdrop cancels safely without triggering on
         // drags that started inside the card (such as text selection or card resizing).
+        let dismissed = Rc::new(Cell::new(false));
         let press_outside = Rc::new(Cell::new(false));
         let outside_click = gtk4::GestureClick::new();
         outside_click.set_button(1);
@@ -841,8 +890,9 @@ impl ConfirmHost {
             let card_ref = card.downgrade();
             let press_outside = Rc::clone(&press_outside);
             let resizing = Rc::clone(&resizing);
+            let dismissed = Rc::clone(&dismissed);
             outside_click.connect_pressed(move |_, _, x, y| {
-                if resizing.get() {
+                if dismissed.get() || resizing.get() {
                     press_outside.set(false);
                     return;
                 }
@@ -864,9 +914,10 @@ impl ConfirmHost {
             let card_ref = card.downgrade();
             let press_outside = Rc::clone(&press_outside);
             let resizing = Rc::clone(&resizing);
+            let dismissed = Rc::clone(&dismissed);
             let on_decision = Rc::clone(&on_decision);
             outside_click.connect_released(move |_, _, x, y| {
-                if !press_outside.replace(false) || resizing.get() {
+                if dismissed.get() || !press_outside.replace(false) || resizing.get() {
                     return;
                 }
                 let (Some(backdrop), Some(card)) = (backdrop_ref.upgrade(), card_ref.upgrade())
@@ -879,7 +930,7 @@ impl ConfirmHost {
                         || w.is_ancestor(card.upcast_ref::<gtk4::Widget>())
                 });
                 if !inside_card {
-                    on_decision(false);
+                    on_decision(None);
                 }
             });
         }
@@ -903,6 +954,7 @@ impl ConfirmHost {
         key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
         {
             let on_decision = Rc::clone(&on_decision);
+            let dismissed = Rc::clone(&dismissed);
             let card_weak = card.downgrade();
             let cancel_weak = cancel.downgrade();
             let ring_weak: Vec<glib::WeakRef<gtk4::Widget>> = focus_ring
@@ -910,8 +962,11 @@ impl ConfirmHost {
                 .map(glib::object::ObjectExt::downgrade)
                 .collect();
             key_controller.connect_key_pressed(move |controller, key, _, state| {
+                if dismissed.get() {
+                    return glib::Propagation::Proceed;
+                }
                 if key == gtk4::gdk::Key::Escape {
-                    on_decision(false);
+                    on_decision(None);
                     return glib::Propagation::Stop;
                 }
                 let Some(card) = card_weak.upgrade() else {
@@ -960,6 +1015,9 @@ impl ConfirmHost {
         }
         if let Some(window) = self.window.upgrade() {
             window.add_controller(key_controller.clone());
+            if let Some(titlebar) = window.titlebar() {
+                titlebar.set_can_target(false);
+            }
         }
 
         self.blur.set_can_target(false);
@@ -971,6 +1029,7 @@ impl ConfirmHost {
             backdrop: backdrop.upcast(),
             window: self.window.clone(),
             key_controller,
+            dismissed,
             finish: finish_once,
         });
 
@@ -991,7 +1050,7 @@ fn present_fallback_window(
     parent: Option<&gtk4::Window>,
     command: &str,
     target: &str,
-    done: impl FnOnce(bool) + 'static,
+    done: impl FnOnce(Option<String>) + 'static,
 ) {
     let window = gtk4::Window::builder()
         .title(text("Run command?", "Запустить команду?"))
@@ -1002,10 +1061,10 @@ fn present_fallback_window(
     window.set_transient_for(parent);
     crate::modal::style_window(&window, true);
     let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(done))));
-    let finish: Rc<dyn Fn(bool)> = {
+    let finish: Rc<dyn Fn(Option<String>)> = {
         let done = Rc::clone(&done);
         let window = window.clone();
-        Rc::new(move |confirmed: bool| {
+        Rc::new(move |confirmed: Option<String>| {
             if let Some(callback) = done.borrow_mut().take() {
                 callback(confirmed);
             }
@@ -1025,7 +1084,7 @@ fn present_fallback_window(
         let done = Rc::clone(&done);
         window.connect_close_request(move |_| {
             if let Some(callback) = done.borrow_mut().take() {
-                callback(false);
+                callback(None);
             }
             glib::Propagation::Proceed
         });
@@ -1047,6 +1106,22 @@ fn present_fallback_window(
     cancel.grab_focus();
 }
 
+fn validate_command(command: &str) -> Result<(), &'static str> {
+    if command.trim().is_empty() {
+        return Err(text(
+            "Command cannot be empty.",
+            "Команда не может быть пустой.",
+        ));
+    }
+    if !korterm_core::capture::transfer_text_is_allowed(command) {
+        return Err(text(
+            "Single-line printable command required (max 4096 bytes).",
+            "Нужна однострочная печатная команда (до 4096 байт).",
+        ));
+    }
+    Ok(())
+}
+
 fn sanitize_target_pill(target: &str) -> String {
     crate::sanitize_target_label(target)
 }
@@ -1054,7 +1129,7 @@ fn sanitize_target_pill(target: &str) -> String {
 fn build_card(
     command: &str,
     target: &str,
-    on_decision: Rc<dyn Fn(bool)>,
+    on_decision: Rc<dyn Fn(Option<String>)>,
     with_grip: bool,
 ) -> (
     gtk4::Box,
@@ -1163,12 +1238,33 @@ fn build_card(
         &copy,
         text("Copy exact command", "Копировать точную команду"),
     );
+    let code_view = gtk4::TextView::builder()
+        .monospace(true)
+        .wrap_mode(gtk4::WrapMode::None)
+        .accepts_tab(false)
+        .left_margin(0)
+        .right_margin(0)
+        .top_margin(0)
+        .bottom_margin(0)
+        .build();
+    code_view.set_direction(gtk4::TextDirection::Ltr);
+    code_view.add_css_class("confirm-code-text");
+    code_view.update_property(&[gtk4::accessible::Property::Label(text(
+        "Command to run",
+        "Команда для запуска",
+    ))]);
+    let code_buffer = code_view.buffer();
+    code_buffer.set_text(command);
+    crate::ai_markdown::apply_shell_buffer(&code_buffer);
+
     {
-        let copied = command.to_string();
+        let code_buffer = code_buffer.clone();
         let copy_text_label = copy_text.downgrade();
         let idle_label = text("Copy", "Копировать").to_string();
         let copy_gen = Rc::new(Cell::new(0u64));
         copy.connect_clicked(move |_| {
+            let (start, end) = code_buffer.bounds();
+            let copied = code_buffer.text(&start, &end, false);
             if let Some(display) = gtk4::gdk::Display::default() {
                 display.clipboard().set_text(&copied);
                 display.primary_clipboard().set_text(&copied);
@@ -1194,18 +1290,8 @@ fn build_card(
     code_header.append(&copy);
     code_col.append(&code_header);
 
-    let code_label = gtk4::Label::new(None);
-    code_label.set_xalign(0.0);
-    code_label.set_yalign(0.0);
-    code_label.set_selectable(true);
-    code_label.set_wrap(false);
-    code_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    code_label.add_css_class("monospace");
-    code_label.add_css_class("confirm-code-text");
-    crate::ai_markdown::apply_shell_code(&code_label, command, true);
-
     let scroll = gtk4::ScrolledWindow::builder()
-        .child(&code_label)
+        .child(&code_view)
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Automatic)
         .overlay_scrolling(false)
@@ -1228,13 +1314,16 @@ fn build_card(
     wrap_check.set_halign(gtk4::Align::Start);
     wrap_check.set_active(false);
     {
-        let code_weak = code_label.downgrade();
+        let code_weak = code_view.downgrade();
         let scroll_weak = scroll.downgrade();
         wrap_check.connect_toggled(move |check| {
             let wrap = check.is_active();
             if let Some(code) = code_weak.upgrade() {
-                code.set_wrap(wrap);
-                code.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                code.set_wrap_mode(if wrap {
+                    gtk4::WrapMode::WordChar
+                } else {
+                    gtk4::WrapMode::None
+                });
             }
             if let Some(scroll) = scroll_weak.upgrade() {
                 scroll.set_hscrollbar_policy(if wrap {
@@ -1246,6 +1335,14 @@ fn build_card(
         });
     }
     inner.append(&wrap_check);
+
+    let edit_error = gtk4::Label::new(None);
+    edit_error.add_css_class("confirm-edit-error");
+    edit_error.set_xalign(0.0);
+    edit_error.set_wrap(true);
+    edit_error.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    edit_error.set_visible(false);
+    inner.append(&edit_error);
 
     let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     buttons.add_css_class("confirm-actions");
@@ -1265,13 +1362,67 @@ fn build_card(
     run_content.append(&gtk4::Label::new(Some(text("Run", "Запустить"))));
     run.set_child(Some(&run_content));
 
+    let sync_validation = {
+        let run = run.clone();
+        let edit_error = edit_error.clone();
+        move |buffer: &gtk4::TextBuffer| {
+            let (start, end) = buffer.bounds();
+            let current = buffer.text(&start, &end, false);
+            match validate_command(&current) {
+                Ok(()) => {
+                    run.set_sensitive(true);
+                    edit_error.set_text("");
+                    edit_error.set_visible(false);
+                }
+                Err(message) => {
+                    run.set_sensitive(false);
+                    edit_error.set_text(message);
+                    edit_error.set_visible(true);
+                }
+            }
+        }
+    };
+    sync_validation(&code_buffer);
+    code_buffer.connect_changed(move |buffer| sync_validation(buffer));
+
+    let code_keys = gtk4::EventControllerKey::new();
+    code_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let run = run.downgrade();
+        code_keys.connect_key_pressed(move |_, key, _, state| {
+            if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter) {
+                let ctrl_only = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+                    && !state.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
+                    && !state.contains(gtk4::gdk::ModifierType::ALT_MASK);
+                if ctrl_only {
+                    if let Some(run) = run.upgrade() {
+                        if run.is_sensitive() {
+                            run.emit_clicked();
+                        }
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    code_view.add_controller(code_keys);
+
     {
         let on_decision = Rc::clone(&on_decision);
-        cancel.connect_clicked(move |_| on_decision(false));
+        cancel.connect_clicked(move |_| on_decision(None));
     }
     {
         let on_decision = Rc::clone(&on_decision);
-        run.connect_clicked(move |_| on_decision(true));
+        let code_buffer = code_buffer.clone();
+        run.connect_clicked(move |_| {
+            let (start, end) = code_buffer.bounds();
+            let edited = code_buffer.text(&start, &end, false).to_string();
+            if validate_command(&edited).is_err() {
+                return;
+            }
+            on_decision(Some(edited));
+        });
     }
 
     buttons.append(&cancel);
@@ -1324,7 +1475,7 @@ fn build_card(
 
     let focus_ring = vec![
         copy.upcast(),
-        code_label.upcast(),
+        code_view.upcast(),
         wrap_check.upcast(),
         cancel.clone().upcast(),
         run.clone().upcast(),
@@ -1525,12 +1676,12 @@ mod tests {
         window.set_child(Some(&overlay));
         window.present();
 
-        let decision: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        let decision: Rc<RefCell<Option<Option<String>>>> = Rc::new(RefCell::new(None));
         let cmd = "echo 'hello world' && ls -la /var/log/syslog | grep -E 'warn|err' --color=never";
         {
             let decision = Rc::clone(&decision);
             present(Some(&window), cmd, "local · session 7", move |ok| {
-                decision.set(Some(ok));
+                *decision.borrow_mut() = Some(ok);
             });
         }
 
@@ -1546,11 +1697,15 @@ mod tests {
         assert!(is_active(&window));
 
         let mut card: Option<gtk4::Widget> = None;
-        let mut code_label: Option<gtk4::Label> = None;
+        let mut code_view: Option<gtk4::TextView> = None;
         let mut wrap_check: Option<gtk4::CheckButton> = None;
+        let mut edit_error: Option<gtk4::Label> = None;
         let mut cancel_btn: Option<gtk4::Button> = None;
         let mut run_btn: Option<gtk4::Button> = None;
         fn walk(widget: &gtk4::Widget, f: &mut impl FnMut(&gtk4::Widget)) {
+            if widget.has_css_class("confirm-backdrop") && !widget.is_visible() {
+                return;
+            }
             f(widget);
             let mut child = widget.first_child();
             while let Some(current) = child {
@@ -1563,10 +1718,13 @@ mod tests {
                 card = Some(w.clone());
             }
             if w.has_css_class("confirm-code-text") {
-                code_label = w.clone().downcast::<gtk4::Label>().ok();
+                code_view = w.clone().downcast::<gtk4::TextView>().ok();
             }
             if w.has_css_class("confirm-wrap-toggle") {
                 wrap_check = w.clone().downcast::<gtk4::CheckButton>().ok();
+            }
+            if w.has_css_class("confirm-edit-error") {
+                edit_error = w.clone().downcast::<gtk4::Label>().ok();
             }
             if w.has_css_class("confirm-cancel") {
                 cancel_btn = w.clone().downcast::<gtk4::Button>().ok();
@@ -1577,24 +1735,39 @@ mod tests {
         });
 
         let card = card.expect("confirm card overlay");
-        let code_label = code_label.expect("code label");
+        let code_view = code_view.expect("code view");
         let wrap_check = wrap_check.expect("wrap checkbox");
+        let edit_error = edit_error.expect("edit error label");
         let cancel_btn = cancel_btn.expect("cancel button");
         let run_btn = run_btn.expect("run button");
 
         assert!(card.is_visible());
-        assert_eq!(code_label.text(), format!("\u{202d}{cmd}\u{202c}"));
+        let buf = code_view.buffer();
+        let (start, end) = buf.bounds();
+        assert_eq!(buf.text(&start, &end, false), cmd);
+        let mut has_syntax_tag = false;
+        let mut iter = start;
+        while iter.offset() < end.offset() {
+            if !iter.tags().is_empty() {
+                has_syntax_tag = true;
+                break;
+            }
+            if !iter.forward_char() {
+                break;
+            }
+        }
         assert!(
-            code_label.uses_markup(),
-            "shell syntax highlight should be applied"
+            has_syntax_tag,
+            "shell syntax highlight tags must be applied"
         );
-        assert!(
-            !code_label.wraps(),
+        assert_eq!(
+            code_view.wrap_mode(),
+            gtk4::WrapMode::None,
             "long commands must not wrap by default"
         );
         assert!(!wrap_check.is_active());
 
-        let scroll = code_label
+        let scroll = code_view
             .ancestor(gtk4::ScrolledWindow::static_type())
             .and_downcast::<gtk4::ScrolledWindow>()
             .expect("code scroll");
@@ -1623,8 +1796,9 @@ mod tests {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }
-        assert!(
-            code_label.wraps(),
+        assert_eq!(
+            code_view.wrap_mode(),
+            gtk4::WrapMode::WordChar,
             "Wrap lines checkbox must enable wrapping"
         );
         assert_eq!(scroll.hscrollbar_policy(), gtk4::PolicyType::Never);
@@ -1634,31 +1808,68 @@ mod tests {
             card.width()
         );
 
-        // Cancel button starts focused and closes overlay with false.
-        cancel_btn.emit_clicked();
-        assert_eq!(decision.get(), Some(false));
-        assert!(!is_active(&window));
+        // Invalid / empty or multiline edits disable Run and show inline error; restoring valid text re-enables it.
+        assert!(run_btn.is_sensitive());
+        buf.set_text("a\nb");
+        assert!(!run_btn.is_sensitive());
+        assert!(edit_error.is_visible());
+        buf.set_text("   ");
+        assert!(!run_btn.is_sensitive());
+        assert!(edit_error.is_visible());
+        buf.set_text(cmd);
+        assert!(run_btn.is_sensitive());
 
-        // Present again on a small 320x360 window and confirm Run returns true.
+        // Cancel button starts focused and closes overlay with None.
+        cancel_btn.emit_clicked();
+        assert_eq!(decision.borrow_mut().take(), Some(None));
+        assert!(!is_active(&window));
+        while glib::MainContext::default().iteration(false) {}
+
+        // Present again on a small 320x360 window, edit command text, and confirm Run returns edited command.
         window.set_default_size(320, 360);
-        decision.set(None);
+        *decision.borrow_mut() = None;
         {
             let decision = Rc::clone(&decision);
             present(Some(&window), "uname -a", "local · session 7", move |ok| {
-                decision.set(Some(ok));
+                *decision.borrow_mut() = Some(ok);
             });
         }
+        let mut second_view: Option<gtk4::TextView> = None;
         let mut second_run: Option<gtk4::Button> = None;
         walk(overlay.upcast_ref(), &mut |w| {
+            if w.has_css_class("confirm-code-text") {
+                second_view = w.clone().downcast::<gtk4::TextView>().ok();
+            }
             if w.has_css_class("suggested-action") {
                 second_run = w.clone().downcast::<gtk4::Button>().ok();
             }
         });
+        let second_view = second_view.expect("second code view");
+        second_view.buffer().set_text("uname -sr");
         let second_run = second_run.expect("second run button");
         assert!(second_run.is_visible());
-        let _ = run_btn;
         second_run.emit_clicked();
-        assert_eq!(decision.get(), Some(true));
+        assert_eq!(
+            decision.borrow_mut().take(),
+            Some(Some("uname -sr".to_string()))
+        );
+        while glib::MainContext::default().iteration(false) {}
+
+        // Present a third time and dismiss via Escape key without touching destroyed controllers.
+        *decision.borrow_mut() = None;
+        {
+            let decision = Rc::clone(&decision);
+            present(Some(&window), "whoami", "local · session 7", move |ok| {
+                *decision.borrow_mut() = Some(ok);
+            });
+        }
+        assert!(is_active(&window));
+        if let Some(host) = host_for_window(&window) {
+            host.dismiss(None);
+        }
+        assert_eq!(decision.borrow_mut().take(), Some(None));
+        assert!(!is_active(&window));
+        while glib::MainContext::default().iteration(false) {}
 
         window.close();
     }

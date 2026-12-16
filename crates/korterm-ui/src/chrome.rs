@@ -44,7 +44,9 @@ headerbar.korterm-main-header button {
 /* GtkMenuButton has an outer `menubutton` node around its real toggle button. Keep that wrapper
    invisible so header menu controls have exactly one surface, like every neighbouring action. */
 headerbar.korterm-main-header button.header-panel-open {
-    background-color: alpha(currentColor, 0.14);
+    background-image: none;
+    background-color: #434c5e;
+    color: #eceff4;
     border-radius: 6px;
 }
 headerbar.korterm-main-header .header-menu-button {
@@ -79,7 +81,7 @@ window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton)
     min-height: 28px;
 }
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton).header-panel-open {
-    background-color: #3b4252;
+    background-color: #434c5e;
     color: #eceff4;
     border-color: alpha(#d8dee9, 0.18);
 }
@@ -2690,7 +2692,9 @@ mod passive_preview {
     impl Imp {
         fn pass_input_through(&self) {
             if let Some(surface) = self.obj().surface() {
-                surface.set_input_region(Some(&gtk4::cairo::Region::create()));
+                if !surface.is_destroyed() {
+                    surface.set_input_region(Some(&gtk4::cairo::Region::create()));
+                }
             }
         }
     }
@@ -2787,9 +2791,13 @@ fn hide_active_preview() {
     cancel_pending_preview();
     // GTK can emit leave/unmap/closed synchronously from popdown. Release the borrow first.
     let active = ACTIVE_PREVIEW.with(|slot| slot.borrow_mut().take());
-    let Some(mut active) = active else {
+    let Some(active) = active else {
         return;
     };
+    dismiss_taken_preview(active);
+}
+
+fn dismiss_taken_preview(mut active: ActivePreview) {
     if let Some(id) = active.leave_timer.take() {
         id.remove();
     }
@@ -2803,6 +2811,50 @@ fn hide_active_preview() {
         dispose_preview(active);
         drop(anchor);
     });
+}
+
+/// Dismisses any pending or active hover preview whose target or anchor lives inside `root`.
+pub(crate) fn hide_hover_preview_for_tree(root: &gtk4::Widget) {
+    let pending = PENDING_PREVIEW.with(|slot| {
+        let matches = slot.borrow().as_ref().is_some_and(|pending| {
+            pending
+                .target
+                .upgrade()
+                .is_none_or(|widget| widget == *root || widget.is_ancestor(root))
+        });
+        if matches {
+            slot.borrow_mut().take()
+        } else {
+            None
+        }
+    });
+    if let Some(pending) = pending {
+        pending.timer.remove();
+    }
+
+    let active = ACTIVE_PREVIEW.with(|slot| {
+        let matches = slot.borrow().as_ref().is_some_and(|active| {
+            let target_in_tree = active
+                .target
+                .upgrade()
+                .is_none_or(|widget| widget == *root || widget.is_ancestor(root));
+            let anchor_in_tree = active
+                .popover
+                .parent()
+                .is_some_and(|parent| parent == *root || parent.is_ancestor(root));
+            target_in_tree || anchor_in_tree
+        });
+        if matches {
+            slot.borrow_mut().take()
+        } else {
+            None
+        }
+    });
+    if let Some(active) = active {
+        active.popover.set_visible(false);
+        active.popover.popdown();
+        dismiss_taken_preview(active);
+    }
 }
 
 fn dispose_preview(mut active: ActivePreview) {
@@ -4806,7 +4858,10 @@ mod tests {
             panel_open_pos < hover_pos,
             "hover must override open-panel highlight"
         );
-        assert!(panel_open.contains("background-color: #3b4252;"));
+        assert!(panel_open.contains("background-color: #434c5e;"));
+        let gtk_open_selector = "headerbar.korterm-main-header button.header-panel-open {";
+        let (gtk_open, _) = rule(STYLE, gtk_open_selector);
+        assert!(gtk_open.contains("background-color: #434c5e;"));
 
         let gtk_light = crate::chrome_theme::gtk_theme(
             &korterm_render::Theme::kornord_dark(),
@@ -4834,9 +4889,12 @@ mod tests {
             &light_css,
             "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton).header-panel-open {",
         );
-        assert!(
-            !light_open.contains("#3b4252"),
-            "light theme active panel toggle must recolor: {light_open}"
-        );
+        let (gtk_light_open, _) = rule(&light_css, gtk_open_selector);
+        for open in [light_open, gtk_light_open] {
+            assert!(
+                !open.contains("#434c5e"),
+                "light theme active panel toggle must recolor: {open}"
+            );
+        }
     }
 }

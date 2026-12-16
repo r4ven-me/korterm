@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added live shell syntax highlighting to the multiline Advanced Paste confirmation dialog.
+- Made assistant command confirmation overlays editable with live shell highlighting and validation, and reported user-edited commands (with secrets masked) back to the assistant.
+- Improved assistant command cards: expanded Details across the full card width, moved Save compactly to the top-right header row, and added a subtle warm orange tint to Run.
+- Fixed GTK4/X11 lifecycle hazards when dismissing command confirmation overlays or hiding the AI assistant panel (deferred controller/overlay cleanup, hover-preview teardown, active-episode guard, and X11 error trapping).
+- Used a neutral Nord surface for the header buttons of open plugin panels, with a matching shade in other themes.
 - Kept the AI assistant side panel at a stable width when typing, wrapping long tokens, showing vertical scrollbars, attaching long fragments, or sending messages.
 
 ## 0.9.6

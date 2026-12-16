@@ -346,13 +346,39 @@ pub fn command_card(
     column.set_margin_bottom(8);
     column.set_margin_start(8);
     column.set_margin_end(8);
+
+    let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    header_row.add_css_class("ai-command-header");
     let target = gtk4::Label::new(Some(environment));
     target.set_xalign(0.0);
+    target.set_hexpand(true);
+    target.set_valign(gtk4::Align::Center);
     target.set_wrap(true);
     target.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
     target.set_width_chars(1);
     target.add_css_class("dim-label");
-    column.append(&target);
+    header_row.append(&target);
+
+    let quick_button = icon_button(
+        "korterm-tabler-plus-symbolic",
+        crate::i18n::text("Save", "Сохранить"),
+        crate::i18n::text(
+            "Review and save this command in the quick commands list.",
+            "Проверить и сохранить команду в список быстрых команд.",
+        ),
+    );
+    quick_button.add_css_class("ai-quick-button");
+    quick_button.set_valign(gtk4::Align::Start);
+    quick_button.connect_clicked(move |_| add_quick());
+    if let Some(label) = quick_button
+        .child()
+        .and_then(|content| content.last_child())
+    {
+        label.set_visible(false);
+    }
+    header_row.append(&quick_button);
+    column.append(&header_row);
+
     let code = gtk4::Label::new(None);
     code.set_xalign(0.0);
     code.set_selectable(true);
@@ -364,8 +390,11 @@ pub fn command_card(
     code.add_css_class("ai-command-code");
     apply_shell_code(&code, command, contains_rtl_char(command));
     column.append(&code);
+
     let details = gtk4::Expander::new(Some(crate::i18n::text("Details", "Подробности")));
+    details.set_valign(gtk4::Align::Center);
     let metadata = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+    metadata.add_css_class("ai-command-details");
     for value in std::iter::once(suggestion.purpose.as_str())
         .chain(suggestion.risks.iter().map(String::as_str))
         .filter(|value| !value.is_empty())
@@ -378,15 +407,26 @@ pub fn command_card(
         label.set_width_chars(1);
         metadata.append(&label);
     }
-    details.set_child(Some(&metadata));
-    // Keep details and actions visible in one row. Labels become icon-only below the
-    // compact threshold, while tooltips and accessible names remain available.
+    metadata.set_visible(false);
+    if metadata.first_child().is_none() {
+        details.set_visible(false);
+    }
+    {
+        let metadata_weak = metadata.downgrade();
+        details.connect_expanded_notify(move |expander| {
+            if let Some(metadata) = metadata_weak.upgrade() {
+                metadata.set_visible(expander.is_expanded());
+            }
+        });
+    }
+
+    // Keep details toggle and command actions in one row; expanded details render below across full width.
     let details_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     details_actions.append(&details);
     let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     actions.set_hexpand(true);
     actions.set_halign(gtk4::Align::End);
-    actions.set_valign(gtk4::Align::Start);
+    actions.set_valign(gtk4::Align::Center);
     let copy = icon_button(
         "korterm-tabler-copy-symbolic",
         crate::i18n::text("Copy", "Копировать"),
@@ -409,16 +449,6 @@ pub fn command_card(
         });
     });
     actions.append(&copy);
-    let quick_button = icon_button(
-        "korterm-tabler-plus-symbolic",
-        crate::i18n::text("Save", "Сохранить"),
-        crate::i18n::text(
-            "Review and save this command in the quick commands list.",
-            "Проверить и сохранить команду в список быстрых команд.",
-        ),
-    );
-    quick_button.add_css_class("ai-quick-button");
-    quick_button.connect_clicked(move |_| add_quick());
     if let Some(insert) = insert {
         let button = icon_button(
             "korterm-tabler-arrow-down-symbolic",
@@ -445,7 +475,6 @@ pub fn command_card(
         button.connect_clicked(move |button| run(button));
         actions.append(&button);
     }
-    actions.append(&quick_button);
     // Start compact so the card never widens narrow side panels before its first allocation.
     let mut child = actions.first_child();
     while let Some(widget) = child {
@@ -460,9 +489,11 @@ pub fn command_card(
     }
     details_actions.append(&actions);
     column.append(&details_actions);
+    column.append(&metadata);
     // GtkWidget has no "width" property to notify on, so the frame width is checked once per
     // frame. Labels start hidden and reveal only when the card is at least COMPACT_CARD_WIDTH wide.
     let actions_weak = actions.downgrade();
+    let quick_weak = quick_button.downgrade();
     let compact = std::cell::Cell::new(true);
     frame.add_tick_callback(move |frame, _| {
         let Some(actions) = actions_weak.upgrade() else {
@@ -485,6 +516,11 @@ pub fn command_card(
                 }
                 child = widget.next_sibling();
             }
+            if let Some(quick) = quick_weak.upgrade() {
+                if let Some(label) = quick.child().and_then(|content| content.last_child()) {
+                    label.set_visible(!narrow);
+                }
+            }
         }
         glib::ControlFlow::Continue
     });
@@ -493,7 +529,7 @@ pub fn command_card(
 }
 
 /// Width of a command card, in pixels, below which its buttons show only icons.
-const COMPACT_CARD_WIDTH: i32 = 390;
+const COMPACT_CARD_WIDTH: i32 = 440;
 
 const COPY_TIP: (&str, &str) = (
     "Copies the exact command text to the clipboard. Nothing is run.",
@@ -890,7 +926,7 @@ mod tests {
             }
             if let Some(details) = widget.downcast_ref::<gtk4::Expander>() {
                 assert!(!details.is_expanded());
-                collect_labels(&details.child().expect("metadata"), labels);
+                assert!(details.child().is_none());
                 return;
             }
             let mut child = widget.first_child();
@@ -903,8 +939,14 @@ mod tests {
         collect_labels(column.upcast_ref(), &mut labels);
         assert!(labels.iter().any(|s| s == COMMAND));
         assert_eq!(labels.iter().filter(|s| *s == "local · /tmp").count(), 1);
+        let header_row = column
+            .first_child()
+            .unwrap()
+            .downcast::<gtk4::Box>()
+            .unwrap();
+        assert!(header_row.has_css_class("ai-command-header"));
         assert_eq!(
-            column
+            header_row
                 .first_child()
                 .unwrap()
                 .downcast::<gtk4::Label>()
@@ -912,6 +954,10 @@ mod tests {
                 .text(),
             "local · /tmp"
         );
+        assert!(header_row
+            .last_child()
+            .unwrap()
+            .has_css_class("ai-quick-button"));
         assert!(labels.iter().any(|s| s.contains("<b>inspect</b>")));
         assert!(labels.iter().any(|s| s.contains("<i>risk</i>")));
         assert!(!labels
@@ -932,18 +978,21 @@ mod tests {
             None
         }
         assert!(action(column.upcast_ref(), "ai-edit-button").is_none());
-        let row = column.last_child().unwrap();
-        let details = row.first_child().unwrap();
-        assert!(details.is::<gtk4::Expander>());
+        let metadata_row = column.last_child().unwrap();
+        assert!(metadata_row.has_css_class("ai-command-details"));
+        assert!(!metadata_row.is_visible());
+        let row = metadata_row.prev_sibling().unwrap();
+        let details = row
+            .first_child()
+            .unwrap()
+            .downcast::<gtk4::Expander>()
+            .unwrap();
+        details.set_expanded(true);
+        assert!(metadata_row.is_visible());
         let actions = details.next_sibling().unwrap();
         let mut button = actions.first_child();
-        for class in [
-            "ai-copy-button",
-            "ai-insert-button",
-            "ai-run-button",
-            "ai-quick-button",
-        ] {
-            let current = button.take().expect("four actions");
+        for class in ["ai-copy-button", "ai-insert-button", "ai-run-button"] {
+            let current = button.take().expect("three bottom actions");
             assert!(current.has_css_class(class));
             button = current.next_sibling();
         }
