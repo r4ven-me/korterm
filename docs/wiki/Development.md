@@ -66,11 +66,15 @@ make publish-origin       # push code and tag first, from the clean release bran
 make publish-origin-pkgs
 ```
 
-Provide `FORGEJO_TOKEN` through the environment using your secret manager, with
+Provide `FORGEJO_PUBLIC_TOKEN` for `git.r4ven.me` through the environment using your secret manager, with
 repository-write access to `apps/korterm`. Do not put the token in the Makefile,
 command-line arguments, or committed files. Python 3 is required; no Forgejo CLI
 is needed. The token is sent only to the HTTPS API on `FORGEJO_HOST` (default
-`git.r4ven.me`); redirects are refused. `PKGS_REPO` selects the repository.
+`git.r4ven.me`); redirects are refused. For `FORGEJO_HOST=forgejo.r4ven.lan`,
+only `FORGEJO_TOKEN` is used. There is no fallback between these credentials;
+other hosts are rejected until an explicit credential mapping is added.
+Both tokens are removed from unrelated release subprocess environments.
+`PKGS_REPO` selects the repository.
 
 The command verifies all package signatures, the signed `SHA256SUMS`, and hashes
 before uploading DEB, RPM and Arch packages, their `.asc` signatures,

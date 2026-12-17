@@ -72,13 +72,13 @@ publish-pkgs: ## Publish signed packages to pkgs.r4ven.me repositories
 
 release: ## Full release: check, build packages, sign, publish code and packages [VER=vX.Y.Z]
 	scripts/release.sh prepare
-	env -u FORGEJO_TOKEN $(MAKE) check
-	env -u FORGEJO_TOKEN $(MAKE) packages
-	env -u FORGEJO_TOKEN $(MAKE) sign
-	env -u FORGEJO_TOKEN $(MAKE) publish-public
-	env -u FORGEJO_TOKEN $(MAKE) publish-public-pkgs
-	env -u FORGEJO_TOKEN $(MAKE) publish-origin
-	env -u FORGEJO_TOKEN $(MAKE) publish-pkgs
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) check
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) packages
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) sign
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) publish-public
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) publish-public-pkgs
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) publish-origin
+	env -u FORGEJO_TOKEN -u FORGEJO_PUBLIC_TOKEN $(MAKE) publish-pkgs
 	$(MAKE) publish-origin-pkgs
 
 install: build ## Install the binary, desktop entry, icons and fonts under PREFIX (default ~/.local)

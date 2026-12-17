@@ -6,7 +6,8 @@ set -Eeuo pipefail
 
 # Only the API helper needs this credential, not git, GPG or build subprocesses.
 forgejo_token="${FORGEJO_TOKEN:-}"
-unset FORGEJO_TOKEN
+forgejo_public_token="${FORGEJO_PUBLIC_TOKEN:-}"
+unset FORGEJO_TOKEN FORGEJO_PUBLIC_TOKEN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd -P)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." &> /dev/null && pwd -P)"
@@ -473,6 +474,18 @@ EOF
     } > "$out_file"
 }
 
+run_forgejo_helper() {
+    case "${FORGEJO_HOST,,}" in
+        git.r4ven.me)
+            FORGEJO_PUBLIC_TOKEN="$forgejo_public_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" "$@"
+            ;;
+        forgejo.r4ven.lan)
+            FORGEJO_TOKEN="$forgejo_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" "$@"
+            ;;
+        *) log_error "No credential mapping for FORGEJO_HOST" ;;
+    esac
+}
+
 cmd_version() {
     resolve_version
     printf '%s\n' "$TAG"
@@ -496,7 +509,7 @@ cmd_preflight() {
     resolve_github_repo > /dev/null
     load_pkgs_sign_config
     if [[ "$DRY_RUN" != "1" ]]; then
-        FORGEJO_TOKEN="$forgejo_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" --check --host "$FORGEJO_HOST" --repo "$PKGS_REPO"
+        run_forgejo_helper --check --host "$FORGEJO_HOST" --repo "$PKGS_REPO"
         gh auth status > /dev/null 2>&1 \
             || log_error "GitHub CLI is not authenticated. Run 'gh auth login' first."
     fi
@@ -686,7 +699,7 @@ cmd_publish_public_pkgs() {
     fi
 
     if [[ "$destination" == "Forgejo" ]]; then
-        FORGEJO_TOKEN="$forgejo_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" --host "$FORGEJO_HOST" --repo "$PKGS_REPO" \
+        run_forgejo_helper --host "$FORGEJO_HOST" --repo "$PKGS_REPO" \
             --tag "$TAG" --notes "$NOTES_FILE" "${assets[@]}"
         return 0
     fi

@@ -3,7 +3,7 @@
 import importlib.util
 from pathlib import Path
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 spec = importlib.util.spec_from_file_location("publisher", Path(__file__).with_name("publish-forgejo.py"))
 publisher = importlib.util.module_from_spec(spec)
@@ -11,6 +11,31 @@ spec.loader.exec_module(publisher)
 
 
 class PublishTests(unittest.TestCase):
+    def test_tokens_are_selected_by_host(self):
+        with patch.dict(publisher.os.environ, {
+            "FORGEJO_PUBLIC_TOKEN": "public-test-token",
+            "FORGEJO_TOKEN": "internal-test-token",
+        }, clear=True):
+            self.assertEqual(publisher.token_for_host("git.r4ven.me"), "public-test-token")
+            self.assertEqual(publisher.token_for_host("forgejo.r4ven.lan"), "internal-test-token")
+            self.assertEqual(publisher.token_for_host("GIT.R4VEN.ME"), "public-test-token")
+            with self.assertRaisesRegex(ValueError, "No credential mapping"):
+                publisher.token_for_host("example.com")
+
+    def test_missing_token_never_falls_back(self):
+        for host, required, other in [
+            ("git.r4ven.me", "FORGEJO_PUBLIC_TOKEN", "FORGEJO_TOKEN"),
+            ("forgejo.r4ven.lan", "FORGEJO_TOKEN", "FORGEJO_PUBLIC_TOKEN"),
+        ]:
+            for value in ("", "invalid\ntoken"):
+                with self.subTest(host=host, value=value):
+                    with patch.dict(publisher.os.environ, {other: "other-token", required: value}, clear=True):
+                        with self.assertRaisesRegex(ValueError, required):
+                            publisher.token_for_host(host)
+            with patch.dict(publisher.os.environ, {other: "other-token"}, clear=True):
+                with self.assertRaisesRegex(ValueError, required):
+                    publisher.token_for_host(host)
+
     def api(self, existing=None):
         api = Mock()
         api.request.side_effect = [{"commit": {"sha": "a" * 40}}, existing]

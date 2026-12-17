@@ -13,6 +13,20 @@ import urllib.parse
 import urllib.request
 
 
+def token_for_host(host):
+    variables = {
+        "git.r4ven.me": "FORGEJO_PUBLIC_TOKEN",
+        "forgejo.r4ven.lan": "FORGEJO_TOKEN",
+    }
+    variable = variables.get(host.lower())
+    if variable is None:
+        raise ValueError("No credential mapping for FORGEJO_HOST")
+    token = os.environ.get(variable, "")
+    if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
+        raise ValueError(f"Set {variable} to a valid repository-write API token")
+    return token
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise RuntimeError("Forgejo API redirect refused")
@@ -27,7 +41,7 @@ class Forgejo:
         ):
             raise ValueError("Invalid repository (expected owner/name)")
         if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
-            raise ValueError("Set FORGEJO_TOKEN to a valid repository-write API token")
+            raise ValueError("Invalid repository-write API token")
         self.base = f"https://{host}/api/v1/repos/{repo}"
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
@@ -98,7 +112,7 @@ def main():
     parser.add_argument("--notes", type=Path)
     parser.add_argument("assets", nargs="*", type=Path)
     args = parser.parse_args()
-    api = Forgejo(args.host, args.repo, os.environ.get("FORGEJO_TOKEN", ""))
+    api = Forgejo(args.host, args.repo, token_for_host(args.host))
     if args.check:
         return
     if not args.tag or not args.notes or not args.assets:
