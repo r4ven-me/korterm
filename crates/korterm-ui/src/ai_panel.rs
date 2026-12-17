@@ -6041,7 +6041,7 @@ mod tests {
         let ep = korterm_core::capture::Episode {
             episode_id: 1,
             state: korterm_core::capture::State::Completed,
-            text: format!("token={output_fixture}\nok\n").into(),
+            text: format!("token={output_fixture}\nok\n"),
             bytes: 45,
         };
         let (msg, replacements) = format_command_tool_result(&ep, 4000, None);
