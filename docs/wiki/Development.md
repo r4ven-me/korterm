@@ -47,8 +47,43 @@ Run `make release VER=vX.Y.Z` from a clean release branch. After preflight, it u
 `Cargo.toml`, the workspace entries in `Cargo.lock`, `CHANGELOG.md`, the AppStream metadata,
 and the man page, then creates a local `Release vX.Y.Z` commit. The `Unreleased` notes become
 that version's changelog section. If a later release step fails, the commit remains; rerun
-with the same `VER` to continue without creating another version commit. Without `VER`, the
+with the same `VER` to continue without creating another version commit. Forgejo
+publication runs last and refuses an existing release; if a draft was left by a failed
+upload, remove that draft after inspection before retrying. To retry only package
+repository publication, use `make publish-pkgs`. Without `VER`, the
 workflow uses the version already in `Cargo.toml`.
+
+### Signed packages on Forgejo Releases
+
+`make publish-origin-pkgs` publishes the version from `Cargo.toml` (or matching `VER`)
+to https://git.r4ven.me/apps/korterm/releases. It uses `dist/release-vX.Y.Z`,
+prepared by `make sign`, not an arbitrary newest file from `dist/`.
+
+```bash
+make packages
+make sign
+make publish-origin       # push code and tag first, from the clean release branch
+make publish-origin-pkgs
+```
+
+Provide `FORGEJO_TOKEN` through the environment using your secret manager, with
+repository-write access to `apps/korterm`. Do not put the token in the Makefile,
+command-line arguments, or committed files. Python 3 is required; no Forgejo CLI
+is needed. The token is sent only to the HTTPS API on `FORGEJO_HOST` (default
+`git.r4ven.me`); redirects are refused. `PKGS_REPO` selects the repository.
+
+The command verifies all package signatures, the signed `SHA256SUMS`, and hashes
+before uploading DEB, RPM and Arch packages, their `.asc` signatures,
+`SHA256SUMS`, `SHA256SUMS.asc`, and `r4ven-pkgs.asc`. A trusted `PUBLIC_KEY` is
+required (defaults to `PKGS_DIR/keys/r4ven-pkgs.asc`). Signing uses the existing
+KeePassXC/key-file configuration; private keys are never uploaded.
+
+The tag must already exist remotely. Uploads go to a draft, published only after
+all assets succeed; prerelease versions are marked as such. Existing releases
+(including drafts) are never overwritten. On failure, inspect and remove the
+incomplete draft manually before retrying. `DRY_RUN=1 make publish-origin-pkgs`
+previews the asset list without API requests or a token; an existing bundle is
+still verified. The full `make release` workflow now includes this publication.
 
 ### Repository URLs and remotes
 

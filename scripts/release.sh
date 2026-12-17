@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Stage, sign, tag, and publish KorTerm releases.
 # Invoked by Makefile targets: sign, publish-public, publish-public-pkgs,
-# publish-origin, publish-pkgs, release.
+# publish-origin, publish-origin-pkgs, publish-pkgs, release.
 set -Eeuo pipefail
+
+# Only the API helper needs this credential, not git, GPG or build subprocesses.
+forgejo_token="${FORGEJO_TOKEN:-}"
+unset FORGEJO_TOKEN
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &> /dev/null && pwd -P)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." &> /dev/null && pwd -P)"
@@ -31,6 +35,7 @@ KEY_FILE="${KEY_FILE:-}"
 SECRET_DIR=""
 NOTES_FILE=""
 CFG_TMP_FILE=""
+BUNDLE_TMP_DIR=""
 
 kill_gnupg_home() {
     local home_dir="$1"
@@ -53,6 +58,9 @@ cleanup() {
     fi
     if [[ -n "$CFG_TMP_FILE" && -f "$CFG_TMP_FILE" ]]; then
         rm -f "$CFG_TMP_FILE"
+    fi
+    if [[ -n "$BUNDLE_TMP_DIR" ]]; then
+        rm -rf -- "$BUNDLE_TMP_DIR"
     fi
     return 0
 }
@@ -84,6 +92,7 @@ Commands:
   publish-public        Push branch and tag to GitHub remote (${PUBLIC_REMOTE})
   publish-public-pkgs   Upload packages, signatures, SHA256SUMS, and key to GitHub Release
   publish-origin        Push branch and tag to Forgejo remote (${ORIGIN_REMOTE})
+  publish-origin-pkgs   Upload verified packages, signatures, hashes, and key to Forgejo
   publish-pkgs          Sign and publish repositories via ${PKGS_DIR}
 EOF
 }
@@ -255,11 +264,13 @@ resolve_github_repo() {
 
 resolve_expected_public_key() {
     if [[ -n "$PUBLIC_KEY" ]]; then
+        validate_no_leading_dash "PUBLIC_KEY" "$PUBLIC_KEY"
+        [[ -f "$PUBLIC_KEY" && ! -L "$PUBLIC_KEY" ]] || log_error "PUBLIC_KEY must be a regular, non-symlink file"
         printf '%s\n' "$PUBLIC_KEY"
         return 0
     fi
     local default_pub="${PKGS_DIR}/keys/r4ven-pkgs.asc"
-    if [[ -f "$default_pub" ]]; then
+    if [[ -f "$default_pub" && ! -L "$default_pub" ]]; then
         printf '%s\n' "$default_pub"
         return 0
     fi
@@ -376,7 +387,7 @@ verify_release_bundle() {
 
     local expected_pub_key=""
     if expected_pub_key="$(resolve_expected_public_key)"; then
-        cmp -s "${RELEASE_DIR}/r4ven-pkgs.asc" "$expected_pub_key" \
+        cmp -s -- "${RELEASE_DIR}/r4ven-pkgs.asc" "$expected_pub_key" \
             || log_error "${RELEASE_DIR}/r4ven-pkgs.asc does not match expected public key ${expected_pub_key}"
     fi
 
@@ -485,6 +496,7 @@ cmd_preflight() {
     resolve_github_repo > /dev/null
     load_pkgs_sign_config
     if [[ "$DRY_RUN" != "1" ]]; then
+        FORGEJO_TOKEN="$forgejo_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" --check --host "$FORGEJO_HOST" --repo "$PKGS_REPO"
         gh auth status > /dev/null 2>&1 \
             || log_error "GitHub CLI is not authenticated. Run 'gh auth login' first."
     fi
@@ -607,15 +619,29 @@ cmd_publish_public() {
 }
 
 cmd_publish_public_pkgs() {
+    local destination="${1:-GitHub}"
     resolve_version
-    require_tool gh
+    if [[ "$destination" == "Forgejo" ]]; then
+        require_tool python3
+        require_tool git
+        check_origin_remote
+        # Pin verification to the configured key, not merely the key in the bundle.
+        resolve_expected_public_key > /dev/null \
+            || log_error "Set PUBLIC_KEY to the trusted signing public key before publishing"
+    else
+        require_tool gh
+    fi
     require_tool gpg
     require_tool gpgconf
     require_tool sha256sum
     require_tool cmp
 
     local repo
-    repo="$(resolve_github_repo)"
+    if [[ "$destination" == "Forgejo" ]]; then
+        repo="${FORGEJO_HOST}/${PKGS_REPO}"
+    else
+        repo="$(resolve_github_repo)"
+    fi
 
     local assets=()
     if [[ "$DRY_RUN" == "1" && ! -d "$RELEASE_DIR" ]]; then
@@ -625,23 +651,27 @@ cmd_publish_public_pkgs() {
             assets+=("$(basename "$p")" "$(basename "$p").asc")
         done
         assets+=("SHA256SUMS" "SHA256SUMS.asc" "r4ven-pkgs.asc")
-        log_info "[dry-run] Would publish GitHub release ${TAG} to ${repo} with ${#assets[@]} assets (pending sign):"
+        log_info "[dry-run] Would publish ${destination} release ${TAG} to ${repo} with ${#assets[@]} assets (pending sign):"
         printf '  - %s\n' "${assets[@]}"
         return 0
     fi
 
+    if [[ "$destination" == "Forgejo" ]]; then
+        # Verify and upload a private snapshot so the source bundle cannot change mid-upload.
+        [[ -d "$RELEASE_DIR" && ! -L "$RELEASE_DIR" ]] || log_error "Run make sign first"
+        BUNDLE_TMP_DIR="$(mktemp -d)"
+        cp -a -- "$RELEASE_DIR/." "$BUNDLE_TMP_DIR/"
+        RELEASE_DIR="$BUNDLE_TMP_DIR"
+    fi
     verify_release_bundle
 
     local f
     shopt -s nullglob
     for f in \
         "${RELEASE_DIR}/korterm_${RAW_VER}_"*.deb \
-        "${RELEASE_DIR}/korterm_${RAW_VER}_"*.deb.asc \
         "${RELEASE_DIR}/korterm-${RPM_VER}-1."*.rpm \
-        "${RELEASE_DIR}/korterm-${RPM_VER}-1."*.rpm.asc \
-        "${RELEASE_DIR}/korterm-${ARCH_VER}-1-"*.pkg.tar.zst \
-        "${RELEASE_DIR}/korterm-${ARCH_VER}-1-"*.pkg.tar.zst.asc; do
-        assets+=("$f")
+        "${RELEASE_DIR}/korterm-${ARCH_VER}-1-"*.pkg.tar.zst; do
+        assets+=("$f" "${f}.asc")
     done
     shopt -u nullglob
     assets+=("${RELEASE_DIR}/SHA256SUMS" "${RELEASE_DIR}/SHA256SUMS.asc" "${RELEASE_DIR}/r4ven-pkgs.asc")
@@ -650,8 +680,14 @@ cmd_publish_public_pkgs() {
     build_release_notes "$NOTES_FILE"
 
     if [[ "$DRY_RUN" == "1" ]]; then
-        log_info "[dry-run] Would publish GitHub release ${TAG} to ${repo} with ${#assets[@]} assets:"
+        log_info "[dry-run] Would publish ${destination} release ${TAG} to ${repo} with ${#assets[@]} assets:"
         printf '  - %s\n' "${assets[@]##*/}"
+        return 0
+    fi
+
+    if [[ "$destination" == "Forgejo" ]]; then
+        FORGEJO_TOKEN="$forgejo_token" python3 "${SCRIPT_DIR}/publish-forgejo.py" --host "$FORGEJO_HOST" --repo "$PKGS_REPO" \
+            --tag "$TAG" --notes "$NOTES_FILE" "${assets[@]}"
         return 0
     fi
 
@@ -725,6 +761,7 @@ main() {
         publish-public) cmd_publish_public ;;
         publish-public-pkgs) cmd_publish_public_pkgs ;;
         publish-origin) cmd_publish_origin ;;
+        publish-origin-pkgs) cmd_publish_public_pkgs Forgejo ;;
         publish-pkgs) cmd_publish_pkgs ;;
         -h | --help | "")
             usage

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add `make publish-origin-pkgs` to publish verified signed packages, detached signatures, SHA256 checksums and the public GPG key to Forgejo Releases; include it in the full release workflow.
+
 ## 0.9.8
 
 - Preserve theme backgrounds and Nord colours while improving low-contrast panel surfaces and Kornord Light greens; refresh highlighted code when the interface theme changes.

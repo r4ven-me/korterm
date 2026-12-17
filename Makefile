@@ -27,7 +27,7 @@ ifeq ($(strip $(PREFIX)),)
 $(error PREFIX must not be empty)
 endif
 
-.PHONY: help build run test lint check packages sign publish-public publish-public-pkgs publish-origin publish-pkgs release install uninstall clean clean-debug
+.PHONY: help build run test lint check packages sign publish-public publish-public-pkgs publish-origin publish-origin-pkgs publish-pkgs release install uninstall clean clean-debug
 
 .DEFAULT_GOAL := help
 
@@ -64,18 +64,22 @@ publish-public-pkgs: ## Publish signed packages, SHA256SUMS and GPG key to GitHu
 publish-origin: ## Push code branch and release tag to Forgejo (origin remote)
 	scripts/release.sh publish-origin
 
+publish-origin-pkgs: ## Publish signed packages, signatures, SHA256SUMS and key to Forgejo Releases
+	scripts/release.sh publish-origin-pkgs
+
 publish-pkgs: ## Publish signed packages to pkgs.r4ven.me repositories
 	scripts/release.sh publish-pkgs
 
 release: ## Full release: check, build packages, sign, publish code and packages [VER=vX.Y.Z]
 	scripts/release.sh prepare
-	$(MAKE) check
-	$(MAKE) packages
-	$(MAKE) sign
-	$(MAKE) publish-public
-	$(MAKE) publish-public-pkgs
-	$(MAKE) publish-origin
-	$(MAKE) publish-pkgs
+	env -u FORGEJO_TOKEN $(MAKE) check
+	env -u FORGEJO_TOKEN $(MAKE) packages
+	env -u FORGEJO_TOKEN $(MAKE) sign
+	env -u FORGEJO_TOKEN $(MAKE) publish-public
+	env -u FORGEJO_TOKEN $(MAKE) publish-public-pkgs
+	env -u FORGEJO_TOKEN $(MAKE) publish-origin
+	env -u FORGEJO_TOKEN $(MAKE) publish-pkgs
+	$(MAKE) publish-origin-pkgs
 
 install: build ## Install the binary, desktop entry, icons and fonts under PREFIX (default ~/.local)
 	install -Dm755 "$(BIN)" "$(BINDIR)/korterm"
