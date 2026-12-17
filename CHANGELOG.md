@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Allow adding missing signed package assets to existing Forgejo releases, verifying same-name remote files before upload without overwriting assets or release metadata.
+
 - Select release API credentials by host: `FORGEJO_PUBLIC_TOKEN` for the public Git server and `FORGEJO_TOKEN` for the internal Forgejo server, without credential fallback.
 
 - Add `make publish-origin-pkgs` to publish verified signed packages, detached signatures, SHA256 checksums and the public GPG key to Forgejo Releases; include it in the full release workflow.

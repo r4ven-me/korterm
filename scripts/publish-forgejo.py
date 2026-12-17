@@ -2,6 +2,7 @@
 """Upload a verified release bundle to Forgejo without exposing credentials in argv."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -42,7 +43,7 @@ class Forgejo:
             raise ValueError("Invalid repository (expected owner/name)")
         if not token or any(ord(char) < 33 or ord(char) > 126 for char in token):
             raise ValueError("Invalid repository-write API token")
-        self.base = f"https://{host}/api/v1/repos/{repo}"
+        self.base = f"https://{host.lower()}/api/v1/repos/{repo}"
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
 
@@ -65,6 +66,62 @@ class Forgejo:
     def json_request(self, method, path, payload):
         return self.request(method, path, json.dumps(payload).encode())
 
+    def matching_asset(self, remote, asset):
+        url = remote.get("browser_download_url", "")
+        parsed = urllib.parse.urlsplit(url)
+        origin = urllib.parse.urlsplit(self.base)
+        if (parsed.scheme != "https" or parsed.netloc != origin.netloc
+                or parsed.username or parsed.password or parsed.fragment):
+            raise RuntimeError("Refusing asset download from an unexpected origin")
+        expected_size = asset.stat().st_size
+        if remote.get("size") != expected_size:
+            return False
+        local_hash = hashlib.sha256()
+        with asset.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                local_hash.update(chunk)
+        request = urllib.request.Request(url, headers={"Authorization": f"token {self.token}"})
+        digest = hashlib.sha256()
+        size = 0
+        try:
+            with self.opener.open(request, timeout=120) as response:
+                while chunk := response.read(min(1024 * 1024, expected_size - size + 1)):
+                    size += len(chunk)
+                    if size > expected_size:
+                        return False
+                    digest.update(chunk)
+        except urllib.error.URLError:
+            raise RuntimeError("Unable to verify existing release asset") from None
+        return size == expected_size and digest.digest() == local_hash.digest()
+
+    def find_draft(self, tag):
+        # Some server versions omit drafts from the lookup-by-tag endpoint.
+        page = 1
+        while True:
+            releases = self.request("GET", f"/releases?limit=50&page={page}")
+            if not isinstance(releases, list):
+                raise RuntimeError("Invalid release list returned by Forgejo")
+            if not releases:
+                return None
+            matches = [release for release in releases if release.get("tag_name") == tag]
+            if matches:
+                if len(matches) != 1:
+                    raise RuntimeError("Multiple releases for tag; inspect before retrying")
+                return matches[0]
+            page += 1
+
+    def list_assets(self, release_id):
+        assets = []
+        page = 1
+        while True:
+            batch = self.request("GET", f"/releases/{release_id}/assets?limit=50&page={page}")
+            if not isinstance(batch, list):
+                raise RuntimeError("Invalid asset list returned by Forgejo")
+            if not batch:
+                return assets
+            assets.extend(batch)
+            page += 1
+
     def upload(self, release_id, asset):
         boundary = secrets.token_hex(24)
         body = (
@@ -82,24 +139,44 @@ def publish(api, tag, notes, assets):
     if not re.fullmatch(r"[0-9a-f]{40,64}", commit):
         raise RuntimeError("Invalid remote tag commit")
     release = api.request("GET", "/releases/tags/" + urllib.parse.quote(tag, safe=""), missing=True)
-    if release is not None:
-        raise RuntimeError(
-            f"Release {tag} already exists; refusing to overwrite published assets. "
-            "Inspect it in Forgejo (including drafts) before retrying."
-        )
-    release = api.json_request("POST", "/releases", {
-        "tag_name": tag, "target_commitish": commit, "name": tag, "body": notes, "draft": True,
-        "prerelease": "-" in tag,
-    })
+    if release is None:
+        release = api.find_draft(tag)
+    created = release is None
+    if created:
+        release = api.json_request("POST", "/releases", {
+            "tag_name": tag, "target_commitish": commit, "name": tag, "body": notes, "draft": True,
+            "prerelease": "-" in tag,
+        })
     release_id = release["id"]
     if type(release_id) is not int or release_id <= 0:
         raise RuntimeError("Invalid release ID returned by Forgejo")
-    try:
+    pending = list(assets)
+    if not created:
+        existing = {}
+        for remote in api.list_assets(release_id):
+            name = remote["name"]
+            if name in existing:
+                raise RuntimeError("Duplicate asset names in release; inspect before retrying")
+            existing[name] = remote
+        pending = []
+        # Check every collision before uploading anything; never delete or replace assets.
         for asset in assets:
+            remote = existing.get(asset.name)
+            if remote is None:
+                pending.append(asset)
+            elif not api.matching_asset(remote, asset):
+                raise RuntimeError(f"Existing asset differs: {asset.name}; refusing to overwrite")
+            else:
+                print(f"Verified existing asset: {asset.name}")
+    try:
+        for asset in pending:
             api.upload(release_id, asset)
-        api.json_request("PATCH", f"/releases/{release_id}", {"draft": False})
+        if created:
+            api.json_request("PATCH", f"/releases/{release_id}", {"draft": False})
+        elif release.get("draft"):
+            print(f"Draft {tag} completed; publish it manually after inspection.")
     except Exception:
-        print(f"Upload incomplete: draft {tag} retained for inspection; no assets were deleted.", file=sys.stderr)
+        print(f"Upload incomplete for {tag}; rerun to add missing assets. No assets were deleted.", file=sys.stderr)
         raise
 
 
@@ -123,7 +200,7 @@ def main():
         if asset.is_symlink() or not asset.is_file() or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+._~-]*", asset.name):
             raise ValueError("Invalid release asset")
     publish(api, args.tag, args.notes.read_text(), args.assets)
-    print(f"Published {args.tag} to https://{args.host}/{args.repo}/releases")
+    print(f"Release assets ready: https://{args.host}/{args.repo}/releases")
 
 
 if __name__ == "__main__":

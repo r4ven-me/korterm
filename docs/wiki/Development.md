@@ -48,8 +48,8 @@ Run `make release VER=vX.Y.Z` from a clean release branch. After preflight, it u
 and the man page, then creates a local `Release vX.Y.Z` commit. The `Unreleased` notes become
 that version's changelog section. If a later release step fails, the commit remains; rerun
 with the same `VER` to continue without creating another version commit. Forgejo
-publication runs last and refuses an existing release; if a draft was left by a failed
-upload, remove that draft after inspection before retrying. To retry only package
+publication runs last and supports adding missing assets to an existing release.
+Existing drafts retain their draft status and must be published manually after inspection. To retry only package
 repository publication, use `make publish-pkgs`. Without `VER`, the
 workflow uses the version already in `Cargo.toml`.
 
@@ -82,10 +82,15 @@ before uploading DEB, RPM and Arch packages, their `.asc` signatures,
 required (defaults to `PKGS_DIR/keys/r4ven-pkgs.asc`). Signing uses the existing
 KeePassXC/key-file configuration; private keys are never uploaded.
 
-The tag must already exist remotely. Uploads go to a draft, published only after
-all assets succeed; prerelease versions are marked as such. Existing releases
-(including drafts) are never overwritten. On failure, inspect and remove the
-incomplete draft manually before retrying. `DRY_RUN=1 make publish-origin-pkgs`
+The tag must already exist remotely. New releases start as drafts and are published
+only after all assets succeed; prerelease versions are marked as such. For an existing
+release, the command uploads only missing files. Existing files with matching names
+are downloaded from the same HTTPS host and compared by size and SHA-256 before any
+uploads; a mismatch aborts without overwriting or deleting anything. Unrelated assets,
+release notes and publication status are preserved. Run only one publisher per release
+at a time. Retry after a partial upload with the same signed bundle:
+`make publish-origin-pkgs VER=v0.9.8`. An existing draft stays a draft and must be
+published manually after inspection. No tag changes or full `make release` are needed. `DRY_RUN=1 make publish-origin-pkgs`
 previews the asset list without API requests or a token; an existing bundle is
 still verified. The full `make release` workflow now includes this publication.
 
