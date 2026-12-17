@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.9
+
 - Keep keyboard focus in the assistant profile editor when switching profiles instead of letting focus removal scroll the settings dialog to the bottom.
 
 - Draw preferences switches with a continuous rounded border and show the profile settings path without text selection or keyboard focus.
