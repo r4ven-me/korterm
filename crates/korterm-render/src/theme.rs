@@ -2,6 +2,8 @@
 
 use alacritty_terminal::vte::ansi::Rgb;
 
+use crate::palette::contrast_ratio;
+
 /// A complete color scheme. Converted into a [`crate::Palette`] for rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Theme {
@@ -58,6 +60,10 @@ const DRACULA_DARK_NAME: &str = "Dracula Dark";
 /// Nord's background and foreground, the two ends of the ramp the interface colours sit on.
 const NORD_BACKGROUND: Rgb = rgb(0x2e3440);
 const NORD_FOREGROUND: Rgb = rgb(0xd8dee9);
+/// The least contrast a mapped neutral keeps against the background. Nord's own surfaces sit
+/// between about 1.1 and 2.0 contrast on Kornord Dark, so this lifts only colours that a theme
+/// would make almost indistinguishable from the background.
+const SURFACE_CONTRAST: f32 = 1.2;
 
 const fn rgb(hex: u32) -> Rgb {
     Rgb {
@@ -119,7 +125,7 @@ impl Theme {
             ansi: [
                 rgb(0xd8dee9),
                 rgb(0x9e4049),
-                rgb(0x4e6639),
+                rgb(0x2f6b3f),
                 rgb(0x7b5915),
                 rgb(0x446184),
                 rgb(0x7b5273),
@@ -127,7 +133,7 @@ impl Theme {
                 rgb(0x4c566a),
                 rgb(0x5b6780),
                 rgb(0xac4650),
-                rgb(0x546e3e),
+                rgb(0x367044),
                 rgb(0x866117),
                 rgb(0x4a6990),
                 rgb(0x86597d),
@@ -296,10 +302,17 @@ impl Theme {
     /// The interface colours were drawn for Nord (a dark surface a little lighter than the
     /// background, text near the foreground, and so on). Each channel of such a colour sits at some
     /// point between Nord's background and foreground; this returns the colour at the same points
-    /// between this theme's. For Kornord Dark the result is the colour itself. A colour outside
-    /// the ramp (brighter than Nord's foreground) goes outside this theme's ramp by the same
-    /// fraction, and the channel is limited to 0..=255.
+    /// between this theme's. Nord's background and foreground map to this theme's background and
+    /// foreground. For Kornord Dark the result is the colour itself. A colour outside the ramp
+    /// (brighter than Nord's foreground) goes outside this theme's ramp by the same fraction, and
+    /// the channel is limited to 0..=255.
+    ///
+    /// A mapped colour other than the background that would sit too close to it is moved towards
+    /// the foreground; see [`Self::separate_from_background`].
     pub fn from_nord_neutral(&self, nord: Rgb) -> Rgb {
+        if nord == NORD_BACKGROUND {
+            return self.background;
+        }
         let bg = NORD_BACKGROUND;
         let fg = NORD_FOREGROUND;
         let channel = |c: u8, nbg: u8, nfg: u8, bg: u8, fg: u8| -> u8 {
@@ -307,11 +320,40 @@ impl Theme {
             let v = f64::from(bg) + t * (f64::from(fg) - f64::from(bg));
             v.round().clamp(0.0, 255.0) as u8
         };
-        Rgb {
+        let mapped = Rgb {
             r: channel(nord.r, bg.r, fg.r, self.background.r, self.foreground.r),
             g: channel(nord.g, bg.g, fg.g, self.background.g, self.foreground.g),
             b: channel(nord.b, bg.b, fg.b, self.background.b, self.foreground.b),
+        };
+        self.separate_from_background(mapped)
+    }
+
+    /// Keeps a mapped colour visibly apart from the background. On a theme whose foreground and
+    /// background are close in lightness the linear ramp can leave a panel almost invisible, so
+    /// this moves it towards the foreground until it reaches [`SURFACE_CONTRAST`]. A colour that
+    /// already has that contrast is returned unchanged. Nord's own ramp (Kornord Dark) is never
+    /// adjusted, because its surfaces are meant to be low-contrast; if even the foreground does
+    /// not reach the target, the mapped colour is returned as it is.
+    fn separate_from_background(&self, mapped: Rgb) -> Rgb {
+        let nord_ramp = self.background == NORD_BACKGROUND && self.foreground == NORD_FOREGROUND;
+        if nord_ramp || contrast_ratio(mapped, self.background) >= SURFACE_CONTRAST {
+            return mapped;
         }
+        let towards = |from: u8, to: u8, t: f64| -> u8 {
+            (f64::from(from) + t * (f64::from(to) - f64::from(from))).round() as u8
+        };
+        for step in 1..=50 {
+            let t = f64::from(step) * 0.02;
+            let candidate = Rgb {
+                r: towards(mapped.r, self.foreground.r, t),
+                g: towards(mapped.g, self.foreground.g, t),
+                b: towards(mapped.b, self.foreground.b, t),
+            };
+            if contrast_ratio(candidate, self.background) >= SURFACE_CONTRAST {
+                return candidate;
+            }
+        }
+        mapped
     }
 
     /// The theme called `name`, by the rule of [`theme_name_index`].
@@ -405,7 +447,8 @@ mod tests {
     fn nord_neutrals_are_unchanged_on_kornord_dark() {
         let theme = Theme::kornord_dark();
         for hex in [
-            0x3b4252, 0x434c5e, 0x4c566a, 0x556076, 0x6b7385, 0xd8dee9, 0xeceff4,
+            0x2e3440, 0x343b49, 0x3b4252, 0x434c5e, 0x4c566a, 0x556076, 0x6b7385, 0xd8dee9,
+            0xeceff4,
         ] {
             assert_eq!(theme.from_nord_neutral(rgb(hex)), rgb(hex), "{hex:06x}");
         }
@@ -420,6 +463,33 @@ mod tests {
         assert_eq!(light.from_nord_neutral(rgb(0xd8dee9)), rgb(0x3b4252));
         let surface = light.from_nord_neutral(rgb(0x3b4252));
         assert!(surface.r > 0xd0 && surface.r < 0xe5);
+    }
+
+    #[test]
+    fn nord_background_maps_to_each_theme_background() {
+        for theme in Theme::builtin() {
+            assert_eq!(
+                theme.from_nord_neutral(NORD_BACKGROUND),
+                theme.background,
+                "{}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn light_theme_surfaces_stay_visible_against_the_background() {
+        for theme in light_themes() {
+            for hex in [0x343b49, 0x3b4252, 0x434c5e] {
+                let surface = theme.from_nord_neutral(rgb(hex));
+                let ratio = contrast_ratio(surface, theme.background);
+                assert!(
+                    ratio >= SURFACE_CONTRAST,
+                    "{} {hex:06x}: contrast {ratio:.2}",
+                    theme.name
+                );
+            }
+        }
     }
 
     fn luminance(c: Rgb) -> f64 {

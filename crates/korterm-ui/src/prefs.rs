@@ -1213,6 +1213,13 @@ pub(crate) fn row(grid: &gtk4::Grid, line: i32, label: &str, field: &impl IsA<gt
     caption.set_xalign(0.0);
     caption.set_wrap(true);
     caption.set_hexpand(true);
+    if field.as_ref().is::<gtk4::Switch>() {
+        field
+            .as_ref()
+            .update_relation(&[gtk4::accessible::Relation::LabelledBy(&[
+                caption.upcast_ref()
+            ])]);
+    }
     grid.attach(&caption, 0, line, 1, 1);
     grid.attach(field, 1, line, 1, 1);
 }
@@ -1690,15 +1697,12 @@ fn profiles_page(
     copy_switch.set_active(true);
     copy_switch.set_halign(gtk4::Align::Start);
     copy_switch.set_valign(gtk4::Align::Center);
-    row(
-        &create_grid,
-        1,
-        text(
-            "Copy settings from current profile",
-            "Скопировать настройки из текущего профиля",
-        ),
-        &copy_switch,
+    let copy_label = text(
+        "Copy settings from current profile",
+        "Скопировать настройки из текущего профиля",
     );
+    copy_switch.update_property(&[gtk4::accessible::Property::Label(copy_label)]);
+    row(&create_grid, 1, copy_label, &copy_switch);
 
     let create_error = gtk4::Label::new(None);
     create_error.add_css_class("error");
@@ -2826,8 +2830,11 @@ mod tests {
         );
 
         notebook.set_current_page(Some(1));
-        pump(150);
         let short_adj = shortcuts_scroll.vadjustment();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while short_adj.upper() <= sys_adj.upper() + 100.0 && std::time::Instant::now() < until {
+            pump(10);
+        }
         assert!(
             short_adj.upper() > sys_adj.upper() + 100.0,
             "Shortcuts page ({}) should be much taller than System page ({})",

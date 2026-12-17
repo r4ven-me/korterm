@@ -1740,6 +1740,15 @@ mod tests {
         let edit_error = edit_error.expect("edit error label");
         let cancel_btn = cancel_btn.expect("cancel button");
         let run_btn = run_btn.expect("run button");
+        let code_scroll = code_view
+            .ancestor(gtk4::ScrolledWindow::static_type())
+            .and_downcast::<gtk4::ScrolledWindow>()
+            .expect("code scroll");
+        let until = Instant::now() + Duration::from_secs(5);
+        while code_scroll.height() < 68 && Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
 
         assert!(card.is_visible());
         let buf = code_view.buffer();

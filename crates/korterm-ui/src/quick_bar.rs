@@ -3990,7 +3990,28 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
         };
-        pump(100);
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+            let context = glib::MainContext::default();
+            let timeout = Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if ready() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out after {timeout:?} waiting for {what}"
+                );
+                if context.pending() {
+                    context.iteration(false);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        wait_until("command button mapped", || {
+            button.is_mapped() && window.surface().is_some()
+        });
         if let Some((x, y, _)) = window.surface().and_then(|surface| {
             surface.device_position(&surface.display().default_seat()?.pointer()?)
         }) {
@@ -4018,7 +4039,11 @@ mod tests {
             .next_back()
             .unwrap();
         motion.emit_by_name::<()>("enter", &[&0.0f64, &0.0f64]);
-        pump(650);
+        wait_until("hover preview popup", || {
+            button
+                .last_child()
+                .is_some_and(|child| child.is::<gtk4::Popover>() && child.is_mapped())
+        });
         let popup = button
             .last_child()
             .unwrap()

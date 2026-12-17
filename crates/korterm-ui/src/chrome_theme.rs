@@ -53,6 +53,8 @@ const AI_AGENT_TOGGLE_TEXT_TOKEN: &str = "#fbfced";
 const AI_AGENT_TOGGLE_HOVER_TEXT_TOKEN: &str = "#fbfcec";
 const AI_RUN_ACCENT_TOKEN: &str = "#fbfceb";
 const AI_RUN_TEXT_TOKEN: &str = "#fbfcea";
+const HEADER_HOVER_TEXT_TOKEN: &str = "#fbfce9";
+const HEADER_CHECKED_TEXT_TOKEN: &str = "#fbfce8";
 
 struct Registered {
     css: &'static str,
@@ -312,6 +314,16 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
             let hover_bg = blend_rgb(accent, card_bg, 0.34);
             return contrast_color(theme.foreground, &[idle_bg, hover_bg], 4.5);
         }
+        HEADER_HOVER_TEXT_TOKEN => {
+            let base = theme.from_nord_neutral(parse_rgb("#2e3440"));
+            return contrast_color(base, &[theme.ansi[4]], 4.5);
+        }
+        HEADER_CHECKED_TEXT_TOKEN => {
+            let header_bg = theme.from_nord_neutral(parse_rgb("#2b313c"));
+            let checked_bg = blend_rgb(theme.ansi[4], header_bg, 0.85);
+            let base = theme.from_nord_neutral(parse_rgb("#2e3440"));
+            return contrast_color(base, &[checked_bg], 4.5);
+        }
         _ => {}
     }
     if let Some((_, slot)) = NORD_ACCENTS.iter().find(|(nord, _)| *nord == hex) {
@@ -402,12 +414,15 @@ pub fn register(css: &'static str) {
 pub fn set_theme(terminal: &Theme, mode: InterfaceColors) {
     watch_gtk_theme();
     let effective = effective_theme(terminal, mode);
-    STATE.with(|state| {
+    let changed = STATE.with(|state| {
         let mut state = state.borrow_mut();
         state.terminal = terminal.clone();
         state.mode = mode;
-        apply(&mut state, effective);
+        apply(&mut state, effective)
     });
+    if changed {
+        crate::ai_markdown::refresh_theme();
+    }
     mark_all_windows();
 }
 
@@ -418,7 +433,10 @@ fn refresh() {
         (state.terminal.clone(), state.mode)
     });
     let effective = effective_theme(&terminal, mode);
-    STATE.with(|state| apply(&mut state.borrow_mut(), effective));
+    let changed = STATE.with(|state| apply(&mut state.borrow_mut(), effective));
+    if changed {
+        crate::ai_markdown::refresh_theme();
+    }
 }
 
 /// The class of a window whose own parts take the terminal theme's colours.
@@ -439,14 +457,15 @@ fn mark_all_windows() {
     }
 }
 
-fn apply(state: &mut State, effective: Theme) {
+/// Makes `effective` the colours of the modules. Returns whether they changed. The caller
+/// refreshes the code blocks after the state is released, because they read the active theme.
+fn apply(state: &mut State, effective: Theme) -> bool {
     if state.effective == effective {
-        return;
+        return false;
     }
     state.effective = effective;
-    glib::idle_add_local_once(crate::ai_markdown::refresh_theme);
     let Some(display) = gdk::Display::default() else {
-        return;
+        return true;
     };
     for module in &mut state.modules {
         // Do not reload a provider that GTK may currently be using to snapshot a widget. GTK
@@ -462,6 +481,7 @@ fn apply(state: &mut State, effective: Theme) {
         gtk4::style_context_remove_provider_for_display(&display, &module.provider);
         module.provider = replacement;
     }
+    true
 }
 
 /// Follows the GTK theme: a new theme, or a switch between its light and dark variant.
@@ -729,6 +749,22 @@ mod tests {
                 "{} AI agent toggle hover text: {:.2}",
                 theme.name,
                 korterm_render::contrast_ratio(agent_toggle_hover_fg, theme.ansi[10])
+            );
+            let header_hover_text = replacement(&HEADER_HOVER_TEXT_TOKEN[1..], 0, &theme);
+            let header_checked_text = replacement(&HEADER_CHECKED_TEXT_TOKEN[1..], 0, &theme);
+            let header_bg = theme.from_nord_neutral(parse_rgb("#2b313c"));
+            let checked_bg = blend_rgb(theme.ansi[4], header_bg, 0.85);
+            assert!(
+                korterm_render::contrast_ratio(header_hover_text, theme.ansi[4]) >= 4.5,
+                "{} header hover text: {:.2}",
+                theme.name,
+                korterm_render::contrast_ratio(header_hover_text, theme.ansi[4])
+            );
+            assert!(
+                korterm_render::contrast_ratio(header_checked_text, checked_bg) >= 4.5,
+                "{} header checked text: {:.2}",
+                theme.name,
+                korterm_render::contrast_ratio(header_checked_text, checked_bg)
             );
         }
     }

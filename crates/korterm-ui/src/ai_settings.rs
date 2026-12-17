@@ -1285,7 +1285,9 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
             save();
         });
     }
-    row(&web, 0, text("Enabled", "Включено"), &web_enabled);
+    let web_label = text("Enabled", "Включено");
+    web_enabled.update_property(&[gtk4::accessible::Property::Label(web_label)]);
+    row(&web, 0, web_label, &web_enabled);
 
     let source = gtk4::DropDown::from_strings(&[
         text("Search API (your own)", "Поисковый API (свой)"),
@@ -1589,15 +1591,12 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
             save();
         });
     }
-    row(
-        &web,
-        9,
-        text(
-            "Read public pages (web_fetch)",
-            "Читать публичные страницы (web_fetch)",
-        ),
-        &fetch_enabled,
+    let fetch_label = text(
+        "Read public pages (web_fetch)",
+        "Читать публичные страницы (web_fetch)",
     );
+    fetch_enabled.update_property(&[gtk4::accessible::Property::Label(fetch_label)]);
+    row(&web, 9, fetch_label, &fetch_enabled);
     let fetch_hint = gtk4::Label::new(Some(text(
         "Separate permission, off by default. Reads HTML/text without JavaScript or cookies. Domain filters also apply to pages. Attachments disable both search and page reading. With SSH, DNS runs on the SSH host (requires getent); failures never use a direct connection.",
         "Отдельное разрешение, по умолчанию выключено. Читает HTML/текст без JavaScript и cookies. Фильтры доменов действуют и для страниц. Вложения отключают поиск и чтение страниц. При SSH DNS выполняется на SSH-хосте (нужен getent); прямого подключения при ошибке нет.",
@@ -2313,10 +2312,46 @@ mod tests {
                     .downcast::<gtk4::Grid>()
                     .unwrap();
                 assert!(grid.child_at(1, 5).is_some(), "chat input row");
-                // The failure hint and SSH hook rows were removed.
+                // The failure hint row was removed; the two command action rows are 6 and 7.
                 assert!(grid.child_at(1, 4).is_none());
-                assert!(grid.child_at(1, 6).is_none());
                 assert!(grid.child_at(1, 3).is_none(), "Run setting removed");
+                let insert = grid
+                    .child_at(1, 6)
+                    .and_then(|w| w.downcast::<gtk4::CheckButton>().ok())
+                    .expect("command actions insert row");
+                let run = grid
+                    .child_at(1, 7)
+                    .and_then(|w| w.downcast::<gtk4::CheckButton>().ok())
+                    .expect("command actions run row");
+                assert_eq!(
+                    insert.label().as_deref(),
+                    Some(text(
+                        "Enable Insert in assistant command cards",
+                        "Включить Insert в блоках команд ассистента"
+                    ))
+                );
+                assert_eq!(
+                    run.label().as_deref(),
+                    Some(text(
+                        "Enable Run in assistant command cards",
+                        "Включить Run в блоках команд ассистента"
+                    ))
+                );
+                let (initial_insert, initial_run) = {
+                    let current = profiles.borrow();
+                    (current.allow_command_insert, current.allow_command_run)
+                };
+                assert_eq!(insert.is_active(), initial_insert);
+                assert_eq!(run.is_active(), initial_run);
+                insert.set_active(!initial_insert);
+                assert_eq!(profiles.borrow().allow_command_insert, !initial_insert);
+                assert_eq!(profiles.borrow().allow_command_run, initial_run);
+                run.set_active(!initial_run);
+                assert_eq!(profiles.borrow().allow_command_run, !initial_run);
+                insert.set_active(initial_insert);
+                run.set_active(initial_run);
+                assert_eq!(profiles.borrow().allow_command_insert, initial_insert);
+                assert_eq!(profiles.borrow().allow_command_run, initial_run);
             }
             if let Ok(directory) = std::env::var("KORTERM_SETTINGS_SCREENSHOTS") {
                 assert!(std::process::Command::new("scrot")

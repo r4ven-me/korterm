@@ -66,7 +66,7 @@ window.korterm-own-colors headerbar.korterm-main-header {
 }
 window.korterm-own-colors headerbar.korterm-main-header label,
 window.korterm-own-colors headerbar.korterm-main-header .title {
-    color: #d8dee9;
+    color: inherit;
 }
 /* Match the current GTK header buttons: flat at rest, accented on hover and press. */
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton) {
@@ -88,13 +88,13 @@ window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton)
 }
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):hover {
     background-color: #81a1c1;
-    color: #eceff4;
+    color: #fbfce9;
     border-color: transparent;
 }
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):active,
 window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):checked {
     background-color: alpha(#81a1c1, 0.85);
-    color: #eceff4;
+    color: #fbfce8;
 }
 /* GTK themes may replace these icons with assets or paint both the title button and its image.
    In the built-in look, keep one circular hover surface and expose the normal symbolic icon. */
@@ -3422,6 +3422,15 @@ impl Chrome {
 mod tests {
     use super::*;
 
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready() && std::time::Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ready(), "{what}");
+    }
+
     #[test]
     #[ignore = "GTK only on the test VM; one process per test"]
     fn gtk_header_groups_controls_and_places_new_window_next_to_menu() {
@@ -3661,12 +3670,26 @@ mod tests {
             .unwrap();
         button.set_tooltip_text(Some("Current"));
         motion.emit_by_name::<()>("enter", &[&0.0f64, &0.0f64]);
-        pump(650);
-        let popup = button
-            .last_child()
-            .unwrap()
-            .downcast::<gtk4::Popover>()
-            .unwrap();
+        let wait_for_preview = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if let Some(popup) = button
+                    .last_child()
+                    .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
+                {
+                    if popup.is_mapped() {
+                        return popup;
+                    }
+                }
+                assert!(
+                    std::time::Instant::now() < until,
+                    "hover preview must create and map its popover"
+                );
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let popup = wait_for_preview();
         assert!(popup.is_mapped());
         assert_eq!(
             popup
@@ -3684,15 +3707,11 @@ mod tests {
         click.emit_by_name::<()>("pressed", &[&1i32, &0.0f64, &0.0f64]);
         assert!(!is_active_for(button.upcast_ref()));
         assert!(popup.parent().is_some());
-        pump(50);
-        assert!(popup.parent().is_none());
+        wait_until("click must detach the hover preview", || {
+            popup.parent().is_none()
+        });
         motion.emit_by_name::<()>("motion", &[&1.0f64, &1.0f64]);
-        pump(650);
-        let popup = button
-            .last_child()
-            .unwrap()
-            .downcast::<gtk4::Popover>()
-            .unwrap();
+        let popup = wait_for_preview();
         assert!(popup.is_mapped());
         // Closing a popup can synchronously trigger another leave on its target.
         let motion_weak = motion.downgrade();
@@ -3703,8 +3722,9 @@ mod tests {
         });
         button.set_visible(false);
         assert!(!is_active_for(button.upcast_ref()));
-        pump(250);
-        assert!(popup.parent().is_none());
+        wait_until("hiding must detach the hover preview", || {
+            popup.parent().is_none()
+        });
         button.set_visible(true);
         pump(50);
         motion.emit_by_name::<()>("enter", &[&0.0f64, &0.0f64]);
@@ -3789,8 +3809,9 @@ mod tests {
         assert!(first_popup.is_mapped());
         // Leaving the first target hides its preview, as when the pointer moves to another target.
         motion_of(&first).emit_by_name::<()>("leave", &[]);
-        pump(650);
-        assert!(first_popup.parent().is_none());
+        wait_until("leaving must detach the hover preview", || {
+            first_popup.parent().is_none()
+        });
         // Entering another tooltip target starts its preview, so only one can exist.
         show_hover_preview(
             second.upcast_ref(),
@@ -3822,8 +3843,9 @@ mod tests {
         row.remove(&second);
         drop(second);
         assert!(second_popup.parent().is_some());
-        pump(50);
-        assert!(second_popup.parent().is_none());
+        wait_until("outside motion must detach the hover preview", || {
+            second_popup.parent().is_none()
+        });
         window.close();
     }
 
@@ -4013,17 +4035,48 @@ mod tests {
         assert!(!top.has_css_class("lower-row"));
         assert!(lower.has_css_class("lower-row"));
         assert!(!lower.has_css_class("main-row"));
+        let empty_point = |row: &gtk4::Box| -> (f64, f64) {
+            let until = Instant::now() + Duration::from_secs(5);
+            while row.height() == 0 && Instant::now() < until {
+                pump(Duration::from_millis(10));
+            }
+            let width = f64::from(row.width());
+            let height = f64::from(row.height());
+            assert!(width > 0.0 && height > 0.0, "row must be allocated");
+            // Sample strictly inside the row, away from its buttons, as the click handler does.
+            (0..21)
+                .flat_map(|i| (0..21).map(move |j| (i, j)))
+                .map(|(i, j)| {
+                    (
+                        width * (f64::from(i) + 0.5) / 21.0,
+                        height * (f64::from(j) + 0.5) / 21.0,
+                    )
+                })
+                .find(|&(x, y)| {
+                    row.pick(x, y, gtk4::PickFlags::DEFAULT)
+                        .is_some_and(|widget| {
+                            !widget.is::<gtk4::Button>()
+                                && widget.ancestor(gtk4::Button::static_type()).is_none()
+                        })
+                })
+                .expect("row has empty space outside its buttons")
+        };
+        let double_click = |row: &gtk4::Box, x: f64, y: f64| {
+            let controllers = row.observe_controllers();
+            let click = (0..controllers.n_items())
+                .find_map(|n| controllers.item(n)?.downcast::<gtk4::GestureClick>().ok())
+                .unwrap();
+            click.emit_by_name::<()>("pressed", &[&2_i32, &x, &y]);
+        };
         for row in [&top, &lower] {
             row.last_child()
                 .unwrap()
                 .downcast::<gtk4::Button>()
                 .unwrap()
                 .emit_clicked();
-            let controllers = row.observe_controllers();
-            let click = (0..controllers.n_items())
-                .find_map(|n| controllers.item(n)?.downcast::<gtk4::GestureClick>().ok())
-                .unwrap();
-            click.emit_by_name::<()>("pressed", &[&2_i32, &0.0_f64, &0.0_f64]);
+            // The setting is off: a double click on empty space must not open a tab.
+            let (x, y) = empty_point(row);
+            double_click(row, x, y);
         }
         assert_eq!(*created.borrow(), vec![(0, None), (0, Some(7))]);
         // Changing the setting alone must update the existing rows.
@@ -4031,12 +4084,17 @@ mod tests {
         enabled.double_click_empty_new_tab = true;
         chrome.set_rows(rows(), enabled);
         pump(Duration::from_millis(100));
-        for widgets in chrome.rows.borrow().iter() {
-            let controllers = widgets.widget.observe_controllers();
-            let click = (0..controllers.n_items())
-                .find_map(|n| controllers.item(n)?.downcast::<gtk4::GestureClick>().ok())
-                .unwrap();
-            click.emit_by_name::<()>("pressed", &[&2_i32, &0.0_f64, &0.0_f64]);
+        {
+            let rows_now: Vec<gtk4::Box> = chrome
+                .rows
+                .borrow()
+                .iter()
+                .map(|widgets| widgets.widget.clone())
+                .collect();
+            for row in &rows_now {
+                let (x, y) = empty_point(row);
+                double_click(row, x, y);
+            }
         }
         assert_eq!(
             *created.borrow(),
@@ -4489,8 +4547,6 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display; run under Xvfb"]
     fn gtk_drag_label_uses_terminal_overlay_coordinates() {
-        use std::time::{Duration, Instant};
-
         gtk4::init().expect("GTK must initialize under Xvfb");
         let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         row.set_hexpand(true);
@@ -4514,17 +4570,19 @@ mod tests {
         window.set_child(Some(&body));
         window.present();
 
-        let context = glib::MainContext::default();
-        let until = Instant::now() + Duration::from_millis(100);
-        while Instant::now() < until {
-            while context.pending() {
-                context.iteration(false);
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-
         let start = (40.0, 10.0);
         let offset = (25.0, 0.0);
+        wait_until("the fixture must include the sidebar offset", || {
+            let Some(root_point) = pointer_in_window(&row, start, offset.0, offset.1) else {
+                return false;
+            };
+            let Some(overlay_point) = pointer_in_widget(&row, &overlay, start, offset.0, offset.1)
+            else {
+                return false;
+            };
+            root_point.0 - overlay_point.0 >= 170.0
+        });
+
         let root_point = pointer_in_window(&row, start, offset.0, offset.1).unwrap();
         let overlay_point = pointer_in_widget(&row, &overlay, start, offset.0, offset.1).unwrap();
         assert!(
@@ -5054,5 +5112,95 @@ mod tests {
                 "light theme active panel toggle must recolor: {open}"
             );
         }
+    }
+
+    #[test]
+    fn header_button_accent_text_is_readable_and_labels_inherit_colour() {
+        use alacritty_terminal::vte::ansi::Rgb;
+
+        let block = |css: &str, marker: &str| -> String {
+            let start = css.find(marker).expect("selector in CSS");
+            let open = css[start..].find('{').expect("opening brace") + start;
+            let end = css[open..].find('}').expect("closing brace") + open;
+            css[open..end].to_string()
+        };
+        let color = |rule: &str| -> Rgb {
+            let line = rule
+                .lines()
+                .find(|line| line.trim_start().starts_with("color:"))
+                .expect("colour property");
+            let hex = line
+                .trim()
+                .strip_prefix("color: #")
+                .expect("hex colour")
+                .split(';')
+                .next()
+                .expect("hex value");
+            let value = u32::from_str_radix(hex, 16).expect("valid hex");
+            Rgb {
+                r: (value >> 16) as u8,
+                g: (value >> 8) as u8,
+                b: value as u8,
+            }
+        };
+
+        let labels = block(
+            STYLE,
+            "window.korterm-own-colors headerbar.korterm-main-header label,",
+        );
+        assert!(labels.contains("color: inherit;"));
+        let hover = block(
+            STYLE,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):hover {",
+        );
+        let checked = block(
+            STYLE,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):active,",
+        );
+        assert!(hover.contains("background-color: #81a1c1;"));
+        assert!(hover.contains("color: #fbfce9;"));
+        assert!(checked.contains("background-color: alpha(#81a1c1, 0.85);"));
+        assert!(checked.contains("color: #fbfce8;"));
+
+        let theme = korterm_render::Theme::solarized_dark();
+        let recolored = crate::chrome_theme::recolor(STYLE, &theme);
+        let hover = block(
+            &recolored,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):hover {",
+        );
+        let checked = block(
+            &recolored,
+            "window.korterm-own-colors headerbar.korterm-main-header button:not(.titlebutton):active,",
+        );
+        let hover_fg = color(&hover);
+        let checked_fg = color(&checked);
+        let header_bg = theme.from_nord_neutral(Rgb {
+            r: 0x2b,
+            g: 0x31,
+            b: 0x3c,
+        });
+        let blend = |fg: Rgb, bg: Rgb, alpha: f32| -> Rgb {
+            let mix = |a: u8, b: u8| -> u8 {
+                (f32::from(a) * alpha + f32::from(b) * (1.0 - alpha))
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Rgb {
+                r: mix(fg.r, bg.r),
+                g: mix(fg.g, bg.g),
+                b: mix(fg.b, bg.b),
+            }
+        };
+        let checked_bg = blend(theme.ansi[4], header_bg, 0.85);
+        assert!(
+            korterm_render::contrast_ratio(hover_fg, theme.ansi[4]) >= 4.5,
+            "Solarized Dark hover text: {:.2}",
+            korterm_render::contrast_ratio(hover_fg, theme.ansi[4])
+        );
+        assert!(
+            korterm_render::contrast_ratio(checked_fg, checked_bg) >= 4.5,
+            "Solarized Dark checked text: {:.2}",
+            korterm_render::contrast_ratio(checked_fg, checked_bg)
+        );
     }
 }

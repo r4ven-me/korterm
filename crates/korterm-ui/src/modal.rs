@@ -316,6 +316,10 @@ window.korterm-modal-window.korterm-own-colors expander > title {
     outline: none;
     color: #fbfdf5;
 }
+window.korterm-modal-window checkbutton {
+    min-width: 26px;
+    min-height: 28px;
+}
 window.korterm-modal-window.korterm-own-colors checkbutton check,
 window.korterm-modal-window.korterm-own-colors checkbutton radio {
     background-image: none;
@@ -412,24 +416,30 @@ window.korterm-modal-window.korterm-own-colors button.flat:hover {
     color: #fdfdfd;
 }
 window.korterm-modal-window.korterm-own-colors switch {
-    background-image: none;
-    background-color: #2e3440;
-    border: 1px solid #5b6780;
+    background-image: linear-gradient(#2e3440, #2e3440);
+    background-color: #5b6780;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size: 44px 20px;
+    background-clip: content-box;
+    background-origin: content-box;
+    border: 1px solid transparent;
     border-image: none;
     border-radius: 9999px;
     box-shadow: none;
     outline: none;
     padding: 2px;
-    min-width: 40px;
-    min-height: 20px;
+    /* The 52 x 28 px widget is the click target; the content box draws a 46 x 22 px pill. */
+    min-width: 46px;
+    min-height: 22px;
 }
 window.korterm-modal-window.korterm-own-colors switch:hover {
-    border-color: #81a1c1;
+    background-color: #81a1c1;
 }
 window.korterm-modal-window.korterm-own-colors switch:checked {
     background-image: none;
     background-color: #88c0d0;
-    border-color: #88c0d0;
+    border-color: transparent;
     box-shadow: none;
 }
 window.korterm-modal-window.korterm-own-colors switch > slider {
@@ -440,7 +450,7 @@ window.korterm-modal-window.korterm-own-colors switch > slider {
     box-shadow: none;
     min-width: 16px;
     min-height: 16px;
-    margin: 0;
+    margin: 3px;
 }
 window.korterm-modal-window.korterm-own-colors switch:checked > slider {
     background-color: #fbfdf7;
@@ -1551,6 +1561,36 @@ mod tests {
         );
         assert!(command_body_non_empty("ls\n"));
         assert!(STYLE.contains("window.korterm-modal-window button.suggested-action:disabled"));
+    }
+
+    #[test]
+    fn preference_switch_style_keeps_hit_target_and_shortens_the_pill() {
+        let block = |selector: &str| -> &str {
+            let start = STYLE.find(selector).expect("selector in CSS");
+            let open = STYLE[start..].find('{').expect("opening brace") + start;
+            let end = STYLE[open..].find('}').expect("closing brace") + open;
+            &STYLE[open..end]
+        };
+        let track = block("window.korterm-modal-window.korterm-own-colors switch {");
+        assert!(track.contains("min-width: 46px;"));
+        assert!(track.contains("min-height: 22px;"));
+        assert!(track.contains("padding: 2px;"));
+        assert!(track.contains("border: 1px solid transparent;"));
+        assert!(track.contains("background-size: 44px 20px;"));
+        assert!(track.contains("background-clip: content-box;"));
+        let slider = block("window.korterm-modal-window.korterm-own-colors switch > slider {");
+        assert!(slider.contains("min-width: 16px;"));
+        assert!(slider.contains("min-height: 16px;"));
+        assert!(slider.contains("margin: 3px;"));
+        // The widget keeps a 52 x 28 px target while the content box draws a 46 x 22 px pill.
+        let target_width = 46.0 + 2.0 * 2.0 + 2.0 * 1.0;
+        let target_height = 22.0 + 2.0 * 2.0 + 2.0 * 1.0;
+        assert!(target_width >= 28.0 && target_height >= 28.0);
+        assert_eq!(target_width, 52.0);
+        assert_eq!(target_height, 28.0);
+        // The 3 px slider margin keeps the knob 3 px inside each edge of the pill.
+        assert_eq!(46.0 - 2.0 * 3.0, 40.0);
+        assert_eq!(22.0 - 2.0 * 3.0, 16.0);
     }
 
     #[test]

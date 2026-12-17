@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Preserve theme backgrounds and Nord colours while improving low-contrast panel surfaces and Kornord Light greens; refresh highlighted code when the interface theme changes.
+- Keep pill switches in preferences, add accessible names to settings and plugin toggles, and give modal checkboxes a minimum 26 × 28 px target.
+- Stabilize GTK layout and tab-action regression tests without removing their behavioural assertions.
+- Make checked and hovered headerbar buttons, including the Home session button, readable on accents such as Solarized Dark, and draw preference switches slightly shorter without shrinking their click target.
+
 ## 0.9.7
 
 - Indent SSH cards inside groups by an additional 10 px to make nesting clearer, retaining their right alignment.

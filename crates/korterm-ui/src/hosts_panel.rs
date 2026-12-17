@@ -3457,8 +3457,9 @@ mod tests {
         assert_eq!(inner.state.borrow().selected.as_deref(), Some("host-57"));
         assert!(inner.selection_scroll_tick.borrow().is_some());
         let context = glib::MainContext::default();
-        let deadline = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < deadline {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while inner.selection_scroll_tick.borrow().is_some() && std::time::Instant::now() < deadline
+        {
             while context.pending() {
                 context.iteration(false);
             }

@@ -6310,8 +6310,6 @@ mod tests {
             .has_css_class("ai-empty-state"));
         let toolbar = panel.widget.last_child().unwrap();
         assert!(toolbar.has_css_class("ai-toolbar"));
-        let window = gtk4::Window::new();
-        window.set_child(Some(&panel.widget));
         panel.widget.set_visible(true);
         for (width, generating) in [(320, true), (320, false), (360, true), (360, false)] {
             // While a reply streams, Stop replaces Send, as in the real panel.
@@ -6319,7 +6317,10 @@ mod tests {
             panel.inner.send.set_visible(!generating);
             let (minimum, _, _, _) = panel.widget.measure(gtk4::Orientation::Horizontal, -1);
             assert!(minimum <= width, "panel minimum {minimum} exceeds {width}");
+            // GTK keeps a shown window's size, so each width gets a fresh window.
+            let window = gtk4::Window::new();
             window.set_default_size(width, 600);
+            window.set_child(Some(&panel.widget));
             window.present();
             gtk_settle();
             assert!(window.width() <= width);
@@ -6342,6 +6343,13 @@ mod tests {
                 }
                 child = widget.next_sibling();
             }
+            // Detach before closing so the reused panel can attach to the next window.
+            window.set_child(None::<&gtk4::Widget>);
+            window.close();
+            assert!(
+                panel.widget.parent().is_none(),
+                "closing the window must release the reused panel"
+            );
         }
         panel.inner.set_status("x");
         assert!(panel.inner.status.is_visible());
@@ -6359,7 +6367,6 @@ mod tests {
             .unwrap()
             .has_css_class("ai-empty-state"));
         panel.inner.stop_clicked();
-        window.close();
     }
 
     #[derive(Default)]
@@ -6391,8 +6398,12 @@ mod tests {
     fn gtk_preferences_reach_provider_as_one_system_message_without_terminal_upload() {
         gtk4::init().expect("GTK display");
         let panel = AiPanel::new();
-        panel.inner.profiles.borrow_mut().response_language = profiles::ResponseLanguage::Ru;
-        panel.inner.profiles.borrow_mut().additional_instructions = "Be brief.".into();
+        {
+            let mut settings = panel.inner.profiles.borrow_mut();
+            settings.response_language = profiles::ResponseLanguage::Ru;
+            settings.additional_instructions = "Be brief.".into();
+            settings.agent = profiles::AgentSettings::default();
+        }
         let provider = Rc::new(ControlledProvider::default());
         panel
             .inner
@@ -6401,8 +6412,18 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].len(), 2);
         assert_eq!(requests[0][0].role, korterm_ai::Role::System);
-        assert!(requests[0][0].content.starts_with("Respond in Russian."));
-        assert!(requests[0][0].content.ends_with("Be brief."));
+        let mut expected = korterm_ai::context::Environment {
+            tab: "unavailable terminal".to_string(),
+            pane: 0,
+            ssh_destination: None,
+            working_directory: None,
+            ssh_profile: None,
+            jump_host: None,
+        }
+        .system_message_with_tools(None)
+        .content;
+        expected.push_str("\n\nRespond in Russian.\n\nAdditional user instructions:\nBe brief.");
+        assert_eq!(requests[0][0].content, expected);
         assert_eq!(requests[0][1], Message::user("question"));
     }
 
@@ -6426,6 +6447,9 @@ mod tests {
         gtk_settle();
         let adjustment = panel.inner.scroll.vadjustment();
         assert!(adjustment.upper() > adjustment.page_size());
+        adjustment.set_value(adjustment.upper() - adjustment.page_size());
+        gtk_settle();
+        assert!(panel.inner.follow_tail.get());
         adjustment.set_value(0.0);
         assert!(!panel.inner.follow_tail.get());
 
@@ -6434,9 +6458,13 @@ mod tests {
         panel
             .inner
             .commit_and_send(provider.clone(), "new question".into());
-        gtk_settle();
         let at_bottom =
             || (adjustment.upper() - adjustment.page_size() - adjustment.value()).abs() <= 2.0;
+        let until = Instant::now() + Duration::from_secs(5);
+        while !at_bottom() && Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(at_bottom(), "send scrolls before the provider answers");
 
         let sender = provider.senders.lock().unwrap()[0].clone();

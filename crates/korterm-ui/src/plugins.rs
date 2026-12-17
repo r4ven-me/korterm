@@ -118,6 +118,7 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
             move |on: bool| edit(&move |s: &mut Settings| set(s, on))
         });
         toggle.set_valign(gtk4::Align::Center);
+        toggle.update_property(&[gtk4::accessible::Property::Label(plugin_title)]);
 
         let gear = crate::tabler_icons::named_button("korterm-tabler-settings-symbolic");
         gear.add_css_class("flat");
