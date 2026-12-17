@@ -1289,6 +1289,7 @@ pub(crate) fn switch(on: bool, on_change: impl Fn(bool) + 'static) -> gtk4::Swit
     let switch = gtk4::Switch::new();
     switch.set_active(on);
     switch.set_halign(gtk4::Align::Start);
+    switch.set_valign(gtk4::Align::Center);
     switch.connect_active_notify(move |switch| on_change(switch.is_active()));
     switch
 }
@@ -1688,6 +1689,7 @@ fn profiles_page(
     let copy_switch = gtk4::Switch::new();
     copy_switch.set_active(true);
     copy_switch.set_halign(gtk4::Align::Start);
+    copy_switch.set_valign(gtk4::Align::Center);
     row(
         &create_grid,
         1,

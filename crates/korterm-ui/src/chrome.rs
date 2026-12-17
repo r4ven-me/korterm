@@ -39,6 +39,7 @@ headerbar.korterm-main-header button {
     min-width: 28px;
     min-height: 28px;
     padding: 0;
+    border-width: 1px;
     margin: 3px 2px;
 }
 /* GtkMenuButton has an outer `menubutton` node around its real toggle button. Keep that wrapper
@@ -154,7 +155,7 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
 }
 .session-strip {
     background-color: #343b49;
-    padding: 4px 6px;
+    padding: 3px 6px;
     /* 4px above, as the command bar has below it: the two bars float at the same distance from
        the title bar and from the window's edge. */
     margin: 4px 6px 2px 6px;
@@ -166,8 +167,16 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
 .session-strip.main-row {
     background-color: #343b49;
 }
+.session-strip.main-row.has-lower-row {
+    border-radius: 10px;
+    margin: 4px 6px 0 6px;
+    padding: 3px 6px;
+}
 .session-strip.lower-row {
     background-color: #2e3440;
+    border-radius: 0 0 10px 10px;
+    margin: 0 18px 2px 18px;
+    padding: 2px 6px 3px 6px;
     box-shadow: inset 0 1px alpha(#81a1c1, 0.55);
 }
 .session-strip .linked {
@@ -200,7 +209,7 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
 }
 /* Keep the full click target while making the tab's close glyph quieter than toolbar actions. */
 .session-strip button.tab-close image {
-    -gtk-icon-size: 18px;
+    -gtk-icon-size: 16px;
 }
 /* Fallback for any checked button in the strip: stay on the neutral elevated surface rather than
    the GTK theme's selection accent. */
@@ -310,6 +319,24 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
 .session-strip .session-tab-group > button.close-action.tab-close:active {
     background-color: #fbfdf9;
     color: #fbfdf8;
+}
+.session-strip .session-tab-group > button.session-tab {
+    min-height: 28px;
+    padding: 0 8px;
+    margin: 0;
+}
+.session-strip .session-tab-group > button.tab-close {
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0;
+    margin: 0;
+}
+.session-strip.lower-row .session-tab-group > button.session-tab {
+    padding: 0 7px;
+}
+.session-strip.lower-row .session-tab-group,
+.session-strip.lower-row .session-tab-group.tab-current:not(.tab-active) {
+    border-radius: 6px;
 }
 .session-strip .session-numbers button.session-current {
     background-image: none;
@@ -443,6 +470,10 @@ headerbar.korterm-main-header .session-numbers {
 }
 headerbar.korterm-main-header .session-numbers button {
     margin: 3px 0;
+    min-height: 28px;
+    min-width: 28px;
+    border-radius: 6px;
+    padding: 0;
 }
 window.korterm-own-colors headerbar.korterm-main-header .session-numbers button:not(.titlebutton) {
     margin: 3px 0;
@@ -454,21 +485,18 @@ window.korterm-own-colors headerbar.korterm-main-header .session-numbers button:
     min-width: 28px;
     padding: 0;
 }
-.session-numbers button.session-switch {
-    padding: 0 6px;
-}
-/* The built-in header's general button rule has higher specificity than the rule above. Restore
-   GTK's text-button padding, and make an automatically numbered session approximately square. */
+headerbar.korterm-main-header .session-numbers button.session-switch,
 window.korterm-own-colors headerbar.korterm-main-header .session-numbers button.session-switch {
-    padding: 0 6px;
+    padding: 0 8px;
 }
+headerbar.korterm-main-header .session-numbers button.session-number,
 window.korterm-own-colors headerbar.korterm-main-header .session-numbers button.session-number {
-    min-width: 40px;
-    padding: 0;
+    min-width: 28px;
+    padding: 0 4px;
 }
 .session-numbers button.session-number label {
-    font-size: 1.08em;
-    font-weight: 500;
+    font-size: 0.95em;
+    font-weight: 600;
 }
 .group-bar {
     background-color: #a3be8c;
@@ -565,19 +593,30 @@ pub struct RowPlacement {
     pub height: f64,
 }
 
-/// Space above and below the tabs of a row. Keep it equal to the padding of `.session-strip`.
-const ROW_PADDING_Y: f32 = 4.0;
-
-/// Keeps each row tall enough for larger GTK text while preserving the original default height.
-pub(crate) fn tab_row_height(_window_scale: f32) -> f32 {
-    crate::ROW_HEIGHT.max(24.0 * crate::settings::interface_scale_factor() + 10.0)
+/// Logical row sizes include CSS margins. Device scaling is applied by the caller.
+/// Buttons remain at least 28 px high even in the subordinate row.
+pub(crate) fn tab_height() -> f32 {
+    28.0_f32.max(24.0 * crate::settings::interface_scale_factor() + 2.0)
 }
 
-/// The least height of a terminal tab, in logical pixels: its row without the space above and
-/// below the tabs. A tab is taller only when its own content needs more room. The quick commands
-/// bar makes its buttons this tall, so they match the tabs.
-pub(crate) fn tab_height() -> f32 {
-    tab_row_height(0.0) - 2.0 * ROW_PADDING_Y
+pub(crate) fn tab_row_height(_window_scale: f32) -> f32 {
+    tab_height() + 14.0 // tab border (2), padding (6), margins (6)
+}
+
+pub(crate) fn lower_tab_row_height(_window_scale: f32) -> f32 {
+    tab_height() + 10.0 // tab border (2), padding (5), seam (1), bottom margin (2)
+}
+
+pub(crate) fn lower_tab_row_offset(_window_scale: f32) -> f32 {
+    tab_height() + 12.0 // tab border (2), padding (6), top margin (4)
+}
+
+pub(crate) fn tab_rows_total_height(scale: f32, has_lower: bool) -> f32 {
+    if has_lower {
+        lower_tab_row_offset(scale) + lower_tab_row_height(scale)
+    } else {
+        tab_row_height(scale)
+    }
 }
 
 /// Where a dragged tab was released.
@@ -734,6 +773,7 @@ impl Chrome {
         header.pack_start(&find);
         let sessions = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         sessions.add_css_class("session-numbers");
+        sessions.set_valign(gtk4::Align::Center);
         header.pack_start(&sessions);
 
         let menu = gtk4::MenuButton::new();
@@ -966,6 +1006,7 @@ impl Chrome {
         for (number, &id) in ids.iter().enumerate() {
             let name = names.get(number).and_then(Option::as_deref);
             let button = gtk4::ToggleButton::with_label(&session_label(number, name));
+            button.set_valign(gtk4::Align::Center);
             let is_current = id == current;
             button.set_active(is_current);
             button.add_css_class("flat");
@@ -1052,6 +1093,7 @@ impl Chrome {
                 "Новый сеанс: чистый терминал на всё окно",
             ),
         );
+        add.set_valign(gtk4::Align::Center);
         add.update_property(&[gtk4::accessible::Property::Label(label)]);
         add.connect_clicked(move |_| new());
         self.sessions.append(&add);
@@ -1133,8 +1175,10 @@ impl Chrome {
         // Rebuilding while nothing changed only makes the window flicker, so it is skipped.
         let mut signature = rows_signature(&placements);
         signature.push_str(&format!(
-            "interface-scale:{}",
-            crate::settings::interface_scale_percent()
+            "interface-scale:{}|double-click:{}|middle-click:{}",
+            crate::settings::interface_scale_percent(),
+            actions.double_click_empty_new_tab,
+            actions.middle_click_tab_close
         ));
         if *self.signature.borrow() == signature {
             // The same tabs: moving or resizing the rows is all that may be left to do.
@@ -1153,12 +1197,18 @@ impl Chrome {
         self.rows.borrow_mut().clear();
         *self.actions.borrow_mut() = Some(actions.clone());
         self.actives.borrow_mut().clear();
+        let expanded: BTreeSet<_> = placements
+            .iter()
+            .filter(|p| p.level.is_some())
+            .map(|p| (p.session, p.group))
+            .collect();
         for placement in placements {
             self.actives
                 .borrow_mut()
                 .push((placement.group, placement.active));
             let row = build_row(
                 &placement,
+                expanded.contains(&(placement.session, placement.group)),
                 &actions,
                 &self.rows,
                 &self.actions,
@@ -1396,6 +1446,7 @@ fn connect_tab_selection(
 #[allow(clippy::too_many_arguments)] // Keep the row's shared GTK state explicit.
 fn build_row(
     placement: &RowPlacement,
+    has_lower: bool,
     actions: &TabActions,
     rows: &RowList,
     slot: &ActionSlot,
@@ -1416,6 +1467,9 @@ fn build_row(
     } else {
         "main-row"
     });
+    if has_lower && placement.level.is_none() {
+        row.add_css_class("has-lower-row");
+    }
     if placement.focused {
         row.add_css_class("focused");
     }
@@ -1443,11 +1497,19 @@ fn build_row(
         }
 
         let count = placement.counts.get(visual).copied().unwrap_or(1);
-        let (text, tooltip) = tab_label(index, title, stack, count);
+        let (text, tooltip) = tab_label(visual, title, stack, count);
         let label = gtk4::ToggleButton::with_label(&text);
         if stack.is_some() {
             let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-            content.append(&gtk4::Image::from_icon_name("folder-symbolic"));
+            let icon = if visual == placement.active && has_lower {
+                "folder-open"
+            } else {
+                "folder"
+            };
+            content.append(
+                &crate::tabler_icons::role_image(icon, crate::tabler_icons::Role::Compact)
+                    .expect("bundled folder icon"),
+            );
             content.append(&gtk4::Label::new(Some(&text)));
             label.set_child(Some(&content));
         }
@@ -1507,7 +1569,10 @@ fn build_row(
             label.add_controller(click);
         }
 
-        let close_button = crate::tabler_icons::named_button("korterm-tabler-x-symbolic");
+        let close_button = crate::tabler_icons::named_role_button(
+            "korterm-tabler-x-symbolic",
+            crate::tabler_icons::Role::Compact,
+        );
         close_button.add_css_class("flat");
         close_button.add_css_class("close-action");
         close_button.add_css_class("strip-icon");
@@ -1634,7 +1699,14 @@ fn build_row(
         });
     }
     row.add_controller(focus);
-    let new_tab = crate::tabler_icons::named_button("korterm-tabler-plus-symbolic");
+    let new_tab = crate::tabler_icons::named_role_button(
+        "korterm-tabler-plus-symbolic",
+        if level.is_some() {
+            crate::tabler_icons::Role::Compact
+        } else {
+            crate::tabler_icons::Role::Toolbar
+        },
+    );
     new_tab.add_css_class("flat");
     new_tab.add_css_class("strip-icon");
     set_tooltip(
@@ -2613,6 +2685,7 @@ fn style_header_menu_button(button: &gtk4::MenuButton) {
 fn flat_button(icon: &str, tooltip: &str) -> gtk4::Button {
     let button = crate::tabler_icons::named_button(icon);
     button.add_css_class("flat");
+    button.set_valign(gtk4::Align::Center);
     set_tooltip(&button, tooltip);
     button
 }
@@ -3807,9 +3880,13 @@ mod tests {
                     accents: vec![None; 8],
                     active: 0,
                     x: 0.0,
-                    y: level_number as f64 * (f64::from(crate::ROW_HEIGHT) + 12.0),
+                    y: level_number as f64 * f64::from(lower_tab_row_offset(1.0)),
                     width: 400.0,
-                    height: tab_row_height(crate::settings::interface_scale_factor()) as f64,
+                    height: f64::from(if level_number == 0 {
+                        lower_tab_row_offset(1.0)
+                    } else {
+                        lower_tab_row_height(1.0)
+                    }),
                 })
                 .collect()
         }
@@ -3879,10 +3956,59 @@ mod tests {
 
         let top = chrome.rows.borrow()[0].widget.clone();
         let lower = chrome.rows.borrow()[1].widget.clone();
-        assert_eq!(top.height(), lower.height());
         let top_bounds = top.compute_bounds(&window).unwrap();
         let lower_bounds = lower.compute_bounds(&window).unwrap();
-        assert!(top_bounds.y() + top_bounds.height() <= lower_bounds.y());
+        // `compute_bounds` is the content box, without CSS margins.
+        assert!(
+            (lower_bounds.y() - top_bounds.y() - top_bounds.height()).abs() <= 0.5,
+            "the rows must join without a gap (the seam is the lower row's top border): \
+             {lower_bounds:?} vs {top_bounds:?}"
+        );
+        assert!(
+            (lower_bounds.y() - lower_tab_row_offset(1.0)).abs() <= 0.5,
+            "the subordinate row must start where the layout reserves it: {lower_bounds:?}"
+        );
+        assert!(
+            lower_bounds.height() <= top_bounds.height(),
+            "the subordinate row must not be taller than the main one: \
+             {lower_bounds:?} vs {top_bounds:?}"
+        );
+        assert!(
+            lower_bounds.y() + lower_bounds.height()
+                < tab_rows_total_height(1.0, true) + crate::ROW_GAP,
+            "rows exceed the space the terminal column reserves: {lower_bounds:?} vs {top_bounds:?}"
+        );
+        let lower_list = tab_list(&lower).unwrap();
+        for visual in 0..2 {
+            let tab = nth_child(&lower_list, visual).unwrap();
+            let button = tab
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::ToggleButton>()
+                .unwrap();
+            assert!(button
+                .label()
+                .unwrap()
+                .starts_with(&format!("{}: ", visual + 1)));
+            let close = tab.last_child().unwrap();
+            let bounds = close.compute_bounds(&window).unwrap();
+            assert!(bounds.width() >= 26.0 && bounds.height() >= 28.0);
+        }
+        assert!(
+            (top_bounds.x() - 6.0).abs() <= 0.5,
+            "the main row starts 6 px from the edge: {top_bounds:?}"
+        );
+        // The subordinate row is inset 12 px further than the main one on each side.
+        assert!(
+            (lower_bounds.x() - top_bounds.x() - 12.0).abs() <= 0.5
+                && ((top_bounds.x() + top_bounds.width())
+                    - (lower_bounds.x() + lower_bounds.width())
+                    - 12.0)
+                    .abs()
+                    <= 0.5,
+            "the subordinate row must be inset 12 px from the main one on both sides: \
+             {lower_bounds:?} vs {top_bounds:?}"
+        );
         assert!(top.has_css_class("main-row"));
         assert!(!top.has_css_class("lower-row"));
         assert!(lower.has_css_class("lower-row"));
@@ -3900,10 +4026,9 @@ mod tests {
             click.emit_by_name::<()>("pressed", &[&2_i32, &0.0_f64, &0.0_f64]);
         }
         assert_eq!(*created.borrow(), vec![(0, None), (0, Some(7))]);
-        // Rebuild with the setting enabled to exercise the same empty-row gestures.
+        // Changing the setting alone must update the existing rows.
         let mut enabled = actions.clone();
         enabled.double_click_empty_new_tab = true;
-        chrome.signature.borrow_mut().clear();
         chrome.set_rows(rows(), enabled);
         pump(Duration::from_millis(100));
         for widgets in chrome.rows.borrow().iter() {
@@ -3978,7 +4103,10 @@ mod tests {
             .unwrap()
             .downcast::<gtk4::Image>()
             .unwrap();
-        assert_eq!(folder.icon_name().as_deref(), Some("folder-symbolic"));
+        assert_eq!(
+            folder.icon_name().as_deref(),
+            Some("korterm-tabler-folder-open-symbolic")
+        );
         assert_eq!(
             content
                 .last_child()
@@ -3986,7 +4114,7 @@ mod tests {
                 .downcast::<gtk4::Label>()
                 .unwrap()
                 .text(),
-            "5: Long terminal name 0 (5)"
+            "1: Long terminal name 0 (5)"
         );
         assert_eq!(
             tab_title_text(&top, 0),
@@ -4444,7 +4572,8 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display; run under Xvfb"]
     fn gtk_current_session_button_cannot_be_turned_off() {
-        gtk4::init().expect("GTK must initialize under Xvfb");
+        gtk4::init().expect("GTK must initialize on the test VM");
+        crate::tabler_icons::init();
         let chrome = Chrome::new();
         let selected = Rc::new(Cell::new(None));
         let closed = Rc::new(Cell::new(None));
@@ -4482,6 +4611,36 @@ mod tests {
             .and_then(|button| button.downcast::<gtk4::Button>().ok())
             .expect("new session button");
         assert!(add.has_css_class("flat"));
+        let window = gtk4::Window::new();
+        chrome.header.add_css_class("korterm-main-header");
+        window.set_titlebar(Some(&chrome.header));
+        window.set_default_size(900, 200);
+        window.present();
+        for own_colors in [false, true] {
+            if own_colors {
+                window.add_css_class("korterm-own-colors");
+            }
+            let until = std::time::Instant::now() + Duration::from_millis(200);
+            while std::time::Instant::now() < until {
+                while glib::MainContext::default().pending() {
+                    glib::MainContext::default().iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let bounds = current.compute_bounds(&window).unwrap();
+            for peer in [add.upcast_ref::<gtk4::Widget>(), chrome.find.upcast_ref()] {
+                let other = peer.compute_bounds(&window).unwrap();
+                assert!(
+                    (bounds.height() - other.height()).abs() <= 1.0,
+                    "session={bounds:?} peer={other:?}"
+                );
+                assert!(
+                    (bounds.y() - other.y()).abs() <= 1.0,
+                    "session={bounds:?} peer={other:?}"
+                );
+            }
+        }
+        window.close();
         current.emit_clicked();
         assert!(current.is_active());
         assert_eq!(selected.get(), None);
@@ -4496,8 +4655,9 @@ mod tests {
         selected.set(None);
         let middle = other
             .observe_controllers()
-            .iter::<gtk4::GestureClick>()
+            .iter::<glib::Object>()
             .filter_map(Result::ok)
+            .filter_map(|controller| controller.downcast::<gtk4::GestureClick>().ok())
             .find(|gesture| gesture.button() == gdk::BUTTON_MIDDLE)
             .expect("session close gesture");
         assert_eq!(middle.propagation_phase(), gtk4::PropagationPhase::Capture);
@@ -4680,22 +4840,20 @@ mod tests {
     #[test]
     fn tab_rows_grow_with_interface_text_scale() {
         let scale = crate::settings::interface_scale_factor();
+        assert_eq!(tab_row_height(1.0), 28.0_f32.max(24.0 * scale + 2.0) + 14.0);
+        assert_eq!(tab_row_height(1.0), tab_row_height(2.0));
+        assert!(lower_tab_row_height(1.0) < lower_tab_row_offset(1.0));
         assert_eq!(
-            tab_row_height(1.0),
-            crate::ROW_HEIGHT.max(24.0 * scale + 10.0)
+            tab_rows_total_height(1.0, true),
+            lower_tab_row_offset(1.0) + lower_tab_row_height(1.0)
         );
-        assert!(crate::ROW_HEIGHT.max(24.0 * 2.0 + 10.0) > crate::ROW_HEIGHT);
     }
 
     #[test]
     fn tab_height_is_the_row_without_the_space_around_the_tabs() {
-        assert_eq!(tab_height(), crate::ROW_HEIGHT - 2.0 * ROW_PADDING_Y);
-        assert_eq!(tab_height() + 2.0 * ROW_PADDING_Y, tab_row_height(0.0));
-        // The same space is written in the stylesheet of the row.
-        assert!(STYLE.contains(&format!(
-            ".session-strip {{\n    background-color: #343b49;\n    padding: {}px 6px;",
-            ROW_PADDING_Y as i32
-        )));
+        assert_eq!(tab_height() + 14.0, tab_row_height(0.0));
+        assert!(tab_height() >= 28.0);
+        assert!(STYLE.contains("padding: 3px 6px;"));
     }
 
     #[test]

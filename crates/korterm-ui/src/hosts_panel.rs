@@ -51,24 +51,31 @@ const STYLE: &str = r#"
     border-radius: 10px;
 }
 /* The handle between the panel and the terminal: a thin visible line, cut short top and bottom
-   to where the corners of the panel begin to curve, and brighter under the pointer. */
-paned.terminal-column > separator {
+   to where the corners of the panel begin to curve, and brighter under the pointer. GTK themes
+   pad the handle (`.wide` is its other class), which made the gap wider than the rule below the
+   same selector asks for; the padding is unset at a specificity above theirs. */
+paned.terminal-column > separator.wide {
     background-color: transparent;
     background-image: linear-gradient(to right, transparent 1px, #4c566a 1px, #4c566a 3px, transparent 3px);
     border: none;
     box-shadow: none;
+    padding: 0;
     min-width: 4px;
     margin: 14px 0;
 }
 /* Beside the open panel the bars keep 2 px on that side; with the 4 px handle that is the same
-   6 px as at the window's right edge. */
+   6 px as at the window's right edge. The subordinate row keeps its 12 px inset relative to the
+   main row on that side. */
 paned.hosts-shown .session-strip {
     margin-left: 2px;
+}
+paned.hosts-shown .session-strip.lower-row {
+    margin-left: 14px;
 }
 paned.hosts-shown .quick-bar {
     margin-left: 2px;
 }
-paned.terminal-column > separator:hover {
+paned.terminal-column > separator.wide:hover {
     background-image: linear-gradient(to right, transparent 1px, #88c0d0 1px, #88c0d0 3px, transparent 3px);
 }
 .hosts-panel .hosts-top {
@@ -182,6 +189,9 @@ paned.terminal-column > separator:hover {
     border: 1px solid #4c566a;
     border-radius: 8px;
     background-color: #3b4252;
+}
+.hosts-panel .host-card.grouped {
+    margin-left: 18px;
 }
 .hosts-panel .host-card:hover {
     background-color: #434c5e;
@@ -628,7 +638,11 @@ pub(crate) fn popup_menu_then(
     // A popover is a child of its parent until it is unparented; do it once it has closed.
     popover.connect_closed(move |popover| {
         let popover = popover.clone();
-        glib::idle_add_local_once(move || popover.unparent());
+        glib::idle_add_local_once(move || {
+            if popover.parent().is_some() {
+                popover.unparent();
+            }
+        });
         // After the action of the menu has run, so that it can close what it needs first.
         closed();
     });
@@ -1721,6 +1735,7 @@ fn card(inner: &Rc<Inner>, entry: &Entry, group: Option<usize>, selected: bool) 
         icon.as_deref(),
     );
     if let Some(index) = group {
+        card.add_css_class("grouped");
         card.add_css_class(&format!("grp-{index}"));
     }
     if selected {
@@ -2986,6 +3001,62 @@ mod tests {
         );
         let panel = HostsPanel::new();
         assert_eq!(panel.widget.overflow(), gtk4::Overflow::Hidden);
+
+        // The real, styled card boxes: grouped hosts indent on the left only; ungrouped hosts
+        // keep the base margin on both sides.
+        let inner = &panel.inner;
+        inner.state.borrow_mut().inventory = inventory();
+        let window = gtk4::Window::new();
+        window.set_default_size(360, 400);
+        window.set_child(Some(&panel.widget));
+        panel.widget.set_visible(true);
+        window.present();
+        rebuild(inner);
+        let context = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < deadline {
+            while context.pending() {
+                context.iteration(false);
+            }
+            let laid_out =
+                window.is_mapped() && inner.list.width() > 0 && inner.list.height() > 0 && {
+                    let cards = inner.cards.borrow();
+                    cards.len() == 3
+                        && cards.iter().all(|(_, card)| {
+                            let Some(parent) = card.parent() else {
+                                return false;
+                            };
+                            parent.width() > 0 && card.width() > 0
+                        })
+                };
+            if laid_out {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let settle = std::time::Instant::now() + Duration::from_millis(50);
+        while std::time::Instant::now() < settle {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let margin = |name: &str| -> (i32, i32) {
+            let cards = inner.cards.borrow();
+            let (_, card) = cards.iter().find(|(n, _)| n == name).unwrap();
+            let parent = card.parent().expect("card in its section body");
+            let bounds = card.compute_bounds(&parent).expect("laid out card");
+            let left = bounds.x().round() as i32;
+            let right = (parent.width() as f32 - bounds.x() - bounds.width()).round() as i32;
+            (left, right)
+        };
+        let grouped = inner.cards.borrow()[0].1.clone();
+        let ungrouped = inner.cards.borrow()[2].1.clone();
+        assert!(grouped.has_css_class("grouped"));
+        assert!(!ungrouped.has_css_class("grouped"));
+        assert_eq!(margin("web"), (18, 8));
+        assert_eq!(margin("lab"), (8, 8));
+        window.destroy();
     }
 
     #[test]

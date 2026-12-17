@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Indent SSH cards inside groups by an additional 10 px to make nesting clearer, retaining their right alignment.
+
+- Apply empty-row double-click and middle-click tab preferences immediately; preserve subordinate tab insets beside either side panel, keep split previews below the tab row, and order terminal menu actions as New tab, stacked split, side-by-side split.
+
+- Return keyboard focus to the matching active terminal after an assistant command is successfully confirmed and queued, so interactive commands can receive Enter without a mouse click.
+
+- Polished session buttons and stacked tabs with a flat subordinate row, compact Tabler icons, visual shortcut numbering and non-overlapping geometry. Fixed switch sizing in preferences. New configurations use 8 px terminal padding; explicit existing settings are preserved.
+
+- Aligned the assistant panel's lower block with the composer (chips as tall as its buttons, the first icon and Send flush with the composer's border) and removed its doubled margin. With the hosts or assistant panel open from startup, the tab strip and command bar now keep the same 6 px gap beside it as at the window's edges.
+
+- Made the quick commands list 420 px wide by default and built its rows in the background while the interface is idle, so that its first opening no longer waits for them (about four times faster with 500 commands).
+
+- Right-clicking a command in the all-quick-commands list keeps the list open underneath the context menu, preserving its search query and scroll position; actions that open a dialog close the list first so the dialog keeps focus.
+
 - Improved Session recording configuration & encryption support: replaced opaque `invalid recording configuration` errors with exact causes and file paths, added Secret Service keyring support for encrypting recordings and crash repair alongside `KORTERM_RECORDINGS_PASSWORD`, and added encryption/keyring controls plus explicit legacy `encryption.password` migration/cleanup in Preferences → Plugins → Session recording.
 - Added live shell syntax highlighting to the multiline Advanced Paste confirmation dialog.
 - Made assistant command confirmation overlays editable with live shell highlighting and validation, and reported user-edited commands (with secrets masked) back to the assistant.

@@ -74,12 +74,11 @@ const STYLE: &str = r#"
 }
 /* The buttons on the bar itself (the list button, a command, a group) are made like a terminal
    tab (`session-tab-group` in chrome.rs): a 1 px outline of the same colour, a line of text of
-   the tab's size, and inside it what the GTK theme gives the two buttons of a tab. The padding
-   above and below and the minimum height are not set here, so the buttons are as tall as a tab
-   on every theme. `sync_tab_height` adds the height of a larger interface scale. */
+   the tab's size and the same explicit content height, independent of GTK theme padding.
+   `sync_tab_height` adds the height of a larger interface scale. */
 .quick-bar .quick-bar-button {
-    padding-left: 8px;
-    padding-right: 8px;
+    min-height: 28px;
+    padding: 0 8px;
     border: 1px solid #68758a;
     border-radius: 8px;
     font-size: 0.85em;
@@ -114,6 +113,9 @@ const STYLE: &str = r#"
 }
 /* A MenuButton has an inner toggle button; keep only the outer quick-command surface. */
 .quick-bar .quick-group > button {
+    min-height: 28px;
+    padding-top: 0;
+    padding-bottom: 0;
     background: transparent;
     border: none;
     box-shadow: none;
@@ -301,6 +303,12 @@ struct Inner {
     /// Stable container indices, including filtered-out rows, for row activation and DnD.
     list_rows: RefCell<Vec<CachedListRow>>,
     list_dirty: Cell<bool>,
+    /// Rows of the current model already in the list while it is being built a slice at a time
+    /// (`build_list_rows`), and that model, or `None` once the list is complete.
+    built: Cell<usize>,
+    built_model: RefCell<Option<Commands>>,
+    /// How many rows of the list were measured ahead of its first opening (`prewarm_list`).
+    warmed: Cell<usize>,
     list_query: RefCell<Option<String>>,
     list_empty: gtk4::Label,
     path: RefCell<Option<PathBuf>>,
@@ -402,7 +410,7 @@ impl QuickBar {
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .propagate_natural_height(true)
             .max_content_height(420)
-            .width_request(340)
+            .width_request(LIST_WIDTH)
             .build();
         let add = gtk4::Button::new();
         add.add_css_class("flat");
@@ -449,6 +457,9 @@ impl QuickBar {
             listed: RefCell::new(Vec::new()),
             list_rows: RefCell::new(Vec::new()),
             list_dirty: Cell::new(true),
+            built: Cell::new(0),
+            built_model: RefCell::new(None),
+            warmed: Cell::new(0),
             list_query: RefCell::new(None),
             list_empty,
             path: RefCell::new(None),
@@ -588,6 +599,9 @@ impl QuickBar {
             let weak = Rc::downgrade(&inner);
             list_popover.connect_closed(move |_| {
                 if let Some(inner) = weak.upgrade() {
+                    if let Some(content) = inner.list_popover.child() {
+                        close_list_context_menus(&content);
+                    }
                     let tick = inner.selection_scroll_tick.borrow_mut().take();
                     if let Some(tick) = tick {
                         tick.remove();
@@ -1214,6 +1228,7 @@ fn rebuild(inner: &Rc<Inner>) {
     trailing.set_hexpand(true);
     accept_top_level_drop(inner, &trailing, DropDestination::End);
     inner.buttons.append(&trailing);
+    prewarm_list(inner);
 }
 
 /// Opt-in, metadata-only diagnostics; never include command text or names.
@@ -1283,6 +1298,62 @@ fn finish_drag(inner: &Rc<Inner>, token: &str) {
             fill_list(&inner);
         }
     });
+}
+
+/// How wide the list of all commands is before the user resizes it. A command's name and its
+/// first line are read at a glance at this width.
+const LIST_WIDTH: i32 = 420;
+/// One step of warming the rows up takes about this long, so that the interface stays responsive.
+const WARM_SLICE: Duration = Duration::from_millis(2);
+
+/// Builds the rows of the list and measures them while the interface is idle, a little at a
+/// time, before the list is first opened. With hundreds of commands that work took long enough
+/// to see on the first opening. An opening does the rest itself.
+fn prewarm_list(inner: &Rc<Inner>) {
+    let weak = Rc::downgrade(inner);
+    glib::idle_add_local(move || {
+        let Some(inner) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        if warm_rows(&inner) {
+            glib::ControlFlow::Continue
+        } else {
+            glib::ControlFlow::Break
+        }
+    });
+}
+
+/// Warms the rows up for one slice; says whether any are left. A list that is open, or a drag
+/// from it, is left alone: both do the work for every row themselves.
+fn warm_rows(inner: &Rc<Inner>) -> bool {
+    if inner.active_drag.borrow().is_some() || inner.list_popover.is_visible() {
+        return false;
+    }
+    if inner.list_dirty.get() && !build_list_rows(inner, Some(WARM_SLICE)) {
+        return true;
+    }
+    let started = std::time::Instant::now();
+    loop {
+        if inner.list_needed.get() {
+            return false;
+        }
+        let row = inner
+            .list_rows
+            .borrow()
+            .get(inner.warmed.get())
+            .map(|entry| entry.row.clone());
+        let Some(row) = row else {
+            // Measuring the whole list once keeps its size for the first opening.
+            inner.list_popover.measure(gtk4::Orientation::Vertical, -1);
+            return false;
+        };
+        row.measure(gtk4::Orientation::Horizontal, -1);
+        row.measure(gtk4::Orientation::Vertical, -1);
+        inner.warmed.set(inner.warmed.get() + 1);
+        if started.elapsed() >= WARM_SLICE {
+            return true;
+        }
+    }
 }
 
 /// Release any source popup's modal grab so the bar can receive real GDK drops.
@@ -2573,11 +2644,11 @@ fn command_button(
             command_menu(
                 &inner,
                 inner.widget.upcast_ref(),
-                point.0,
-                point.1,
+                point,
                 location,
                 &command,
                 owner.as_ref().and_then(glib::WeakRef::upgrade),
+                None,
             );
         });
     }
@@ -2730,43 +2801,70 @@ fn reveal_list_selection(inner: &Inner) {
     );
 }
 
+/// Brings the rows of the list up to the model in full, before the list is shown.
 fn ensure_list_rows(inner: &Rc<Inner>) {
+    build_list_rows(inner, None);
+}
+
+/// Builds the rows of the list for the model, as far as `slice` of time allows (all of them
+/// without a limit); says whether the list is complete. A later call goes on where an earlier
+/// one stopped, as long as the model is still the same one.
+fn build_list_rows(inner: &Rc<Inner>, slice: Option<Duration>) -> bool {
     if !inner.list_dirty.get() {
-        return;
+        return true;
     }
-    trace("list-rows-build-begin", None);
+    let continuing = {
+        let model = inner.commands.borrow();
+        0 < inner.built.get()
+            && inner.built.get() < model.iter_commands().count()
+            && inner.built_model.borrow().as_ref() == Some(&*model)
+    };
+    if !continuing {
+        trace("list-rows-build-begin", None);
+        inner.list_rows.borrow_mut().clear();
+        while let Some(row) = inner.list.row_at_index(0) {
+            inner.list.remove(&row);
+        }
+        inner.built.set(0);
+        *inner.list_query.borrow_mut() = None;
+    }
+    *inner.built_model.borrow_mut() = Some(inner.commands.borrow().clone());
+    // The rest of the model; the borrow ends before any widget is made.
     let commands: Vec<_> = inner
         .commands
         .borrow()
         .iter_commands()
+        .skip(inner.built.get())
         .map(|(location, command)| (location, command.clone()))
         .collect();
-    let rows: Vec<_> = commands
-        .into_iter()
-        .map(|(location, command)| {
-            let row = make_list_row(inner, location, &command);
-            CachedListRow {
-                row,
-                location,
-                name_lower: command.name.to_lowercase(),
-                text_lower: command.text.to_lowercase(),
-                command,
-                matches: Cell::new(true),
-            }
-        })
-        .collect();
-    inner.list_dirty.set(false);
-    *inner.list_query.borrow_mut() = None;
-    inner.list_rows.borrow_mut().clear();
-    while let Some(row) = inner.list.row_at_index(0) {
-        inner.list.remove(&row);
-    }
-    let widgets: Vec<_> = rows.iter().map(|entry| entry.row.clone()).collect();
-    *inner.list_rows.borrow_mut() = rows;
-    for row in widgets {
+    let (started, before) = (std::time::Instant::now(), inner.built.get());
+    let mut made = 0;
+    for (location, command) in &commands {
+        let row = make_list_row(inner, *location, command);
+        let entry = CachedListRow {
+            row: row.clone(),
+            location: *location,
+            name_lower: command.name.to_lowercase(),
+            text_lower: command.text.to_lowercase(),
+            command: command.clone(),
+            matches: Cell::new(true),
+        };
+        inner.list_rows.borrow_mut().push(entry);
         inner.list.append(&row);
+        made += 1;
+        if slice.is_some_and(|slice| started.elapsed() >= slice) {
+            break;
+        }
     }
+    inner.built.set(before + made);
+    if made < commands.len() {
+        return false;
+    }
+    inner.list_dirty.set(false);
+    inner.warmed.set(0);
+    *inner.built_model.borrow_mut() = None;
     trace("list-rows-build-end", None);
+    true
 }
 
 fn make_list_row(
@@ -2865,6 +2963,24 @@ fn make_list_row(
     row
 }
 
+/// Dismisses and unparents context menus nested directly in the list popover.
+fn close_list_context_menus(parent: &gtk4::Widget) {
+    let mut child = parent.first_child();
+    while let Some(widget) = child {
+        child = widget.next_sibling();
+        let Some(menu) = widget.downcast_ref::<gtk4::Popover>() else {
+            continue;
+        };
+        menu.popdown();
+        let menu = menu.clone();
+        glib::idle_add_local_once(move || {
+            if menu.parent().is_some() {
+                menu.unparent();
+            }
+        });
+    }
+}
+
 fn list_command_menu(
     inner: &Rc<Inner>,
     widget: &impl IsA<gtk4::Widget>,
@@ -2873,26 +2989,25 @@ fn list_command_menu(
     location: CommandLocation,
     command: &Command,
 ) {
-    let Some(parent) = inner.list_popover.parent() else {
+    let Some(parent) = inner.list_popover.child() else {
         return;
     };
-    // A second autohiding popover cannot take the grab reliably while the list owns it.
+    // Nest the menu in the list popover so opening it does not dismiss the list or reset its
+    // search and scroll position.
+    close_list_context_menus(&parent);
     let (x, y) = widget
         .compute_point(&parent, &gtk4::graphene::Point::new(x as f32, y as f32))
         .map(|point| (f64::from(point.x()), f64::from(point.y())))
-        .unwrap_or_else(|| {
-            let (_, rect) = inner.list_popover.pointing_to();
-            (f64::from(rect.x()), f64::from(rect.y()))
-        });
-    let parent = parent.downgrade();
-    let weak = Rc::downgrade(inner);
-    let command = command.clone();
-    inner.list_popover.popdown();
-    glib::idle_add_local_once(move || {
-        if let (Some(inner), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
-            command_menu(&inner, &parent, x, y, location, &command, None);
-        }
-    });
+        .unwrap_or((0.0, 0.0));
+    command_menu(
+        inner,
+        &parent,
+        (x, y),
+        location,
+        command,
+        None,
+        Some(inner.list_popover.clone()),
+    );
 }
 
 fn command_at(inner: &Rc<Inner>, location: CommandLocation) -> Option<Command> {
@@ -3103,46 +3218,72 @@ fn set_group_icon(inner: &Rc<Inner>, name: &str) {
 
 /// `owner` is the popover the command was in, if any. Choosing an action closes it, as it does
 /// any menu; a click elsewhere closes only the menu, and the owner stays and keeps working.
+/// `terminal_owner` is closed when Run or Type returns input to the terminal, and before
+/// actions that open a dialog so the dialog receives focus without a popup grab.
 fn command_menu(
     inner: &Rc<Inner>,
     parent: &gtk4::Widget,
-    x: f64,
-    y: f64,
+    point: (f64, f64),
     location: CommandLocation,
     command: &Command,
     owner: Option<gtk4::Popover>,
+    terminal_owner: Option<gtk4::Popover>,
 ) {
+    let (x, y) = point;
     let on = |f: fn(&Rc<Inner>, CommandLocation, &Command)| {
         let command = command.clone();
         bind(inner, move |inner| f(inner, location, &command))
     };
+    let terminal_owner = owner
+        .clone()
+        .or(terminal_owner)
+        .map(|owner| owner.downgrade());
+    let close_owner_then = |run: Rc<dyn Fn()>| -> Rc<dyn Fn()> {
+        let owner = terminal_owner.clone();
+        Rc::new(move || {
+            if let Some(owner) = owner.as_ref().and_then(glib::WeakRef::upgrade) {
+                owner.popdown();
+            }
+            run();
+        })
+    };
     let run_command = command.clone();
     let type_command = command.clone();
+    let run_owner = terminal_owner.clone();
+    let type_owner = terminal_owner.clone();
     let mut items = vec![
         item(
             text("Run", "Запустить"),
             "korterm-tabler-player-play-symbolic",
             bind(inner, move |inner| {
-                activate_expected_command(inner, location, &run_command, Send::Run, None)
+                let owner = run_owner.as_ref().and_then(glib::WeakRef::upgrade);
+                activate_expected_command(inner, location, &run_command, Send::Run, owner.as_ref())
             }),
         ),
         item(
             text("Type without Enter", "Ввести без Enter"),
             "korterm-tabler-keyboard-symbolic",
             bind(inner, move |inner| {
-                activate_expected_command(inner, location, &type_command, Send::Type, None)
+                let owner = type_owner.as_ref().and_then(glib::WeakRef::upgrade);
+                activate_expected_command(
+                    inner,
+                    location,
+                    &type_command,
+                    Send::Type,
+                    owner.as_ref(),
+                )
             }),
         ),
         MenuItem::Separator,
         item(
             text("Edit…", "Изменить…"),
             "korterm-tabler-edit-symbolic",
-            on(edit_command),
+            close_owner_then(on(edit_command)),
         ),
         item(
             text("Set icon…", "Выбрать значок…"),
             "korterm-tabler-icons-symbolic",
-            on(set_command_icon),
+            close_owner_then(on(set_command_icon)),
         ),
         item(
             text("Duplicate", "Дублировать"),
@@ -3172,12 +3313,12 @@ fn command_menu(
     items.push(item(
         text("Add command…", "Добавить команду…"),
         "korterm-tabler-plus-symbolic",
-        bind(inner, new_command),
+        close_owner_then(bind(inner, new_command)),
     ));
     items.push(item(
         text("New group…", "Новая группа…"),
         "korterm-tabler-folder-plus-symbolic",
-        bind(inner, new_group),
+        close_owner_then(bind(inner, new_group)),
     ));
     items.push(MenuItem::Separator);
     items.push(item(
@@ -3196,7 +3337,7 @@ fn command_menu(
     items.push(danger(
         text("Delete from list…", "Полностью удалить из списка…"),
         "korterm-tabler-trash-symbolic",
-        on(delete_command),
+        close_owner_then(on(delete_command)),
     ));
     popup_menu_owned(parent, x, y, items, owner);
 }
@@ -3553,13 +3694,17 @@ mod tests {
             .unwrap();
         more.emit_clicked();
         pump();
-        let menu = area
+        let menu = inner
+            .list_popover
+            .child()
+            .unwrap()
             .last_child()
             .unwrap()
             .downcast::<gtk4::Popover>()
             .unwrap();
         assert_ne!(menu, inner.list_popover);
         assert!(menu.is_mapped());
+        assert!(inner.list_popover.is_mapped());
         let mut child = menu.child().unwrap().first_child();
         let restore = loop {
             let widget = child.expect("restore action");
@@ -3577,6 +3722,10 @@ mod tests {
         };
         restore.emit_clicked();
         pump();
+        assert!(
+            inner.list_popover.is_mapped(),
+            "a list action keeps the list open"
+        );
         let saved = Commands::load(&path).unwrap();
         assert!(
             !saved
@@ -3593,6 +3742,181 @@ mod tests {
                 .unwrap()
                 .hidden_from_bar
         );
+        inner.list_popover.unparent();
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn gtk_command_list_context_menu_keeps_list_open_and_state() {
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        fn settle() {
+            let context = glib::MainContext::default();
+            let until = std::time::Instant::now() + Duration::from_millis(150);
+            while std::time::Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let bar = QuickBar::new();
+        let inner = &bar.inner;
+        inner.commands.borrow_mut().items = (0..30)
+            .map(|index| {
+                Item::Command(command(
+                    &format!("Tool {index:02}"),
+                    &format!("printf tool-{index:02}"),
+                ))
+            })
+            .collect();
+        let area = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let window = gtk4::Window::new();
+        window.set_default_size(700, 500);
+        window.set_child(Some(&area));
+        inner.list_popover.set_parent(&area);
+        inner
+            .list_popover
+            .set_pointing_to(Some(&gdk::Rectangle::new(20, 460, 1, 1)));
+        window.present();
+        settle();
+        prepare_list(inner);
+        inner.search.set_text("Tool");
+        fill_list(inner);
+        inner.list_popover.popup();
+        settle();
+        assert!(inner.list_popover.is_mapped());
+        let adjustment = inner.list_scroll.vadjustment();
+        adjustment.set_value(120.0);
+        settle();
+        let scroll_before = adjustment.value();
+        assert!(scroll_before > 0.0, "the list must be scrolled");
+        let (index, row) = inner
+            .list_rows
+            .borrow()
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| entry.row.is_mapped().then(|| (index, entry.row.clone())))
+            .expect("a mapped row");
+        let location = CommandLocation::Bar(index);
+        let target = command(
+            &format!("Tool {index:02}"),
+            &format!("printf tool-{index:02}"),
+        );
+        list_command_menu(inner, &row, 12.0, 12.0, location, &target);
+        settle();
+        let menu = inner
+            .list_popover
+            .child()
+            .unwrap()
+            .last_child()
+            .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
+            .expect("the context menu is inside the list");
+        assert_ne!(menu, inner.list_popover);
+        assert!(menu.is_mapped());
+        assert!(
+            inner.list_popover.is_mapped(),
+            "right-click keeps the command list open"
+        );
+        assert_eq!(inner.search.text(), "Tool");
+        assert_eq!(adjustment.value(), scroll_before);
+        menu.popdown();
+        settle();
+        assert!(inner.list_popover.is_mapped());
+        assert_eq!(inner.search.text(), "Tool");
+        assert_eq!(adjustment.value(), scroll_before);
+        list_command_menu(inner, &row, 12.0, 12.0, location, &target);
+        settle();
+        let menu = inner
+            .list_popover
+            .child()
+            .unwrap()
+            .last_child()
+            .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
+            .expect("a reopened context menu");
+        assert!(menu.is_mapped());
+        inner.list_popover.popdown();
+        settle();
+        assert!(
+            !menu.is_mapped(),
+            "closing the list also closes its context menu"
+        );
+        assert!(
+            menu.parent().is_none(),
+            "closing the list unparents its context menu"
+        );
+        let content = inner.list_popover.child().unwrap();
+        let mut child = content.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            assert!(
+                !widget.is::<gtk4::Popover>(),
+                "no stale context menu remains after closing the list"
+            );
+        }
+        inner.list_popover.popup();
+        settle();
+        assert!(inner.list_popover.is_mapped());
+        list_command_menu(inner, &row, 12.0, 12.0, location, &target);
+        settle();
+        let menu = content
+            .last_child()
+            .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
+            .expect("context menu after reopening the list");
+        assert!(menu.is_mapped());
+        let mut child = menu.child().unwrap().first_child();
+        let edit = loop {
+            let widget = child.expect("edit action");
+            if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+                if button
+                    .child()
+                    .and_then(|row| row.last_child())
+                    .and_downcast::<gtk4::Label>()
+                    .is_some_and(|label| label.text() == text("Edit…", "Изменить…"))
+                {
+                    break button.clone();
+                }
+            }
+            child = widget.next_sibling();
+        };
+        edit.emit_clicked();
+        settle();
+        assert!(
+            !inner.list_popover.is_mapped(),
+            "a dialog action closes the list before opening its dialog"
+        );
+        assert!(!menu.is_mapped());
+        assert!(menu.parent().is_none());
+        inner.list_popover.popup();
+        settle();
+        list_command_menu(inner, &row, 12.0, 12.0, location, &target);
+        settle();
+        let menu = content
+            .last_child()
+            .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
+            .expect("context menu for Run");
+        assert!(menu.is_mapped());
+        let mut child = menu.child().unwrap().first_child();
+        let run = loop {
+            let widget = child.expect("run action");
+            if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+                if button
+                    .child()
+                    .and_then(|row| row.last_child())
+                    .and_downcast::<gtk4::Label>()
+                    .is_some_and(|label| label.text() == text("Run", "Запустить"))
+                {
+                    break button.clone();
+                }
+            }
+            child = widget.next_sibling();
+        };
+        run.emit_clicked();
+        settle();
+        assert!(!inner.list_popover.is_mapped(), "Run closes the list");
+        assert!(!menu.is_mapped());
+        assert!(menu.parent().is_none());
         inner.list_popover.unparent();
         window.close();
     }
@@ -3620,7 +3944,7 @@ mod tests {
     }
 
     #[test]
-    fn bar_buttons_have_the_outline_of_a_tab_and_let_the_theme_size_them() {
+    fn bar_buttons_have_the_outline_and_explicit_height_of_a_tab() {
         let rule = |marker: &str| {
             let start = STYLE.find(marker).unwrap_or_else(|| panic!("{marker}"));
             let open = start + STYLE[start..].find('{').unwrap();
@@ -3633,11 +3957,8 @@ mod tests {
         assert!(bar.contains("border-radius: 8px;"));
         // The size of a tab's title.
         assert!(bar.contains("font-size: 0.85em;"));
-        // A tab takes these from the GTK theme; a number here could make the bar differ.
-        assert!(!bar.contains("min-height"));
-        assert!(!bar.contains("padding-top"));
-        assert!(!bar.contains("padding-bottom"));
-        assert!(!bar.contains("padding:"));
+        assert!(bar.contains("min-height: 28px;"));
+        assert!(bar.contains("padding: 0 8px;"));
         // A command inside a group's popover keeps the compact chip.
         let chip = rule(".quick-command:not(.quick-bar-button) {");
         assert!(chip.contains("min-height: 22px;"));
@@ -4012,6 +4333,27 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display"]
     fn gtk_command_list_keeps_custom_size_when_reopened() {
+        fn wait(what: &str, mut ready: impl FnMut() -> bool, diagnostics: impl Fn() -> String) {
+            let context = glib::MainContext::default();
+            let timeout = Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if ready() {
+                    return;
+                }
+                if std::time::Instant::now() >= deadline {
+                    panic!(
+                        "timed out after {timeout:?} waiting for {what}; {}",
+                        diagnostics()
+                    );
+                }
+                if context.pending() {
+                    context.iteration(false);
+                } else {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
         gtk4::init().unwrap();
         tabler_icons::init();
         let bar = QuickBar::new();
@@ -4026,14 +4368,31 @@ mod tests {
             .set_pointing_to(Some(&gdk::Rectangle::new(300, 400, 1, 1)));
         window.present();
         inner.list_popover.popup();
-        let pump = || {
-            let until = std::time::Instant::now() + Duration::from_millis(200);
-            while std::time::Instant::now() < until {
-                glib::MainContext::default().iteration(false);
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        };
-        pump();
+        // `list_size_controls` limits the spin buttons to window.width() - 32 and
+        // window.height() - 100, so wait until the realized window can fit 300x210 and the
+        // popover is mapped instead of racing the allocation with a fixed sleep.
+        wait(
+            "realized usable window allocation",
+            || {
+                inner.list_popover.is_mapped()
+                    && window.is_realized()
+                    && window.is_mapped()
+                    && window.width() >= 300 + 32
+                    && window.height() >= 210 + 100
+            },
+            || {
+                format!(
+                    "window={}x{} realized={} mapped={}, popover mapped={}, list_scroll={}x{}",
+                    window.width(),
+                    window.height(),
+                    window.is_realized(),
+                    window.is_mapped(),
+                    inner.list_popover.is_mapped(),
+                    inner.list_scroll.width(),
+                    inner.list_scroll.height(),
+                )
+            },
+        );
         let header = inner.list_popover.child().unwrap().first_child().unwrap();
         let button = header
             .last_child()
@@ -4045,6 +4404,22 @@ mod tests {
             .unwrap()
             .downcast::<gtk4::Box>()
             .unwrap();
+        let diagnostics = || {
+            format!(
+                "window={}x{} realized={} mapped={}, popover mapped={}, controls visible={} mapped={}, list_scroll={}x{} (request {} min-height {})",
+                window.width(),
+                window.height(),
+                window.is_realized(),
+                window.is_mapped(),
+                inner.list_popover.is_mapped(),
+                controls.is_visible(),
+                controls.is_mapped(),
+                inner.list_scroll.width(),
+                inner.list_scroll.height(),
+                inner.list_scroll.width_request(),
+                inner.list_scroll.min_content_height(),
+            )
+        };
         assert!(!controls.is_visible());
         button.emit_clicked();
         assert!(controls.is_visible());
@@ -4067,16 +4442,36 @@ mod tests {
             .downcast::<gtk4::Button>()
             .unwrap()
             .emit_clicked();
-        pump();
+        wait(
+            "command list allocation 300x210",
+            || {
+                inner.list_scroll.is_mapped()
+                    && inner.list_scroll.width() == 300
+                    && inner.list_scroll.height() == 210
+            },
+            diagnostics,
+        );
         let grown = (inner.list_scroll.width(), inner.list_scroll.height());
         assert_eq!(grown, (300, 210));
         button.emit_clicked();
-        pump();
+        wait(
+            "size controls mapped",
+            || controls.is_visible() && controls.is_mapped(),
+            diagnostics,
+        );
         assert_eq!(inner.list_scroll.width(), 300);
         button.emit_clicked();
         inner.list_popover.popdown();
         inner.list_popover.popup();
-        pump();
+        wait(
+            "reopened command list at 300x210",
+            || {
+                inner.list_popover.is_mapped()
+                    && inner.list_scroll.is_mapped()
+                    && (inner.list_scroll.width(), inner.list_scroll.height()) == grown
+            },
+            diagnostics,
+        );
         assert_eq!(
             (inner.list_scroll.width(), inner.list_scroll.height()),
             grown

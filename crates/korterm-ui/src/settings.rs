@@ -23,7 +23,7 @@ const MAX_SCROLLBACK_LINES: usize = 100_000;
 const DEFAULT_SCROLLBACK_LINES: usize = 10_000;
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const DEFAULT_THEME: &str = "Kornord Dark";
-const DEFAULT_PADDING: u32 = 4;
+const DEFAULT_PADDING: u32 = 8;
 const DEFAULT_PASTE_TAB_WIDTH: u32 = 4;
 const PASTE_TAB_WIDTH_RANGE: std::ops::RangeInclusive<u32> = 1..=16;
 const MAX_PADDING: u32 = 64;

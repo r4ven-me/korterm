@@ -420,8 +420,8 @@ window.korterm-modal-window.korterm-own-colors switch {
     box-shadow: none;
     outline: none;
     padding: 2px;
-    min-width: 42px;
-    min-height: 22px;
+    min-width: 40px;
+    min-height: 20px;
 }
 window.korterm-modal-window.korterm-own-colors switch:hover {
     border-color: #81a1c1;
@@ -438,8 +438,8 @@ window.korterm-modal-window.korterm-own-colors switch > slider {
     border: none;
     border-radius: 9999px;
     box-shadow: none;
-    min-width: 18px;
-    min-height: 18px;
+    min-width: 16px;
+    min-height: 16px;
     margin: 0;
 }
 window.korterm-modal-window.korterm-own-colors switch:checked > slider {

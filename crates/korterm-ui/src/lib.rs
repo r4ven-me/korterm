@@ -138,10 +138,8 @@ fn font_pixels(points: f32, scale: f32) -> f32 {
 const CURSOR_POLL_MS: u64 = 50;
 /// How often the directories shown in tab names are read, when a template uses them.
 const CWD_POLL: Duration = Duration::from_millis(500);
-/// Height of a tab group's tab row, in logical pixels.
-pub const ROW_HEIGHT: f32 = 34.0;
 /// Space between a tab row and the panes below it, in logical pixels.
-const ROW_GAP: f32 = 6.0;
+const ROW_GAP: f32 = 2.0;
 /// Lines scrolled per mouse wheel notch.
 const WHEEL_LINES: f64 = 3.0;
 const MAX_WHEEL_LINES: f64 = 10_000.0;
@@ -1432,10 +1430,12 @@ fn open_window(
     body.add_css_class("terminal-column");
     // While the host panel is open, the bars beside it keep a smaller margin on that side: the
     // gap between the panel and the bars then equals the margin on the window's other edge.
+    // The panel's own flag is read, not `is_visible`: that one is also false while the window is
+    // not shown yet, and a panel restored at startup is made visible before the window is.
     {
         let body = body.clone();
         let sync = move |panel: &gtk4::Widget| {
-            if panel.is_visible() {
+            if panel.property::<bool>("visible") {
                 body.add_css_class("hosts-shown");
             } else {
                 body.remove_css_class("hosts-shown");
@@ -1459,6 +1459,19 @@ fn open_window(
     let ai = ai_panel::AiPanel::new();
     let outer = gtk4::Paned::new(gtk4::Orientation::Horizontal);
     outer.add_css_class("terminal-column");
+    {
+        let outer = outer.clone();
+        let sync = move |panel: &gtk4::Widget| {
+            if panel.property::<bool>("visible") {
+                outer.add_css_class("ai-shown");
+            } else {
+                outer.remove_css_class("ai-shown");
+            }
+        };
+        sync(ai.widget.upcast_ref());
+        ai.widget
+            .connect_visible_notify(move |panel| sync(panel.upcast_ref()));
+    }
     outer.set_start_child(Some(&body));
     outer.set_end_child(Some(&ai.widget));
     outer.set_resize_start_child(true);
@@ -3151,12 +3164,18 @@ impl Ui {
                             x: f64::from(area.area.x / scale),
                             y: f64::from(area.area.y / scale)
                                 + if level.is_some() {
-                                    f64::from(chrome::tab_row_height(scale))
+                                    f64::from(chrome::lower_tab_row_offset(scale))
                                 } else {
                                     0.0
                                 },
                             width: f64::from(area.area.w / scale),
-                            height: f64::from(chrome::tab_row_height(scale)),
+                            height: f64::from(if level.is_some() {
+                                chrome::lower_tab_row_height(scale)
+                            } else if active_stack.is_some() {
+                                chrome::lower_tab_row_offset(scale)
+                            } else {
+                                chrome::tab_row_height(scale)
+                            }),
                         }
                     };
                     let mut rows = vec![make_row(top, None)];
@@ -5231,24 +5250,21 @@ impl Terminal {
             h: self.viewport[1],
         };
         let visible = self.tab_rows_visible();
-        let row_height = chrome::tab_row_height(self.scale);
-        let row = tab_row_space(self.scale, visible);
         let (leaves, _) = self.arrangement.layout(full, self.behavior.divider_width);
         leaves
             .into_iter()
             .map(|(id, area)| {
-                let extra = self
+                let has_lower = self
                     .tabs_of(id)
                     .and_then(|(tabs, active)| tabs.get(active))
                     .and_then(|tab| self.tab_stacks.stack_of(tab.id))
-                    .map_or(0.0, |_| {
-                        if visible {
-                            row_height * self.scale
-                        } else {
-                            0.0
-                        }
-                    });
-                let row = row + extra;
+                    .is_some();
+                let row = if visible {
+                    ((chrome::tab_rows_total_height(self.scale, has_lower) + ROW_GAP) * self.scale)
+                        .round()
+                } else {
+                    0.0
+                };
                 GroupArea {
                     id,
                     area,
@@ -5656,9 +5672,21 @@ fn focused_points(t: &Terminal) -> f32 {
 
 fn tab_row_space(scale: f32, visible: bool) -> f32 {
     if visible {
-        ((chrome::tab_row_height(scale) + ROW_GAP) * scale).round()
+        ((chrome::tab_rows_total_height(scale, false) + ROW_GAP) * scale).round()
     } else {
         0.0
+    }
+}
+
+/// The panes the new group will get when a tab is dropped on `side` of a group whose full area
+/// is `area`. The new group has one tab row at the top of its half, so the preview starts below
+/// that row instead of extending under the tab strip drawn over the terminal area.
+fn split_hint_panes(area: layout::Rect, side: layout::Side, row: f32) -> layout::Rect {
+    let half = side.half_of(area);
+    layout::Rect {
+        y: half.y + row,
+        h: (half.h - row).max(0.0),
+        ..half
     }
 }
 
@@ -6453,9 +6481,14 @@ fn draw(t: &mut Terminal, viewport: [f32; 2]) {
     }
     if let Some((group, side)) = hint {
         if let Some(area) = areas.iter().find(|area| area.id == group) {
-            let half = side.half_of(area.area);
+            // A split leaves at least two groups, so their tab rows show even when the bar of a
+            // single tab is hidden.
+            let hint_panes = split_hint_panes(area.area, side, tab_row_space(scale, true));
             let colour = blend_over(background_colour_f, divider_colour, SPLIT_HINT_ALPHA);
-            let rects = [([half.x, half.y, half.w, half.h], colour)];
+            let rects = [(
+                [hint_panes.x, hint_panes.y, hint_panes.w, hint_panes.h],
+                colour,
+            )];
             scene::build_solid(&rects, &mut vertices);
             renderer.draw_region(&vertices, [0.0, 0.0, viewport[0], viewport[1]], viewport[1]);
         }
@@ -6819,7 +6852,7 @@ mod tests {
             columns: 101,
             rows: 33,
         };
-        let padding = 5.0;
+        let padding = 8.0;
         for scale in [1.0, 2.0] {
             let metrics = korterm_render::CellMetrics {
                 width: 8.25 * scale,
@@ -6877,6 +6910,170 @@ mod tests {
             (400.0, 700.0),
         ] {
             assert!(!in_tab_rows(areas, x, y), "{x},{y}");
+        }
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_lower_strip_inset_matches_main_row_beside_side_panels() {
+        gtk4::init().expect("GTK display");
+        crate::tabler_icons::init();
+        // Register the real Chrome, hosts and assistant style providers in the same way as the
+        // window does.
+        let _chrome = chrome::Chrome::new();
+        let _hosts = hosts_panel::HostsPanel::new();
+        let _ai = ai_panel::AiPanel::new();
+
+        fn pump(millis: u64) {
+            let context = glib::MainContext::default();
+            let until = Instant::now() + Duration::from_millis(millis);
+            while Instant::now() < until {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            while context.pending() {
+                context.iteration(false);
+            }
+        }
+
+        let measure = |hosts_shown: bool, ai_shown: bool| -> ((f32, f32), (f32, f32)) {
+            let window = gtk4::Window::new();
+            window.set_default_size(600, 200);
+            let outer = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+            if ai_shown {
+                outer.add_css_class("ai-shown");
+            }
+            let body = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+            if hosts_shown {
+                body.add_css_class("hosts-shown");
+            }
+            let container = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+            container.set_size_request(400, 120);
+            let main = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            main.add_css_class("session-strip");
+            main.add_css_class("main-row");
+            main.add_css_class("has-lower-row");
+            main.set_hexpand(true);
+            let lower = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            lower.add_css_class("session-strip");
+            lower.add_css_class("lower-row");
+            lower.set_hexpand(true);
+            container.append(&main);
+            container.append(&lower);
+            body.set_end_child(Some(&container));
+            outer.set_start_child(Some(&body));
+            window.set_child(Some(&outer));
+            window.present();
+            pump(120);
+
+            let width = container.width() as f32;
+            assert!(width > 0.0, "the tab row container must be allocated");
+            let insets = |row: &gtk4::Box, label: &str| -> (f32, f32) {
+                let bounds = row
+                    .compute_bounds(&container)
+                    .unwrap_or_else(|| panic!("{label} row must have bounds"));
+                let left = bounds.x();
+                let right = width - (bounds.x() + bounds.width());
+                (left, right)
+            };
+            let result = (insets(&main, "main"), insets(&lower, "lower"));
+            window.close();
+            result
+        };
+
+        let assert_insets = |found: (f32, f32), expected: (f32, f32), label: &str| {
+            assert!(
+                (found.0 - expected.0).abs() <= 0.5 && (found.1 - expected.1).abs() <= 0.5,
+                "{label}: expected left/right insets {expected:?}, got {found:?}"
+            );
+        };
+
+        // Closed: main 6/6, lower 18/18. With a panel open the main row keeps 2 px on the panel
+        // side, so the lower row keeps its 12 px inset at 14 px on that side and 18 px on the
+        // other.
+        for (hosts_shown, ai_shown, main, lower) in [
+            (false, false, (6.0, 6.0), (18.0, 18.0)),
+            (true, false, (2.0, 6.0), (14.0, 18.0)),
+            (false, true, (6.0, 2.0), (18.0, 14.0)),
+            (true, true, (2.0, 2.0), (14.0, 14.0)),
+        ] {
+            let (found_main, found_lower) = measure(hosts_shown, ai_shown);
+            let case = format!("hosts={hosts_shown} ai={ai_shown}");
+            assert_insets(found_main, main, &format!("{case} main"));
+            assert_insets(found_lower, lower, &format!("{case} lower"));
+        }
+    }
+
+    #[test]
+    fn split_hint_stays_below_the_new_groups_tab_row() {
+        let area = layout::Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 800.0,
+            h: 400.0,
+        };
+        let row = 44.0;
+        let group = GroupArea {
+            id: 0,
+            area,
+            panes: layout::Rect {
+                x: 10.0,
+                y: 64.0,
+                w: 800.0,
+                h: 356.0,
+            },
+        };
+        let expected = [
+            (
+                layout::Side::Left,
+                layout::Rect {
+                    x: 10.0,
+                    y: 64.0,
+                    w: 400.0,
+                    h: 356.0,
+                },
+            ),
+            (
+                layout::Side::Right,
+                layout::Rect {
+                    x: 410.0,
+                    y: 64.0,
+                    w: 400.0,
+                    h: 356.0,
+                },
+            ),
+            (
+                layout::Side::Top,
+                layout::Rect {
+                    x: 10.0,
+                    y: 64.0,
+                    w: 800.0,
+                    h: 156.0,
+                },
+            ),
+            (
+                layout::Side::Bottom,
+                layout::Rect {
+                    x: 10.0,
+                    y: 264.0,
+                    w: 800.0,
+                    h: 156.0,
+                },
+            ),
+        ];
+        for (side, rect) in expected {
+            let hint = split_hint_panes(area, side, row);
+            assert_eq!(hint, rect, "{side:?}");
+            assert!(
+                hint.y >= group.panes.y && hint.y + hint.h <= group.panes.y + group.panes.h,
+                "the preview must stay inside the group's panes: {hint:?}"
+            );
+            assert!(
+                !in_tab_rows([group], hint.x + 1.0, hint.y),
+                "the preview must not extend under a tab strip: {hint:?}"
+            );
         }
     }
 

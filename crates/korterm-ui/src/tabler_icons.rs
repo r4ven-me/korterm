@@ -19,6 +19,7 @@ const STYLE: &str = r#"
 image.korterm-icon-toolbar, image.korterm-icon-action {
     -gtk-icon-size: 22px;
 }
+image.korterm-icon-compact { -gtk-icon-size: 16px; }
 image.korterm-icon-host { -gtk-icon-size: 28px; }
 image.korterm-icon-picker { -gtk-icon-size: 30px; }
 image.korterm-icon { opacity: 1; }
@@ -115,6 +116,7 @@ fn preservable_unknown(icon: &str) -> bool {
 
 #[derive(Clone, Copy, Debug)]
 pub enum Role {
+    Compact,
     Toolbar,
     Action,
     Host,
@@ -124,6 +126,7 @@ pub enum Role {
 impl Role {
     fn size(self) -> i32 {
         match self {
+            Self::Compact => 16,
             Self::Toolbar | Self::Action => 22,
             Self::Host => 28,
             Self::Picker => 30,
@@ -132,6 +135,7 @@ impl Role {
 
     fn class(self) -> &'static str {
         match self {
+            Self::Compact => "korterm-icon-compact",
             Self::Toolbar => "korterm-icon-toolbar",
             Self::Action => "korterm-icon-action",
             Self::Host => "korterm-icon-host",
@@ -146,7 +150,13 @@ impl Role {
 }
 
 pub fn apply_role(image: &gtk4::Image, role: Role) {
-    for old in [Role::Toolbar, Role::Action, Role::Host, Role::Picker] {
+    for old in [
+        Role::Compact,
+        Role::Toolbar,
+        Role::Action,
+        Role::Host,
+        Role::Picker,
+    ] {
         image.remove_css_class(old.class());
     }
     image.add_css_class("korterm-icon");
@@ -164,9 +174,15 @@ pub(crate) fn set_interface_scale(percent: u32) {
 
 fn update_role_images(widget: &gtk4::Widget) {
     if let Some(image) = widget.downcast_ref::<gtk4::Image>() {
-        let role = [Role::Toolbar, Role::Action, Role::Host, Role::Picker]
-            .into_iter()
-            .find(|role| image.has_css_class(role.class()));
+        let role = [
+            Role::Compact,
+            Role::Toolbar,
+            Role::Action,
+            Role::Host,
+            Role::Picker,
+        ]
+        .into_iter()
+        .find(|role| image.has_css_class(role.class()));
         if let Some(role) = role {
             image.set_pixel_size(INTERFACE_SCALE.with(|scale| role.scaled_size(scale.get())));
         }
@@ -193,9 +209,13 @@ pub fn named_image(name: &str) -> gtk4::Image {
 
 /// Creates an icon-only button with the same size as nested action images.
 pub fn named_button(name: &str) -> gtk4::Button {
+    named_role_button(name, Role::Toolbar)
+}
+
+pub fn named_role_button(name: &str, role: Role) -> gtk4::Button {
     let button = gtk4::Button::new();
     let image = named_image(name);
-    apply_role(&image, Role::Toolbar);
+    apply_role(&image, role);
     button.set_child(Some(&image));
     button
 }

@@ -24,8 +24,18 @@ const STYLE: &str = r#"
 .ai-panel {
     background-color: #343b49;
     color: #d8dee9;
+    margin: 4px 6px 4px 0;
     border-radius: 10px;
     padding: 8px;
+}
+paned.ai-shown .session-strip {
+    margin-right: 2px;
+}
+paned.ai-shown .session-strip.lower-row {
+    margin-right: 14px;
+}
+paned.ai-shown .quick-bar {
+    margin-right: 2px;
 }
 .ai-panel .ai-toolbar button, .ai-panel .ai-header button,
 .ai-panel .ai-context button, .ai-panel .ai-header dropdown > button {
@@ -85,10 +95,15 @@ const STYLE: &str = r#"
     -gtk-icon-filter: none;
 }
 .ai-panel .ai-toolbar button.ai-capture-stop:not(:disabled):hover image { color: #fdfdff; }
-.ai-panel .ai-agent-row { margin: 0 2px; }
+/* The rows under the composer line up with it by their borders: the chips and the toolbar are
+   as wide as the composer, and are as tall as its toolbar buttons. The first icon button has no
+   start padding, so its icon begins where the composer's border does, as the Send button's
+   border ends where the composer's does. */
+.ai-panel .ai-agent-row { margin: 0; }
+.ai-panel .ai-toolbar > button:first-child { padding-left: 0; }
 .ai-panel .ai-agent-toggle {
-    min-height: 26px;
-    padding: 2px 10px;
+    min-height: 28px;
+    padding: 0 10px;
     border: 1px solid #4c566a;
     border-radius: 8px;
     background-image: none;
@@ -757,10 +772,8 @@ impl AiPanel {
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         widget.add_css_class("ai-panel");
         widget.set_visible(false);
-        widget.set_margin_top(4);
-        widget.set_margin_bottom(4);
-        widget.set_margin_start(2);
-        widget.set_margin_end(6);
+        // The margin round the panel is set in STYLE only: GTK adds a widget's margin property
+        // to the one of its CSS, so setting both doubled it.
 
         let chat_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         chat_header.add_css_class("ai-header");
@@ -856,7 +869,6 @@ impl AiPanel {
         let archive_scroll = gtk4::ScrolledWindow::builder()
             .child(&archive_list)
             .hscrollbar_policy(gtk4::PolicyType::Never)
-            .min_content_height(80)
             .max_content_height(280)
             .propagate_natural_height(true)
             .build();
@@ -1838,6 +1850,21 @@ impl Inner {
                         s.transfer_text(bound.session, &confirmed)
                     }
                 }) == Some(true);
+            if sent && run {
+                // The overlay removes its focused controls on idle. Restore focus afterwards,
+                // but never send subsequent keyboard input to a different terminal target.
+                let weak = Rc::downgrade(&inner);
+                glib::idle_add_local_once(move || {
+                    let Some(inner) = weak.upgrade() else { return };
+                    if inner.focused_bound() == Some(bound) {
+                        if let Some(ui) = inner.ui() {
+                            if !ui.confirmation_active() && !ui.quitting.get() {
+                                ui.area.grab_focus();
+                            }
+                        }
+                    }
+                });
+            }
             inner.set_status(if sent {
                 text(
                     "Command text queued once. Check the terminal before retrying.",
@@ -6258,11 +6285,17 @@ mod tests {
         });
         css.load_from_data(STYLE);
         let panel = AiPanel::new();
-        assert_eq!(panel.widget.margin_top(), 4);
-        assert_eq!(panel.widget.margin_bottom(), 4);
-        assert_eq!(panel.widget.margin_start(), 2);
-        assert_eq!(panel.widget.margin_end(), 6);
         assert!(panel.widget.has_css_class("ai-panel"));
+        // The margin round the panel comes from STYLE alone (4 px 6 px 4px 0).
+        for margin in [
+            panel.widget.margin_top(),
+            panel.widget.margin_bottom(),
+            panel.widget.margin_start(),
+            panel.widget.margin_end(),
+        ] {
+            assert_eq!(margin, 0);
+        }
+        assert!(STYLE.contains("margin: 4px 6px 4px 0;"));
         assert!(panel.inner.input.has_css_class("ai-input"));
         assert!(panel.inner.input_scroll.has_css_class("ai-composer"));
         assert!(panel.inner.scroll.has_css_class("ai-transcript"));
@@ -6290,7 +6323,8 @@ mod tests {
             window.present();
             gtk_settle();
             assert!(window.width() <= width);
-            assert!(toolbar.width() <= width - 24);
+            // The panel's 6 px margin at the window's edge and its 8 px padding on each side.
+            assert!(toolbar.width() <= width - 22);
             let mut child = toolbar.first_child();
             while let Some(widget) = child {
                 if widget.is_visible() {

@@ -354,8 +354,9 @@ fn session_restore_geometry_adds_second_row_only_for_active_stack() {
             .into_iter()
             .find(|area| area.id == id)
             .unwrap();
-        let expected =
-            (ROW_HEIGHT + ROW_GAP) * terminal.scale + (rows - 1.0) * ROW_HEIGHT * terminal.scale;
+        let expected = ((chrome::tab_rows_total_height(terminal.scale, rows > 1.0) + ROW_GAP)
+            * terminal.scale)
+            .round();
         assert!((area.panes.y - area.area.y - expected).abs() < 0.001);
         assert!((area.area.h - area.panes.h - expected).abs() < 0.001);
     };

@@ -898,9 +898,9 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
             "win.select-all",
         ),
         context_item(
-            crate::i18n::text("Split side by side", "Разделить по горизонтали"),
-            "korterm-tabler-columns-2-symbolic",
-            "win.split-side",
+            crate::i18n::text("New tab", "Новая вкладка"),
+            "korterm-tabler-square-plus-symbolic",
+            "win.new-tab",
         ),
         context_item(
             crate::i18n::text("Split one above another", "Разделить по вертикали"),
@@ -908,9 +908,9 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
             "win.split-stack",
         ),
         context_item(
-            crate::i18n::text("New tab", "Новая вкладка"),
-            "korterm-tabler-square-plus-symbolic",
-            "win.new-tab",
+            crate::i18n::text("Split side by side", "Разделить по горизонтали"),
+            "korterm-tabler-columns-2-symbolic",
+            "win.split-side",
         ),
     ];
     // Swapping panes only makes sense with several, and only towards a side that has a neighbour.
