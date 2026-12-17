@@ -416,31 +416,28 @@ window.korterm-modal-window.korterm-own-colors button.flat:hover {
     color: #fdfdfd;
 }
 window.korterm-modal-window.korterm-own-colors switch {
-    background-image: linear-gradient(#2e3440, #2e3440);
-    background-color: #5b6780;
-    background-repeat: no-repeat;
-    background-position: center;
-    background-size: 44px 20px;
-    background-clip: content-box;
-    background-origin: content-box;
-    border: 1px solid transparent;
+    background-image: none;
+    background-color: #2e3440;
+    background-clip: padding-box;
+    border: 1px solid #81a1c1;
     border-image: none;
     border-radius: 9999px;
     box-shadow: none;
     outline: none;
     padding: 2px;
-    /* The 52 x 28 px widget is the click target; the content box draws a 46 x 22 px pill. */
+    /* Draw the pill with a real rounded border, not a rectangular background overlay. */
     min-width: 46px;
     min-height: 22px;
 }
-window.korterm-modal-window.korterm-own-colors switch:hover {
-    background-color: #81a1c1;
-}
+
 window.korterm-modal-window.korterm-own-colors switch:checked {
     background-image: none;
     background-color: #88c0d0;
-    border-color: transparent;
+    border-color: #88c0d0;
     box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors switch:hover {
+    border-color: #8fbcbb;
 }
 window.korterm-modal-window.korterm-own-colors switch > slider {
     background-image: none;
@@ -1564,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn preference_switch_style_keeps_hit_target_and_shortens_the_pill() {
+    fn preference_switch_style_keeps_hit_target_and_rounded_border() {
         let block = |selector: &str| -> &str {
             let start = STYLE.find(selector).expect("selector in CSS");
             let open = STYLE[start..].find('{').expect("opening brace") + start;
@@ -1575,20 +1572,27 @@ mod tests {
         assert!(track.contains("min-width: 46px;"));
         assert!(track.contains("min-height: 22px;"));
         assert!(track.contains("padding: 2px;"));
-        assert!(track.contains("border: 1px solid transparent;"));
-        assert!(track.contains("background-size: 44px 20px;"));
-        assert!(track.contains("background-clip: content-box;"));
+        assert!(track.contains("border: 1px solid #81a1c1;"));
+        assert!(track.contains("border-radius: 9999px;"));
+        assert!(track.contains("background-image: none;"));
+        assert!(track.contains("background-clip: padding-box;"));
+        assert!(!track.contains("background-size:"));
+        let hover = block("window.korterm-modal-window.korterm-own-colors switch:hover {");
+        assert!(hover.contains("border-color: #8fbcbb;"));
+        let checked = block("window.korterm-modal-window.korterm-own-colors switch:checked {");
+        assert!(checked.contains("border-color: #88c0d0;"));
+        assert!(STYLE.find("switch:hover {") > STYLE.find("switch:checked {"));
         let slider = block("window.korterm-modal-window.korterm-own-colors switch > slider {");
         assert!(slider.contains("min-width: 16px;"));
         assert!(slider.contains("min-height: 16px;"));
         assert!(slider.contains("margin: 3px;"));
-        // The widget keeps a 52 x 28 px target while the content box draws a 46 x 22 px pill.
+        // Keep the existing 52 x 28 px click target.
         let target_width = 46.0 + 2.0 * 2.0 + 2.0 * 1.0;
         let target_height = 22.0 + 2.0 * 2.0 + 2.0 * 1.0;
         assert!(target_width >= 28.0 && target_height >= 28.0);
         assert_eq!(target_width, 52.0);
         assert_eq!(target_height, 28.0);
-        // The 3 px slider margin keeps the knob 3 px inside each edge of the pill.
+        // The slider margin leaves a 16 px knob in the 22 px content height.
         assert_eq!(46.0 - 2.0 * 3.0, 40.0);
         assert_eq!(22.0 - 2.0 * 3.0, 16.0);
     }

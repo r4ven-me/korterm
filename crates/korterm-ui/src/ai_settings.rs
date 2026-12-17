@@ -219,6 +219,15 @@ fn profile_editor(
             let Some(body) = body.upgrade() else {
                 return;
             };
+            let root = body.root();
+            let restore_focus = root
+                .as_ref()
+                .is_some_and(|root| root.focus().is_some_and(|focus| focus.is_ancestor(&body)));
+            // Removing the focused form lets GTK advance focus to the bottom of the
+            // dialog and scroll there. Clear it before removal, then focus the new form.
+            if restore_focus {
+                root.as_ref().unwrap().set_focus(None::<&gtk4::Widget>);
+            }
             while let Some(child) = body.first_child() {
                 body.remove(&child);
             }
@@ -226,7 +235,11 @@ fn profile_editor(
                 let rebuild_slot = rebuild_slot.clone();
                 Rc::new(move || invoke_rebuild(&rebuild_slot))
             };
-            body.append(&form(&profiles, &selected, &save, &state, &edit, &again));
+            let next = form(&profiles, &selected, &save, &state, &edit, &again);
+            body.append(&next);
+            if restore_focus {
+                next.child_focus(gtk4::DirectionType::TabForward);
+            }
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild));
@@ -2362,6 +2375,76 @@ mod tests {
             }
         }
         window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a GTK display; run only on the test VM"]
+    fn gtk_profile_switch_keeps_focus_and_scroll_at_top() {
+        gtk4::init().expect("GTK display");
+        let profiles = Rc::new(RefCell::new(Profiles::default()));
+        let mut second = profiles.borrow().list()[0].clone();
+        second.id = "scroll-test-second".into();
+        second.name = "Second".into();
+        profiles.borrow_mut().upsert(second);
+        let state = Rc::new(RefCell::new(Settings::default()));
+        let edit: Edit = Rc::new(|_| {});
+        let save: Rc<dyn Fn()> = Rc::new(|| {});
+        let editor = profile_editor(&state, &edit, profiles, save);
+        let scroll = gtk4::ScrolledWindow::builder()
+            .child(&editor)
+            .vexpand(true)
+            .build();
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        column.append(&scroll);
+        column.append(&gtk4::Button::with_label("Close"));
+        let window = gtk4::Window::builder()
+            .default_width(620)
+            .default_height(640)
+            .child(&column)
+            .build();
+        let pump = || {
+            let until = std::time::Instant::now() + Duration::from_millis(250);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        window.present();
+        pump();
+        for index in [1, 0, 1, 0] {
+            let tabs = editor
+                .first_child()
+                .unwrap()
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::Notebook>()
+                .unwrap();
+            let grid = tabs
+                .nth_page(Some(0))
+                .unwrap()
+                .first_child()
+                .unwrap()
+                .downcast::<gtk4::Grid>()
+                .unwrap();
+            let picker = grid
+                .child_at(1, 0)
+                .unwrap()
+                .downcast::<gtk4::DropDown>()
+                .unwrap();
+            assert!(picker.grab_focus());
+            scroll.vadjustment().set_value(0.0);
+            pump();
+            picker.set_selected(index);
+            pump();
+            let focus = GtkWindowExt::focus(&window).expect("focus restored");
+            assert!(focus.is_ancestor(&editor));
+            assert!(
+                scroll.vadjustment().value() < 1.0,
+                "profile switch scrolled to {}",
+                scroll.vadjustment().value()
+            );
+        }
+        window.destroy();
     }
 
     #[test]

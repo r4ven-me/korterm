@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Keep keyboard focus in the assistant profile editor when switching profiles instead of letting focus removal scroll the settings dialog to the bottom.
+
+- Draw preferences switches with a continuous rounded border and show the profile settings path without text selection or keyboard focus.
+
 - Allow adding missing signed package assets to existing Forgejo releases, verifying same-name remote files before upload without overwriting assets or release metadata.
 
 - Select release API credentials by host: `FORGEJO_PUBLIC_TOKEN` for the public Git server and `FORGEJO_TOKEN` for the internal Forgejo server, without credential fallback.

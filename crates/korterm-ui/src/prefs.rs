@@ -1292,6 +1292,17 @@ fn choice(options: &[&str], selected: u32, on_change: impl Fn(u32) + 'static) ->
     dropdown
 }
 
+fn settings_path_label(path: &str) -> gtk4::Label {
+    let label = gtk4::Label::new(Some(path));
+    label.set_xalign(0.0);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    label.set_selectable(false);
+    label.set_focusable(false);
+    label.set_hexpand(true);
+    label
+}
+
 pub(crate) fn switch(on: bool, on_change: impl Fn(bool) + 'static) -> gtk4::Switch {
     let switch = gtk4::Switch::new();
     switch.set_active(on);
@@ -1500,12 +1511,7 @@ fn profiles_page(
         || text("Unavailable", "Недоступен").to_string(),
         |path| path.display().to_string(),
     );
-    let path_label = gtk4::Label::new(Some(&path_text));
-    path_label.set_xalign(0.0);
-    path_label.set_wrap(true);
-    path_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    path_label.set_selectable(true);
-    path_label.set_hexpand(true);
+    let path_label = settings_path_label(&path_text);
     row(
         &active_grid,
         1,
@@ -2764,6 +2770,23 @@ mod tests {
         while glib::MainContext::default().iteration(false) {}
         assert!(captured_weak.upgrade().is_none());
         assert!(slot_for_check.upgrade().is_none());
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_settings_path_is_read_only_without_selection_or_keyboard_focus() {
+        gtk4::init().unwrap();
+        let label = settings_path_label("/example/config.yaml");
+        assert_eq!(label.text(), "/example/config.yaml");
+        assert!(!label.is_selectable());
+        assert!(!label.is_focusable());
+        assert!(label.wraps());
+        let window = gtk4::Window::builder().child(&label).build();
+        window.present();
+        while glib::MainContext::default().iteration(false) {}
+        assert_eq!(label.selection_bounds(), None);
+        assert!(!label.grab_focus());
+        window.destroy();
     }
 
     #[test]
