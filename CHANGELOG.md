@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.7
+
 - Indent SSH cards inside groups by an additional 10 px to make nesting clearer, retaining their right alignment.
 
 - Apply empty-row double-click and middle-click tab preferences immediately; preserve subordinate tab insets beside either side panel, keep split previews below the tab row, and order terminal menu actions as New tab, stacked split, side-by-side split.
