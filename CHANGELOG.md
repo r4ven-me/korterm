@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.10
+
 - Make preference switches about 20% smaller while keeping a 28 px clickable height.
 
 - Match the assistant target and model popups to the conversation menu, with readable target widths, wrapped long labels and scrolling for long lists.
