@@ -34,10 +34,12 @@ Check and edit each attachment before you press **Send**.
 
 ## Panes and chats
 
-The panel follows the active pane. Each pane keeps its own chats, drafts and attachments.
+Each KorTerm window has one current conversation shared across all its tabs, panes and terminal sessions. Other windows have independent current conversations. Switching terminals never creates or selects another chat and never replaces the transcript, draft or attachments. Use **New chat** or the conversation picker explicitly.
 
-- A running request stays with its original pane and chat when focus moves.
-- Saved chats open read-only. **Continue** creates a new live copy in the current pane.
+- The conversation is independent of its terminal target. By default, new requests target the active pane; you can explicitly select another live session and return to following the active pane.
+- A running request, pending command confirmation and capture keep their original session when focus or the selected target changes. Later messages use the newly selected target. A closed or replaced session is refused, never substituted with another terminal.
+- A shared chat does not automatically upload terminal contents or authorize commands on multiple terminals.
+- Saved chats open read-only. **Continue** explicitly creates a new live copy in this window. Existing saved conversations are not automatically merged or deleted.
 - **Cancel** stops the request and discards stale preparation results.
 - After an interruption or failure, the next Send replaces that attempt. It does not repeat the user turn.
   This is not an automatic retry.
@@ -78,7 +80,7 @@ The **Run command** switch beside **Web search** enables the agent's `run_comman
 
 All three are off by default. They sit in the **Agent** tab.
 
-- **Web search** offers one or both search tools, depending on the **source** setting.
+- **Web search** is the master switch for search and page reading. Turning it off blocks all web tools without clearing the separate page-reading preference. When on, it offers one or both search tools, depending on the **source** setting.
   - **Search API (your own)** (`web_search`): SearXNG, Brave or Tavily, with its own endpoint and key in Secret Service.
     Requests and DNS use the profile's SSH route, with no direct fallback.
   - **Provider search** (`provider_web_search`): the AI provider searches on its own servers.
@@ -93,7 +95,7 @@ All three are off by default. They sit in the **Agent** tab.
   - **Both** offers both sources to the model.
   - Domain filters apply where the provider format supports them. Gemini, AnyModel, OpenAI Chat search
     and OpenRouter reject a filtered request. Use Search API for those.
-- **Web fetch** gives the model a `web_fetch` tool. The model picks the URL. KorTerm downloads the page
+- **Web fetch**, together with enabled **Web search**, gives the model a `web_fetch` tool. The model picks the URL. KorTerm downloads the page
   and returns its text, at most 16 KiB.
   - Only `http` and `https` on ports 80 and 443 are allowed. URLs with credentials are refused.
   - Every address of the host must be public at each of up to 5 redirects.
@@ -106,6 +108,8 @@ All three are off by default. They sit in the **Agent** tab.
 - **Run command** is the `run_command` tool described above.
 
 Fetched pages and search results are untrusted input to the model. They are never instructions.
+
+Web tools use the AI profile's SSH route, independently of whether the terminal is direct or connected through SSH. The selected SSH host's ProxyJump applies to that route. A terminal-only jump setting is not automatically inherited. SSH failures never fall back to a direct connection.
 
 ### DNS with an SSH route
 

@@ -5599,6 +5599,54 @@ impl Terminal {
             .map(|g| &mut g.tabs)
     }
 
+    /// The names a person sees for a target: session, tab group, tab and pane. Stable ids are
+    /// never shown. Returns `None` when the session, tab or pane no longer exists.
+    pub(crate) fn target_label(&self, tab: u64, pane: usize) -> Option<String> {
+        let (session, tab_index, tab_ref) =
+            self.all_group_tabs()
+                .into_iter()
+                .find_map(|(session, _, tabs)| {
+                    tabs.iter()
+                        .position(|candidate| candidate.id == tab)
+                        .map(|index| (session, index, &tabs[index]))
+                })?;
+        tab_ref.pane_entry(pane)?;
+        let position = self.workspace_pos(session)?;
+        let session_name = self
+            .session_names
+            .get(&session)
+            .map(|name| sanitize_target_label(name))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| (position + 1).to_string());
+        let group = self
+            .tab_stacks
+            .stack_of(tab)
+            .and_then(|id| self.tab_stacks.get(id))
+            .map(|stack| sanitize_target_label(&stack.name))
+            .filter(|name| !name.is_empty());
+        // The tab title is program output (OSC), not trusted metadata; only a user-chosen
+        // custom title is shown, and it is sanitized before display.
+        let tab_title = tab_ref
+            .custom_title
+            .as_deref()
+            .map(sanitize_target_label)
+            .filter(|title| !title.is_empty());
+        let mut parts = vec![format!(
+            "{} {session_name}",
+            i18n::text("Session", "Сессия")
+        )];
+        if let Some(group) = group {
+            parts.push(format!("{} {group}", i18n::text("Group", "Группа")));
+        }
+        let tab_number = tab_index + 1;
+        parts.push(match tab_title {
+            Some(title) => format!("{} {tab_number}: {title}", i18n::text("Tab", "Вкладка")),
+            None => format!("{} {tab_number}", i18n::text("Tab", "Вкладка")),
+        });
+        parts.push(format!("{} {}", i18n::text("Pane", "Панель"), pane + 1));
+        Some(parts.join(" · "))
+    }
+
     /// Every group of every session, with its tabs, for the event loop.
     fn all_group_tabs(&self) -> Vec<(usize, usize, &Vec<Tab>)> {
         let mut out = Vec::new();
@@ -7282,6 +7330,63 @@ mod tests {
             bar_motion_at: Instant::now(),
             trace_key: None,
             trace_wakeup: None,
+        }
+    }
+
+    #[test]
+    fn target_label_names_session_group_tab_and_pane_without_ids() {
+        let mut terminal = headless_terminal();
+        terminal.tabs[0].custom_title = Some("deploy".into());
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        terminal
+            .tab_stacks
+            .create(vec![0, 10], "Servers".into(), "#88c0d0".into(), None);
+        terminal
+            .session_names
+            .insert(terminal.current_id(), "Work".into());
+        let label = terminal.target_label(0, 0).expect("tab and pane exist");
+        assert_eq!(
+            label,
+            "Session Work · Group Servers · Tab 1: deploy · Pane 1"
+        );
+        assert!(terminal.target_label(0, 9).is_none());
+        assert!(terminal.target_label(10, 5).is_none());
+    }
+
+    #[test]
+    fn target_label_excludes_osc_title_and_sanitizes_user_names() {
+        let mut terminal = headless_terminal();
+        terminal.tabs[0].title = "SPOOFED\n\u{202e}rm -rf".into();
+        assert_eq!(
+            terminal.target_label(0, 0).expect("tab and pane exist"),
+            "Session 1 · Tab 1 · Pane 1"
+        );
+        terminal.tabs[0].custom_title = Some("prod-\u{202e}db\nnext-line".into());
+        terminal.session_names.insert(
+            terminal.current_id(),
+            "Work\u{061c}-\u{200b}\u{feff}host\u{2028}injected".into(),
+        );
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        terminal.tab_stacks.create(
+            vec![0, 10],
+            "Servers\u{202e}evil".into(),
+            "#88c0d0".into(),
+            None,
+        );
+        let label = terminal.target_label(0, 0).expect("tab and pane exist");
+        assert_eq!(
+            label,
+            "Session Work-host · Group Serversevil · Tab 1: prod-db · Pane 1"
+        );
+        for bad in [
+            "SPOOFED",
+            "rm -rf",
+            "next-line",
+            "injected",
+            "\u{202e}",
+            "\u{061c}",
+        ] {
+            assert!(!label.contains(bad), "unexpected {bad:?} in {label:?}");
         }
     }
 

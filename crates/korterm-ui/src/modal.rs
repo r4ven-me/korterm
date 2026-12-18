@@ -424,10 +424,11 @@ window.korterm-modal-window.korterm-own-colors switch {
     border-radius: 9999px;
     box-shadow: none;
     outline: none;
-    padding: 2px;
+    /* Transparent vertical padding keeps the clickable area at 28 px high, as required. */
+    padding: 4px 2px;
     /* Draw the pill with a real rounded border, not a rectangular background overlay. */
-    min-width: 46px;
-    min-height: 22px;
+    min-width: 37px;
+    min-height: 18px;
 }
 
 window.korterm-modal-window.korterm-own-colors switch:checked {
@@ -445,9 +446,9 @@ window.korterm-modal-window.korterm-own-colors switch > slider {
     border: none;
     border-radius: 9999px;
     box-shadow: none;
-    min-width: 16px;
-    min-height: 16px;
-    margin: 3px;
+    min-width: 13px;
+    min-height: 13px;
+    margin: 2px;
 }
 window.korterm-modal-window.korterm-own-colors switch:checked > slider {
     background-color: #fbfdf7;
@@ -1569,9 +1570,9 @@ mod tests {
             &STYLE[open..end]
         };
         let track = block("window.korterm-modal-window.korterm-own-colors switch {");
-        assert!(track.contains("min-width: 46px;"));
-        assert!(track.contains("min-height: 22px;"));
-        assert!(track.contains("padding: 2px;"));
+        assert!(track.contains("min-width: 37px;"));
+        assert!(track.contains("min-height: 18px;"));
+        assert!(track.contains("padding: 4px 2px;"));
         assert!(track.contains("border: 1px solid #81a1c1;"));
         assert!(track.contains("border-radius: 9999px;"));
         assert!(track.contains("background-image: none;"));
@@ -1583,18 +1584,13 @@ mod tests {
         assert!(checked.contains("border-color: #88c0d0;"));
         assert!(STYLE.find("switch:hover {") > STYLE.find("switch:checked {"));
         let slider = block("window.korterm-modal-window.korterm-own-colors switch > slider {");
-        assert!(slider.contains("min-width: 16px;"));
-        assert!(slider.contains("min-height: 16px;"));
-        assert!(slider.contains("margin: 3px;"));
-        // Keep the existing 52 x 28 px click target.
-        let target_width = 46.0 + 2.0 * 2.0 + 2.0 * 1.0;
-        let target_height = 22.0 + 2.0 * 2.0 + 2.0 * 1.0;
-        assert!(target_width >= 28.0 && target_height >= 28.0);
-        assert_eq!(target_width, 52.0);
-        assert_eq!(target_height, 28.0);
-        // The slider margin leaves a 16 px knob in the 22 px content height.
-        assert_eq!(46.0 - 2.0 * 3.0, 40.0);
-        assert_eq!(22.0 - 2.0 * 3.0, 16.0);
+        assert!(slider.contains("min-width: 13px;"));
+        assert!(slider.contains("min-height: 13px;"));
+        assert!(slider.contains("margin: 2px;"));
+        // The track is about 20% smaller than before (46 x 22 px); the knob keeps a 2 px inset.
+        // Track 37 x 18 px plus 5 px vertical padding gives 28 px of hit height.
+        assert_eq!(18.0 + 2.0 * 4.0 + 2.0 * 1.0, 28.0);
+        assert_eq!(37.0 - 2.0 * 2.0, 33.0);
     }
 
     #[test]

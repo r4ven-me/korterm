@@ -12,6 +12,7 @@ Built on `alacritty_terminal` and GTK 4 with OpenGL. It fits Cinnamon and stays 
 - Built-in themes: Kornord, Solarized, Dracula, Gruvbox. Your own themes are YAML files.
 - Tabs, split panes, search in scrollback, rounded window.
 - Optional plugins, off by default: SSH hosts, quick commands, session recording, AI assistant.
+- One current AI conversation per window, shared across its tabs, panes and sessions. Switching terminals never starts a new chat. The user explicitly creates or selects conversations; terminal actions target the active pane by default or an explicitly selected session, with in-flight actions pinned to their original target.
 
 ## Install
 

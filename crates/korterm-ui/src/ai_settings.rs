@@ -131,8 +131,9 @@ fn profile_entry(text: &str, on_commit: impl Fn(String) + Clone + 'static) -> gt
 }
 
 thread_local! {
-    /// Set by the two agent switches of this window, so the next save keeps their value.
+    /// Set by permission switches in this window, so the next save keeps their value.
     static AGENT_FLAGS_CHANGED: Cell<bool> = const { Cell::new(false) };
+    static FETCH_FLAG_CHANGED: Cell<bool> = const { Cell::new(false) };
     // Shared by all panel/settings instances on GTK's main thread. A later re-enable
     // must not revive confirmations opened before an explicit permission revocation.
     static COMMAND_AUTHORIZATION_GENERATION: Cell<u64> = const { Cell::new(0) };
@@ -156,28 +157,7 @@ pub fn configure(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
             .map(|path| Profiles::load(path).unwrap_or_default())
             .unwrap_or_default(),
     ));
-    let save: Rc<dyn Fn()> = {
-        let profiles = Rc::clone(&profiles);
-        let path = path.clone();
-        Rc::new(move || {
-            let Some(path) = &path else {
-                return;
-            };
-            // The two agent switches of the chat panel write ai.yaml on their own. Keep their
-            // value from the file, unless this window changed one of them.
-            if !AGENT_FLAGS_CHANGED.with(|changed| changed.replace(false)) {
-                if let Ok(disk) = Profiles::load(path) {
-                    let mut profiles = profiles.borrow_mut();
-                    profiles.agent.web_search.enabled = disk.agent.web_search.enabled;
-                    profiles.agent.run_command = disk.agent.run_command;
-                    profiles.agent.web_fetch = disk.agent.web_fetch;
-                }
-            }
-            if let Err(err) = profiles.borrow().save(path) {
-                eprintln!("korterm: cannot save the AI profiles: {err}");
-            }
-        })
-    };
+    let save = profile_save_callback(&profiles, path);
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     column.append(&crate::plugins::startup_panel_bar(
@@ -187,6 +167,34 @@ pub fn configure(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     ));
     column.append(&profile_editor(state, edit, profiles, save));
     column.upcast()
+}
+
+fn profile_save_callback(
+    profiles: &Rc<RefCell<Profiles>>,
+    path: Option<std::path::PathBuf>,
+) -> Rc<dyn Fn()> {
+    let profiles = Rc::clone(profiles);
+    Rc::new(move || {
+        let Some(path) = &path else {
+            return;
+        };
+        // A fetch toggle must not overwrite search/command permissions changed in the panel.
+        let agent_changed = AGENT_FLAGS_CHANGED.with(|changed| changed.replace(false));
+        let fetch_changed = FETCH_FLAG_CHANGED.with(|changed| changed.replace(false));
+        if let Ok(disk) = Profiles::load(path) {
+            let mut profiles = profiles.borrow_mut();
+            if !agent_changed {
+                profiles.agent.web_search.enabled = disk.agent.web_search.enabled;
+                profiles.agent.run_command = disk.agent.run_command;
+            }
+            if !fetch_changed {
+                profiles.agent.web_fetch = disk.agent.web_fetch;
+            }
+        }
+        if let Err(err) = profiles.borrow().save(path) {
+            eprintln!("korterm: cannot save the AI profiles: {err}");
+        }
+    })
 }
 
 fn profile_editor(
@@ -1601,6 +1609,7 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
         let save = Rc::clone(save);
         fetch_enabled.connect_active_notify(move |switch| {
             profiles.borrow_mut().agent.web_fetch = switch.is_active();
+            FETCH_FLAG_CHANGED.with(|changed| changed.set(true));
             save();
         });
     }
@@ -1611,8 +1620,8 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
     fetch_enabled.update_property(&[gtk4::accessible::Property::Label(fetch_label)]);
     row(&web, 9, fetch_label, &fetch_enabled);
     let fetch_hint = gtk4::Label::new(Some(text(
-        "Separate permission, off by default. Reads HTML/text without JavaScript or cookies. Domain filters also apply to pages. Attachments disable both search and page reading. With SSH, DNS runs on the SSH host (requires getent); failures never use a direct connection.",
-        "Отдельное разрешение, по умолчанию выключено. Читает HTML/текст без JavaScript и cookies. Фильтры доменов действуют и для страниц. Вложения отключают поиск и чтение страниц. При SSH DNS выполняется на SSH-хосте (нужен getent); прямого подключения при ошибке нет.",
+        "Additional permission, off by default; requires Web search to be on. Reads HTML/text without JavaScript or cookies. Domain filters also apply to pages. Attachments disable both search and page reading. With SSH, DNS runs on the SSH host (requires getent); failures never use a direct connection.",
+        "Дополнительное разрешение, по умолчанию выключено; требует включённого веб-поиска. Читает HTML/текст без JavaScript и cookies. Фильтры доменов действуют и для страниц. Вложения отключают поиск и чтение страниц. При SSH DNS выполняется на SSH-хосте (нужен getent); прямого подключения при ошибке нет.",
     )));
     fetch_hint.set_xalign(0.0);
     fetch_hint.set_wrap(true);
@@ -2215,6 +2224,47 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn gtk_web_fetch_permission_survives_save_and_reopen() {
+        gtk4::init().expect("GTK display");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ai.yaml");
+        Profiles::default().save(&path).unwrap();
+        AGENT_FLAGS_CHANGED.with(|changed| changed.set(false));
+        for enabled in [true, false] {
+            let profiles = Rc::new(RefCell::new(Profiles::load(&path).unwrap()));
+            let save = profile_save_callback(&profiles, Some(path.clone()));
+            let widget = agent_preferences(&profiles, &save);
+            let mut children = Vec::new();
+            descendants(&widget, &mut children);
+            let fetch = children
+                .iter()
+                .find(|widget| widget.widget_name() == "ai-web-fetch-enabled")
+                .unwrap()
+                .downcast_ref::<gtk4::Switch>()
+                .unwrap();
+            assert_eq!(fetch.is_active(), !enabled);
+            profiles.borrow_mut().agent.run_command = true;
+            profiles.borrow_mut().agent.web_search.enabled = true;
+            fetch.set_active(enabled);
+            let stored = Profiles::load(&path).unwrap();
+            assert!(!stored.agent.run_command);
+            assert!(!stored.agent.web_search.enabled);
+            assert_eq!(Profiles::load(&path).unwrap().agent.web_fetch, enabled);
+            save();
+            assert_eq!(Profiles::load(&path).unwrap().agent.web_fetch, enabled);
+        }
+        // Unrelated saves must still preserve permissions changed by another panel.
+        let profiles = Rc::new(RefCell::new(Profiles::load(&path).unwrap()));
+        let save = profile_save_callback(&profiles, Some(path.clone()));
+        let mut disk = Profiles::load(&path).unwrap();
+        disk.agent.web_fetch = true;
+        disk.save(&path).unwrap();
+        save();
+        assert!(Profiles::load(&path).unwrap().agent.web_fetch);
     }
 
     #[test]

@@ -32,6 +32,11 @@ You get an answer within a week. KorTerm is a personal project, so fix times var
    session-recording or project-file upload and no model file or shell tools, apart from the
   default-off agent tools described below. Treat terminal output,
   project contents and provider responses as untrusted data, not authorization.
+- The current AI conversation belongs to a window, not a terminal pane. Switching terminals preserves
+  the conversation and never grants access to their contents. New requests use the active pane by
+  default or the user's explicit target selection. In-flight requests, command confirmations and
+  captures keep their original session identity; closed/replaced targets fail closed, never retarget.
+  Shared conversation state does not authorize broadcast input or implicit scrollback/file uploads.
 - Shell integration and shell proofs remain removed. Card Insert and Run have independent, default-off permissions.
   Insert is immediate and does not ask for confirmation or append Enter.
   Run always confirms one immutable string and one session instance, then appends one carriage return.
@@ -39,7 +44,8 @@ You get an answer within a week. KorTerm is a personal project, so fix times var
   Agent commands use the same PTY path; they cannot start a separate local shell or switch session instances.
   Cancellation, changed targets and revoked permissions invalidate pending agent approvals.
   After user confirmation, `run_command` starts a bounded PTY capture right before queueing input and attaches newly produced output (with auto-settle and explicit Send now / Skip output controls) as untrusted tool data; completion and exit status remain unknown without shell integration, secret masking runs before truncation, and `web_search`, `provider_web_search` and `web_fetch` stay disabled for the rest of the live chat once terminal output is attached. There is no retry or broadcast, and no prior scrollback is read.
-- The default-off agent `web_search` and `web_fetch` permissions are separate opt-ins. Their output is
+- The default-off Web search switch gates all web tools. `web_fetch` additionally requires its own
+  default-off permission; disabling Web search does not erase that preference. Their output is
   untrusted input to the model, not authorization.
   - Search API (`web_search`): only the explicit query goes to the configured SearXNG, Brave or Tavily endpoint, with
     its own key (Secret Service) and the profile's SSH route; no direct fallback.

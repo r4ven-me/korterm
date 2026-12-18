@@ -263,7 +263,7 @@ impl ProviderSearchClient {
     }
 
     fn parse(&self, value: &Value, settings: &WebSearchSettings) -> Result<String, String> {
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|error| !error.is_null()) {
             return Err("the provider reported a search error".into());
         }
         let mut text = String::new();
@@ -560,6 +560,66 @@ mod tests {
             serde_json::from_str::<Value>(&body).unwrap()["query"],
             "test query"
         );
+    }
+
+    #[test]
+    fn responses_search_accepts_null_or_absent_error() {
+        let profile = crate::Profile {
+            search_adapter: SearchAdapter::OpenaiResponses,
+            ..Default::default()
+        };
+        let client = ProviderSearchClient::new(&profile, None, None);
+        let settings = WebSearchSettings::default();
+        let mut reply = json!({
+            "status": "completed",
+            "error": null,
+            "output": [
+                {"type": "web_search_call", "status": "completed"},
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": "search ok"}
+                ]}
+            ]
+        });
+        assert!(client
+            .parse(&reply, &settings)
+            .unwrap()
+            .contains("search ok"));
+        reply.as_object_mut().unwrap().remove("error");
+        assert!(client
+            .parse(&reply, &settings)
+            .unwrap()
+            .contains("search ok"));
+
+        reply["error"] = Value::Null;
+        reply["status"] = json!("failed");
+        assert_eq!(
+            client.parse(&reply, &settings).unwrap_err(),
+            "provider search did not complete"
+        );
+    }
+
+    #[test]
+    fn responses_search_rejects_non_null_errors_without_echoing_them() {
+        let profile = crate::Profile {
+            search_adapter: SearchAdapter::OpenaiResponses,
+            ..Default::default()
+        };
+        let client = ProviderSearchClient::new(&profile, None, None);
+        let settings = WebSearchSettings::default();
+        for error in [
+            json!({"message": "sensitive provider detail"}),
+            json!("sensitive provider detail"),
+            json!({}),
+            json!(false),
+            json!(0),
+            json!([]),
+        ] {
+            let reply = json!({"status": "completed", "error": error});
+            assert_eq!(
+                client.parse(&reply, &settings).unwrap_err(),
+                "the provider reported a search error"
+            );
+        }
     }
 
     #[test]

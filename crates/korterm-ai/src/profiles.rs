@@ -230,7 +230,7 @@ pub struct AgentSettings {
     pub max_steps: u32,
     #[serde(rename = "web-search")]
     pub web_search: WebSearchSettings,
-    /// Fetch public pages. Separate from the selected search source; off by default.
+    /// Fetch public pages when web search is enabled. Additional opt-in; off by default.
     #[serde(rename = "web-fetch")]
     pub web_fetch: bool,
     /// Model-requested terminal input. Separate from command-card permissions.
@@ -337,7 +337,7 @@ impl AgentSettings {
 
     /// Whether any tool is on; only then does a request carry tools.
     pub fn any_tool(&self) -> bool {
-        self.web_search.enabled || self.web_fetch || self.run_command
+        self.web_search.enabled || self.run_command
     }
 }
 

@@ -130,8 +130,8 @@ paned.ai-shown .quick-bar {
 .ai-panel .ai-tool-note { font-size: 0.85em; color: #c5ccd9; margin: 0 8px; }
 .ai-panel .dim-label { color: #c5ccd9; opacity: 1; }
 .ai-panel .ai-context { font-size: 0.9em; }
-.ai-panel .ai-profile-picker { font-size: 0.85em; min-width: 0; }
-.ai-panel .ai-profile-picker > button { padding: 2px 6px; }
+.ai-panel .ai-profile-picker { min-width: 0; }
+.ai-panel .ai-profile-picker > button { font-size: 0.85em; padding: 2px 6px; }
 popover.ai-dialog-menu > contents {
     background-color: #2e3440;
     color: #d8dee9;
@@ -148,7 +148,7 @@ popover.ai-dialog-menu > arrow {
 .ai-dialog-menu label { color: #d8dee9; }
 .ai-dialog-menu row { background: transparent; color: #d8dee9; }
 .ai-dialog-menu row:hover { background-color: #434c5e; }
-popover.ai-dialog-menu button {
+.ai-panel popover.ai-dialog-menu button {
     background: transparent;
     color: #d8dee9;
     min-height: 28px;
@@ -156,7 +156,8 @@ popover.ai-dialog-menu button {
     border: none;
     border-radius: 6px;
 }
-popover.ai-dialog-menu button:hover { background-color: #434c5e; color: #eceff4; }
+.ai-panel popover.ai-dialog-menu button:hover { background-color: #434c5e; color: #eceff4; }
+.ai-panel popover.ai-dialog-menu button label { color: inherit; }
 .ai-dialog-menu .ai-archive-binding { font-size: 0.85em; }
 /* The collapsed DropDown contains a row. Its theme hover must not paint a second
    rectangle behind the label while the arrow keeps the button's background. */
@@ -167,20 +168,25 @@ popover.ai-dialog-menu button:hover { background-color: #434c5e; color: #eceff4;
     padding: 0;
     color: inherit;
 }
+/* The model picker's popup uses the same look as the chat list menu (ai-dialog-menu). */
 .ai-panel dropdown.ai-picker popover > contents {
     background-color: #2e3440;
     color: #d8dee9;
     border: 1px solid #4c566a;
     border-radius: 10px;
-    padding: 4px;
+    padding: 6px;
 }
 .ai-panel dropdown.ai-picker popover listview {
     background: transparent;
     color: #d8dee9;
+    min-width: 260px;
+    margin: 8px;
 }
 .ai-panel dropdown.ai-picker popover row {
     background: transparent;
     color: #d8dee9;
+    min-height: 28px;
+    padding: 0 6px;
     border-radius: 6px;
 }
 .ai-panel dropdown.ai-picker popover row:hover,
@@ -590,11 +596,6 @@ impl Default for LiveState {
     }
 }
 
-struct PaneChats {
-    current: LiveState,
-    inactive: Vec<LiveState>,
-}
-
 struct CommandCaptureState {
     bound: Bound,
     generation: u64,
@@ -679,10 +680,11 @@ struct Inner {
     content_limits_pending: Cell<bool>,
     history: RefCell<korterm_ai::history::History>,
     history_path: RefCell<Option<std::path::PathBuf>>,
+    /// Archived conversations explicitly deleted in this window, kept out of disk merges until saved.
+    pending_deleted_ids: RefCell<std::collections::HashSet<String>>,
     /// The pane the conversation reads from.
     bound: RefCell<Option<Bound>>,
-    /// In-memory live state of panes other than `bound`; persisted history is separate.
-    pane_states: RefCell<HashMap<Bound, PaneChats>>,
+    follow_active: Cell<bool>,
     chat_id: RefCell<String>,
     chat_title: RefCell<String>,
     inactive_chats: RefCell<Vec<LiveState>>,
@@ -699,6 +701,9 @@ struct Inner {
     /// One SOCKS tunnel belongs to this live conversation and is reused between its requests.
     tunnel: RefCell<Option<(korterm_ssh::Host, korterm_ssh::socks::SocksTunnel)>>,
     connecting: Cell<bool>,
+    /// Target captured when an asynchronous preparation started; `None` means no snapshot,
+    /// `Some(None)` is an explicit captured missing bound. Consumed on commit.
+    prepared_bound: Cell<Option<Option<Bound>>>,
     profile_refresh_pending: Cell<bool>,
     enabled: Cell<bool>,
     /// Destination-bound API keys remembered for this run when Secret Service is unavailable.
@@ -908,6 +913,16 @@ impl AiPanel {
         context_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         context_label.add_css_class("dim-label");
         header.append(&context_label);
+        let target = gtk4::MenuButton::new();
+        target.set_label(text("Target", "Цель"));
+        target.set_tooltip_text(Some(text(
+            "Choose terminal target; the conversation stays unchanged",
+            "Выбрать цель в терминале; диалог не изменится",
+        )));
+        let target_popover = gtk4::Popover::new();
+        target_popover.add_css_class("ai-dialog-menu");
+        target.set_popover(Some(&target_popover));
+        header.append(&target);
         let profile_names = gtk4::StringList::new(&[]);
         let profile_picker =
             gtk4::DropDown::new(Some(profile_names.clone()), None::<gtk4::Expression>);
@@ -1039,8 +1054,8 @@ impl AiPanel {
         let agent_web = gtk4::ToggleButton::with_label(text("Web search", "Веб-поиск"));
         agent_web.add_css_class("ai-agent-toggle");
         agent_web.set_tooltip_text(Some(text(
-            "Let the assistant search the web. Green means on.",
-            "Разрешить помощнику искать в интернете. Зелёный цвет — включено.",
+            "Enable web search and permitted page reading (web_fetch). Off blocks both. Green means on.",
+            "Включить веб-поиск и разрешённое чтение страниц (web_fetch). Выключение блокирует оба. Зелёный цвет — включено.",
         )));
         agent_row.append(&agent_web);
         let agent_commands = gtk4::ToggleButton::with_label(text("Run command", "Запуск команды"));
@@ -1132,8 +1147,9 @@ impl AiPanel {
             content_limits_pending: Cell::new(false),
             history: RefCell::new(korterm_ai::history::History::default()),
             history_path: RefCell::new(None),
+            pending_deleted_ids: RefCell::new(std::collections::HashSet::new()),
             bound: RefCell::new(None),
-            pane_states: RefCell::new(HashMap::new()),
+            follow_active: Cell::new(true),
             chat_id: RefCell::new(initial_chat.id),
             chat_title: RefCell::new(initial_chat.title),
             inactive_chats: RefCell::new(Vec::new()),
@@ -1147,6 +1163,7 @@ impl AiPanel {
             running: RefCell::new(None),
             tunnel: RefCell::new(None),
             connecting: Cell::new(false),
+            prepared_bound: Cell::new(None),
             profile_refresh_pending: Cell::new(false),
             enabled: Cell::new(true),
             memory_keys: memory_keys(),
@@ -1193,6 +1210,85 @@ impl AiPanel {
             command_capture_label,
         });
         *inner.this.borrow_mut() = Rc::downgrade(&inner);
+        {
+            let weak = Rc::downgrade(&inner);
+            target_popover.connect_show(move |popover| {
+                let Some(inner) = weak.upgrade() else { return };
+                let list = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+                list.set_size_request(260, -1);
+                list.set_margin_top(8);
+                list.set_margin_bottom(8);
+                list.set_margin_start(8);
+                list.set_margin_end(8);
+                let follow = gtk4::Button::with_label(text(
+                    "Follow active pane",
+                    "Следовать за активной панелью",
+                ));
+                let close = popover.downgrade();
+                follow.connect_clicked(on(&inner, move |inner| {
+                    inner.follow_active.set(true);
+                    inner.bind_to_focused();
+                    inner.sync_context_label();
+                    if let Some(popover) = close.upgrade() {
+                        popover.popdown();
+                    }
+                }));
+                if let Some(label) = follow.child().and_downcast::<gtk4::Label>() {
+                    label.set_xalign(0.0);
+                }
+                list.append(&follow);
+                let targets: Vec<Bound> = inner.ui().map_or_else(Vec::new, |ui| {
+                    ui.terminal
+                        .borrow()
+                        .all_group_tabs()
+                        .into_iter()
+                        .flat_map(|(_, _, tabs)| tabs.iter())
+                        .flat_map(|tab| {
+                            tab.panes
+                                .iter()
+                                .filter(|pane| pane.exited.is_none() && !pane.session.is_replay())
+                                .map(move |pane| Bound {
+                                    tab: tab.id,
+                                    pane: pane.id,
+                                    session: pane.session.identity(),
+                                })
+                        })
+                        .collect()
+                });
+                for bound in targets {
+                    let label = inner
+                        .ui()
+                        .and_then(|ui| ui.terminal.borrow().target_label(bound.tab, bound.pane))
+                        .unwrap_or_default();
+                    let button = gtk4::Button::with_label(&label);
+                    if let Some(child) = button.child().and_downcast::<gtk4::Label>() {
+                        child.set_wrap(true);
+                        child.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+                        child.set_xalign(0.0);
+                    }
+                    button.set_halign(gtk4::Align::Fill);
+                    let close = popover.downgrade();
+                    button.connect_clicked(on(&inner, move |inner| {
+                        if inner.target_is_live(bound) {
+                            inner.follow_active.set(false);
+                            inner.bind_to(bound);
+                            inner.sync_context_label();
+                        }
+                        if let Some(popover) = close.upgrade() {
+                            popover.popdown();
+                        }
+                    }));
+                    list.append(&button);
+                }
+                let scroll = gtk4::ScrolledWindow::new();
+                scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+                scroll.set_max_content_height(360);
+                scroll.set_propagate_natural_height(true);
+                scroll.set_child(Some(&list));
+                popover.set_child(Some(&scroll));
+                follow.set_halign(gtk4::Align::Fill);
+            });
+        }
         capture_start.connect_clicked(on(&inner, |inner| inner.start_episode()));
         capture_stop.connect_clicked(on(&inner, |inner| inner.stop_episode()));
         command_capture_send.connect_clicked(on(&inner, |inner| {
@@ -1406,6 +1502,7 @@ impl AiPanel {
         self.widget.add_controller(resize);
 
         rebind.connect_clicked(on(inner, |inner| {
+            inner.follow_active.set(true);
             inner.bind_to_focused();
             inner.sync_context_label();
         }));
@@ -1536,7 +1633,7 @@ impl AiPanel {
 
     fn show_panel(&self) {
         self.widget.set_visible(true);
-        if self.inner.bound.borrow().is_none() {
+        if self.inner.follow_active.get() {
             self.inner.bind_to_focused();
         }
         self.inner.sync_context_label();
@@ -1545,10 +1642,9 @@ impl AiPanel {
 
     /// Makes the plugin's panel available or not; turning it off closes it and stops a running
     /// answer.
-    /// Follows terminal focus when no request is in flight. Each pane keeps its own live draft,
-    /// transcript, attachments and SSH tunnel.
+    /// Updates the default target without changing the window's conversation.
     pub fn focused_changed(&self) {
-        if self.widget.is_visible() {
+        if self.inner.follow_active.get() {
             self.inner.bind_to_focused();
             self.inner.sync_context_label();
         }
@@ -1566,12 +1662,6 @@ impl AiPanel {
         self.inner.tunnel.borrow_mut().take();
         for chat in self.inner.inactive_chats.borrow_mut().iter_mut() {
             chat.tunnel.take();
-        }
-        for chats in self.inner.pane_states.borrow_mut().values_mut() {
-            chats.current.tunnel.take();
-            for chat in &mut chats.inactive {
-                chat.tunnel.take();
-            }
         }
         self.hide();
     }
@@ -1782,7 +1872,7 @@ impl Inner {
         restore_button: impl FnOnce() + 'static,
     ) {
         self.refresh_action_permissions();
-        let Some(bound) = *self.bound.borrow() else {
+        let Some(bound) = expected_bound else {
             restore_button();
             self.set_status(text(
                 "Bind a live terminal first.",
@@ -1792,7 +1882,6 @@ impl Inner {
         };
         let chat = self.chat_id.borrow().clone();
         if !self.enabled.get()
-            || expected_bound != Some(bound)
             || expected_chat != chat
             || !self.profiles.borrow().allow_command_insert && !run
             || !self.profiles.borrow().allow_command_run && run
@@ -1811,9 +1900,7 @@ impl Inner {
             });
             return;
         }
-        if !korterm_core::capture::transfer_text_is_allowed(value)
-            || self.with_session_at(bound, |s| !s.is_replay()) != Some(true)
-        {
+        if !korterm_core::capture::transfer_text_is_allowed(value) || !self.target_is_live(bound) {
             restore_button();
             self.set_status(text(
                 "This command cannot be sent to the target.",
@@ -1835,7 +1922,7 @@ impl Inner {
             inner.refresh_action_permissions();
             let sent = inner.enabled.get()
                 && inner.command_authorization_stamp() == authorization
-                && *inner.bound.borrow() == Some(bound)
+                && inner.target_is_live(bound)
                 && *inner.chat_id.borrow() == chat
                 && korterm_core::capture::transfer_text_is_allowed(&confirmed)
                 && if run {
@@ -2160,46 +2247,22 @@ impl Inner {
         }
     }
 
-    fn history_binding(&self, bound: Bound) -> korterm_ai::history::Binding {
-        let Some(ui) = self.ui() else {
-            return korterm_ai::history::Binding::default();
-        };
-        let t = ui.terminal.borrow();
-        let Some(tab) = t
-            .all_group_tabs()
-            .into_iter()
-            .flat_map(|(_, _, tabs)| tabs.iter())
-            .find(|tab| tab.id == bound.tab)
-        else {
-            return korterm_ai::history::Binding {
-                label: text("Closed terminal pane", "Закрытая терминальная панель").to_string(),
-                ..korterm_ai::history::Binding::default()
-            };
-        };
-        let ssh_host = None;
-        let working_directory = None;
-        let title = tab
-            .custom_title
-            .clone()
-            .unwrap_or_else(|| tab.title.clone());
-        let label = format!("{title} · session {} · host/cwd unknown", bound.session);
-        korterm_ai::history::Binding {
-            label,
-            ssh_host,
-            working_directory,
-        }
-    }
-
     fn upsert_saved_chat(
         history: &mut korterm_ai::history::History,
         id: &str,
         title: &str,
-        binding: korterm_ai::history::Binding,
         messages: &[ChatMessage],
     ) {
         if messages.is_empty() {
             return;
         }
+        let position = history
+            .conversations
+            .iter()
+            .position(|saved| saved.id == id);
+        let binding = position
+            .map(|index| history.conversations[index].binding.clone())
+            .unwrap_or_default();
         let mut conversation = korterm_ai::history::Conversation::new(title, binding);
         conversation.id = id.to_string();
         conversation.turns = messages
@@ -2217,11 +2280,7 @@ impl Inner {
                     .collect(),
             })
             .collect();
-        if let Some(existing) = history
-            .conversations
-            .iter()
-            .position(|saved| saved.id == id)
-        {
+        if let Some(existing) = position {
             conversation.created_at = history.conversations[existing].created_at;
             history.conversations[existing] = conversation;
         } else {
@@ -2233,55 +2292,31 @@ impl Inner {
         let Some(path) = self.history_path.borrow().clone() else {
             return;
         };
-        let persisted_setting = korterm_ai::history::History::load(&path)
-            .ok()
-            .map(|history| history.save_attachments);
-        let mut history = self.history.borrow_mut();
-        if let Some(save_attachments) = persisted_setting {
-            history.save_attachments = save_attachments;
-        }
-        if let Some(bound) = *self.bound.borrow() {
-            Self::upsert_saved_chat(
-                &mut history,
-                &self.chat_id.borrow(),
-                &self.chat_title.borrow(),
-                self.history_binding(bound),
-                &self.conversation.borrow(),
-            );
-            for chat in self.inactive_chats.borrow().iter() {
-                Self::upsert_saved_chat(
-                    &mut history,
-                    &chat.id,
-                    &chat.title,
-                    self.history_binding(bound),
-                    &chat.conversation,
-                );
-            }
-        }
-        for (bound, chats) in self.pane_states.borrow().iter() {
-            let binding = self.history_binding(*bound);
-            Self::upsert_saved_chat(
-                &mut history,
-                &chats.current.id,
-                &chats.current.title,
-                binding.clone(),
-                &chats.current.conversation,
-            );
-            for chat in &chats.inactive {
-                Self::upsert_saved_chat(
-                    &mut history,
-                    &chat.id,
-                    &chat.title,
-                    binding.clone(),
-                    &chat.conversation,
-                );
-            }
-        }
-        let retention_days = self.profiles.borrow().history_retention_days;
+        let loaded = korterm_ai::history::History::load(&path).ok();
         let live_ids = self.live_chat_ids();
+        let deleted_ids = self.pending_deleted_ids.borrow().clone();
+        let mut history = self.history.borrow_mut();
+        if let Some(disk) = loaded {
+            history.save_attachments = disk.save_attachments;
+            merge_disk_history(&mut history, disk, &live_ids, &deleted_ids);
+        }
+        Self::upsert_saved_chat(
+            &mut history,
+            &self.chat_id.borrow(),
+            &self.chat_title.borrow(),
+            &self.conversation.borrow(),
+        );
+        for chat in self.inactive_chats.borrow().iter() {
+            Self::upsert_saved_chat(&mut history, &chat.id, &chat.title, &chat.conversation);
+        }
+
+        let retention_days = self.profiles.borrow().history_retention_days;
         history.purge_older_than(retention_days, &live_ids);
         let result = history.save(&path);
         drop(history);
+        if result.is_ok() {
+            self.pending_deleted_ids.borrow_mut().clear();
+        }
         if let Err(err) = result {
             self.set_status(&format!(
                 "{}: {err}",
@@ -2406,7 +2441,7 @@ impl Inner {
         self.rebuild_chat_picker();
     }
 
-    /// Switches to the focused pane while preserving every live pane's independent state.
+    /// Follows the focused terminal without changing the window's conversation.
     fn bind_to_focused(&self) {
         let Some(next) = self.focused_bound() else {
             return;
@@ -2415,39 +2450,7 @@ impl Inner {
     }
 
     fn bind_to(&self, next: Bound) {
-        let previous = *self.bound.borrow();
-        if previous == Some(next) {
-            return;
-        }
-        // A streaming bubble belongs to its current transcript. Finish or stop it before moving;
-        // otherwise chunks could be painted into another pane's conversation.
-        if self.running.borrow().is_some() || self.connecting.get() {
-            return;
-        }
-
-        if let Some(previous) = previous {
-            let chats = PaneChats {
-                current: self.take_current_state(),
-                inactive: std::mem::take(&mut *self.inactive_chats.borrow_mut()),
-            };
-            self.pane_states.borrow_mut().insert(previous, chats);
-        }
-
-        let chats = self
-            .pane_states
-            .borrow_mut()
-            .remove(&next)
-            .unwrap_or_else(|| PaneChats {
-                current: LiveState::default(),
-                inactive: Vec::new(),
-            });
         *self.bound.borrow_mut() = Some(next);
-        *self.inactive_chats.borrow_mut() = chats.inactive;
-        self.load_state(chats.current);
-        // Initial binding (including startup) has no previous conversation to persist.
-        if previous.is_some() {
-            self.save_history();
-        }
     }
 
     fn new_chat(&self) {
@@ -2485,10 +2488,9 @@ impl Inner {
         self.conversation_menu.popdown();
     }
 
-    /// Continues an archived snapshot as a new conversation explicitly bound to this pane.
+    /// Continues an archived snapshot as a new conversation.
     fn continue_archived(&self, id: &str) {
-        if self.running.borrow().is_some() || self.connecting.get() || self.bound.borrow().is_none()
-        {
+        if self.running.borrow().is_some() || self.connecting.get() {
             return;
         }
         let archived = self
@@ -2542,6 +2544,7 @@ impl Inner {
             return;
         }
         let id = self.chat_id.borrow().clone();
+        self.pending_deleted_ids.borrow_mut().insert(id.clone());
         self.history
             .borrow_mut()
             .conversations
@@ -2557,6 +2560,7 @@ impl Inner {
         if self.live_chat_ids().contains(id) {
             return;
         }
+        self.pending_deleted_ids.borrow_mut().insert(id.to_string());
         self.history
             .borrow_mut()
             .conversations
@@ -2574,15 +2578,6 @@ impl Inner {
                 .iter()
                 .map(|conversation| conversation.id.clone()),
         );
-        for chats in self.pane_states.borrow().values() {
-            live_ids.insert(chats.current.id.clone());
-            live_ids.extend(
-                chats
-                    .inactive
-                    .iter()
-                    .map(|conversation| conversation.id.clone()),
-            );
-        }
         live_ids
     }
 
@@ -2640,6 +2635,16 @@ impl Inner {
     fn clear_archive(&self) {
         self.save_history();
         let live_ids = self.live_chat_ids();
+        let deleted: Vec<String> = {
+            let history = self.history.borrow();
+            history
+                .conversations
+                .iter()
+                .filter(|conversation| !live_ids.contains(&conversation.id))
+                .map(|conversation| conversation.id.clone())
+                .collect()
+        };
+        self.pending_deleted_ids.borrow_mut().extend(deleted);
         retain_only_live_conversations(&mut self.history.borrow_mut(), &live_ids);
         self.save_history();
         self.rebuild_archive_list();
@@ -2961,19 +2966,12 @@ impl Inner {
         if tab.pane(bound.pane).is_none() {
             return text("The bound pane was closed", "Привязанная панель закрыта").to_string();
         }
-        let name = tab
-            .custom_title
-            .clone()
-            .unwrap_or_else(|| tab.title.clone());
         let session = tab.pane(bound.pane).expect("pane checked above");
         if session.identity() != bound.session {
             return missing();
         }
-        format!(
-            "{name} · pane {} · session {}",
-            bound.pane + 1,
-            session.identity()
-        )
+        t.target_label(bound.tab, bound.pane)
+            .unwrap_or_else(missing)
     }
 
     /// Trusted confirmation target identifier (`pane · session` first, never untrusted OSC title).
@@ -2984,28 +2982,17 @@ impl Inner {
                 return format!("test local · session {}", session.process_id());
             }
         }
-        let custom = self.ui().and_then(|ui| {
-            let t = ui.terminal.borrow();
-            t.all_group_tabs()
-                .into_iter()
-                .flat_map(|(_, _, tabs)| tabs.iter())
-                .find(|tab| tab.id == bound.tab)
-                .and_then(|tab| tab.custom_title.clone())
-        });
-        match custom {
-            Some(title) if !title.trim().is_empty() => format!(
-                "pane {} · session {} · {}",
-                bound.pane + 1,
-                bound.session,
-                title.trim()
-            ),
-            _ => format!("pane {} · session {}", bound.pane + 1, bound.session),
-        }
+        self.ui()
+            .and_then(|ui| ui.terminal.borrow().target_label(bound.tab, bound.pane))
+            .unwrap_or_else(|| text("Terminal target", "Цель терминала").to_string())
     }
 
     /// Metadata supplied by KorTerm itself, separate from untrusted terminal attachments.
-    fn trusted_environment(&self) -> Option<korterm_ai::context::Environment> {
-        let bound = (*self.bound.borrow())?;
+    fn trusted_environment(
+        &self,
+        bound: Option<Bound>,
+    ) -> Option<korterm_ai::context::Environment> {
+        let bound = bound?;
         let ui = self.ui()?;
         let t = ui.terminal.borrow();
         let tab = t
@@ -3033,6 +3020,26 @@ impl Inner {
     fn with_bound_session<R>(&self, f: impl FnOnce(&korterm_core::Session) -> R) -> Option<R> {
         let bound = (*self.bound.borrow())?;
         self.with_session_at(bound, f)
+    }
+
+    fn target_is_live(&self, bound: Bound) -> bool {
+        #[cfg(test)]
+        if self.test_session.borrow().is_some() {
+            return self.with_session_at(bound, |session| !session.is_replay()) == Some(true);
+        }
+        let Some(ui) = self.ui() else { return false };
+        let terminal = ui.terminal.borrow();
+        terminal
+            .all_group_tabs()
+            .into_iter()
+            .flat_map(|(_, _, tabs)| tabs.iter())
+            .find(|tab| tab.id == bound.tab)
+            .and_then(|tab| tab.pane_entry(bound.pane))
+            .is_some_and(|pane| {
+                pane.exited.is_none()
+                    && !pane.session.is_replay()
+                    && pane.session.identity() == bound.session
+            })
     }
 
     /// Runs `f` with the session at a fixed pane, even when the panel is bound elsewhere now.
@@ -3224,7 +3231,6 @@ impl Inner {
             return;
         };
         let chat = self.chat_id.borrow().clone();
-        let bound = *self.bound.borrow();
         let window = gtk4::Window::builder()
             .title(&original.title)
             .modal(true)
@@ -3269,7 +3275,7 @@ impl Inner {
             let editor = editor.clone();
             button.connect_clicked(move |_| {
                 let Some(inner) = weak.upgrade() else { return };
-                if *inner.chat_id.borrow() != chat || *inner.bound.borrow() != bound {
+                if *inner.chat_id.borrow() != chat {
                     return;
                 }
                 {
@@ -3325,6 +3331,7 @@ impl Inner {
             .set(self.request_generation.get().wrapping_add(1));
         if self.connecting.get() {
             self.end_connecting();
+            self.prepared_bound.set(None);
             self.set_status(text(
                 "■ Preparation cancelled. Draft and attachments kept.",
                 "■ Подготовка отменена. Черновик и вложения сохранены.",
@@ -3386,6 +3393,8 @@ impl Inner {
         };
         match profile.provider {
             ProviderKind::Mock => {
+                // Mock requests are not prepared asynchronously: always use the current bound.
+                self.prepared_bound.set(None);
                 self.commit_and_send(Rc::new(korterm_ai::Mock), draft);
             }
             ProviderKind::OpenAi => {
@@ -3411,6 +3420,7 @@ impl Inner {
                             .cloned(),
                         Err(err) => {
                             this.end_connecting();
+                            this.prepared_bound.set(None);
                             this.set_status(&format!(
                                 "⚠ {}: {err}",
                                 text(
@@ -3447,6 +3457,7 @@ impl Inner {
         let Some(host) = load_tunnel_host(&host_name) else {
             self.tunnel.borrow_mut().take();
             self.end_connecting();
+            self.prepared_bound.set(None);
             self.set_status(&format!(
                 "⚠ {}: {host_name}",
                 text(
@@ -3510,6 +3521,7 @@ impl Inner {
                 }
                 Ok(Err(err)) => {
                     inner.end_connecting();
+                    inner.prepared_bound.set(None);
                     inner.set_status(&format!(
                         "⚠ {}: {err}",
                         text(
@@ -3522,6 +3534,7 @@ impl Inner {
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     inner.end_connecting();
+                    inner.prepared_bound.set(None);
                     inner.set_status(text(
                         "⚠ The SSH proxy worker stopped unexpectedly.",
                         "⚠ Процесс подготовки SSH-прокси неожиданно остановился.",
@@ -3539,6 +3552,7 @@ impl Inner {
     fn begin_connecting(&self, status: &str) -> u64 {
         self.request_generation
             .set(self.request_generation.get().wrapping_add(1));
+        self.prepared_bound.set(Some(*self.bound.borrow()));
         self.connecting.set(true);
         self.stop.set_visible(true);
         // A disabled editor loses keyboard focus to another widget, often the terminal.
@@ -3592,9 +3606,11 @@ impl Inner {
         proxy: Option<String>,
     ) {
         if !self.enabled.get() || self.running.borrow().is_some() {
+            self.prepared_bound.set(None);
             return;
         }
         if let Err(err) = self.profile_still_matches(&profile) {
+            self.prepared_bound.set(None);
             self.set_status(&format!("⚠ {err}"));
             return;
         }
@@ -3624,16 +3640,16 @@ impl Inner {
         }
     }
 
-    fn prepend_system_instructions(&self, messages: &mut Vec<Message>) {
+    fn prepend_system_instructions(&self, bound: Option<Bound>, messages: &mut Vec<Message>) {
         let agent = self.effective_agent();
         let policy = agent
             .any_tool()
             .then(|| korterm_ai::agent::policy_note(&agent));
-        let mut system = match self.trusted_environment() {
+        let mut system = match self.trusted_environment(bound) {
             Some(environment) => environment.system_message_with_tools(policy.as_deref()),
             None => korterm_ai::context::Environment {
                 tab: "unavailable terminal".into(),
-                pane: self.bound.borrow().map_or(0, |bound| bound.pane),
+                pane: bound.map_or(0, |bound| bound.pane),
                 ssh_destination: None,
                 working_directory: None,
                 ssh_profile: None,
@@ -3656,7 +3672,22 @@ impl Inner {
     /// Moves the draft into the transcript and starts the provider thread.
     fn commit_and_send(self: &Rc<Self>, provider: Rc<dyn Provider>, draft: String) {
         if !self.enabled.get() || self.running.borrow().is_some() {
+            self.prepared_bound.set(None);
             return;
+        }
+        let target_bound = self
+            .prepared_bound
+            .take()
+            .unwrap_or_else(|| *self.bound.borrow());
+        if let Some(bound) = target_bound {
+            if !self.target_is_live(bound) {
+                self.end_connecting();
+                self.set_status(text(
+                    "⚠ The target session is no longer available. Draft kept; nothing was sent.",
+                    "⚠ Целевая сессия больше недоступна. Черновик сохранён; ничего не отправлено.",
+                ));
+                return;
+            }
         }
         let mut candidate: Vec<_> = self
             .conversation
@@ -3668,7 +3699,7 @@ impl Inner {
         candidate.push(
             ChatMessage::user(draft.clone(), self.attachments.borrow().clone()).provider_message(),
         );
-        self.prepend_system_instructions(&mut candidate);
+        self.prepend_system_instructions(target_bound, &mut candidate);
         if candidate
             .iter()
             .map(|message| message.content.len())
@@ -3728,7 +3759,7 @@ impl Inner {
             .iter()
             .map(ChatMessage::provider_message)
             .collect();
-        self.prepend_system_instructions(&mut messages);
+        self.prepend_system_instructions(target_bound, &mut messages);
         *self.agent_messages.borrow_mut() = messages.clone();
         *self.agent_provider.borrow_mut() = Some(Rc::clone(&provider));
         self.agent_round.set(0);
@@ -3737,7 +3768,7 @@ impl Inner {
         provider.stream(messages, tx, cancel.clone());
         let (bubble_block, bubble) = self.append_streaming_bubble();
         *self.running.borrow_mut() = Some(Running {
-            bound: *self.bound.borrow(),
+            bound: target_bound,
             chat: self.chat_id.borrow().clone(),
             command_permission: self.effective_agent().run_command,
             saw_terminal_output: false,
@@ -3975,6 +4006,7 @@ impl Inner {
 
     fn effective_agent(&self) -> profiles::AgentSettings {
         let mut agent = self.profiles.borrow().agent.clone();
+        agent.web_fetch &= agent.web_search.enabled;
         // Never allow terminal data to be turned into search queries by the model.
         if !self.attachments.borrow().is_empty()
             || self
@@ -4066,8 +4098,14 @@ impl Inner {
             self.profiles.borrow_mut().agent.web_search.enabled = on;
         }
         self.set_status(match (commands, on) {
-            (false, true) => text("Web search is on.", "Веб-поиск включён."),
-            (false, false) => text("Web search is off.", "Веб-поиск выключен."),
+            (false, true) => text(
+                "Web access is on; page reading requires its own permission.",
+                "Веб-доступ включён; чтение страниц требует отдельного разрешения.",
+            ),
+            (false, false) => text(
+                "Web search and page reading are off.",
+                "Веб-поиск и чтение страниц выключены.",
+            ),
             (true, true) => text(
                 "Command requests are on. Every command requires confirmation.",
                 "Запросы команд включены. Каждая команда требует подтверждения.",
@@ -4254,7 +4292,7 @@ impl Inner {
         let generation = self.request_generation.get();
         if !self.command_request_is_current(bound, &chat, generation)
             || !korterm_core::capture::transfer_text_is_allowed(&command)
-            || self.with_session_at(bound, |session| !session.is_replay()) != Some(true)
+            || !self.target_is_live(bound)
         {
             return ToolStart::Immediate(
                 "refused: command or request target is unavailable".into(),
@@ -4540,7 +4578,7 @@ impl Inner {
     fn command_request_is_current(&self, bound: Bound, chat: &str, generation: u64) -> bool {
         self.enabled.get()
             && self.request_generation.get() == generation
-            && *self.bound.borrow() == Some(bound)
+            && self.target_is_live(bound)
             && *self.chat_id.borrow() == chat
             && self.running.borrow().as_ref().is_some_and(|running| {
                 running.bound == Some(bound)
@@ -4857,7 +4895,7 @@ impl Inner {
                 body_label.set_selectable(true);
                 block.append(&body_label);
             } else {
-                let environment = self.describe_bound();
+                let environment = text("Terminal target", "Цель терминала").to_string();
                 for part in korterm_ai::assistant_parts(body) {
                     match part {
                         korterm_ai::AssistantPart::Text(markdown) => {
@@ -4868,16 +4906,15 @@ impl Inner {
                         korterm_ai::AssistantPart::Command(command) => {
                             if !command.command.is_empty() {
                                 let proposed = command.command.clone();
-                                let expected_bound = *self.bound.borrow();
-                                let expected_chat = self.chat_id.borrow().clone();
                                 let insert = {
                                     let weak = self.this.borrow().clone();
                                     let proposed = proposed.clone();
-                                    let expected_chat = expected_chat.clone();
                                     Some(Box::new(move |button: &gtk4::Button| {
                                         button.set_sensitive(false);
                                         let button = button.clone();
                                         if let Some(inner) = weak.upgrade() {
+                                            let expected_bound = *inner.bound.borrow();
+                                            let expected_chat = inner.chat_id.borrow().clone();
                                             inner.confirm_command_transfer(
                                                 expected_bound,
                                                 &expected_chat,
@@ -4898,6 +4935,8 @@ impl Inner {
                                         button.set_sensitive(false);
                                         let button = button.clone();
                                         if let Some(inner) = weak.upgrade() {
+                                            let expected_bound = *inner.bound.borrow();
+                                            let expected_chat = inner.chat_id.borrow().clone();
                                             inner.confirm_command_transfer(
                                                 expected_bound,
                                                 &expected_chat,
@@ -5207,6 +5246,29 @@ fn present_transfer_confirmation(
     crate::confirm_overlay::present(parent, command, target, done);
 }
 
+fn merge_disk_history(
+    history: &mut korterm_ai::history::History,
+    disk: korterm_ai::history::History,
+    live_ids: &std::collections::HashSet<String>,
+    deleted_ids: &std::collections::HashSet<String>,
+) {
+    history
+        .conversations
+        .retain(|conversation| !deleted_ids.contains(&conversation.id));
+    for conversation in disk.conversations {
+        if live_ids.contains(&conversation.id) || deleted_ids.contains(&conversation.id) {
+            continue;
+        }
+        if !history
+            .conversations
+            .iter()
+            .any(|saved| saved.id == conversation.id)
+        {
+            history.conversations.push(conversation);
+        }
+    }
+}
+
 fn retain_only_live_conversations(
     history: &mut korterm_ai::history::History,
     live_ids: &std::collections::HashSet<String>,
@@ -5302,6 +5364,105 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_picker_popups_match_chat_menu_and_keep_readable_width() {
+        fn descendants(widget: &gtk4::Widget) -> Vec<gtk4::Widget> {
+            let mut result = vec![widget.clone()];
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                result.extend(descendants(&widget));
+                child = widget.next_sibling();
+            }
+            result
+        }
+        fn settle() {
+            let until = Instant::now() + Duration::from_millis(300);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn screenshot(name: &str) {
+            if let Ok(directory) = std::env::var("KORTERM_POPUP_SCREENSHOTS") {
+                let status = std::process::Command::new("import")
+                    .args(["-window", "root"])
+                    .arg(std::path::Path::new(&directory).join(format!("{name}.png")))
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+        }
+        let (panel, window, _) = universal_fixture();
+        let widgets = descendants(panel.widget.upcast_ref());
+        let target = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::MenuButton>())
+            .find(|b| b.label().as_deref() == Some(text("Target", "Цель")))
+            .unwrap();
+        target.popup();
+        settle();
+        let popover = target.popover().unwrap();
+        let scroll = popover
+            .child()
+            .unwrap()
+            .downcast::<gtk4::ScrolledWindow>()
+            .unwrap();
+        assert_eq!(scroll.hscrollbar_policy(), gtk4::PolicyType::Never);
+        assert!(
+            scroll.width() >= 260,
+            "target popup width: {}",
+            scroll.width()
+        );
+        let list = descendants(scroll.upcast_ref())
+            .into_iter()
+            .find_map(|w| w.downcast::<gtk4::Box>().ok())
+            .unwrap();
+        for _ in 0..20 {
+            let button = gtk4::Button::with_label("Session Example · Tab 1: a-very-long-terminal-title-without-spaces-to-exercise-wrapping · Pane 1");
+            let label = button.child().unwrap().downcast::<gtk4::Label>().unwrap();
+            label.set_wrap(true);
+            label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+            label.set_xalign(0.0);
+            list.append(&button);
+        }
+        settle();
+        assert!((1..=360).contains(&scroll.height()));
+        assert!((260..=420).contains(&scroll.width()));
+        assert!(scroll.vadjustment().upper() > scroll.vadjustment().page_size());
+        screenshot("target");
+        target.popdown();
+        panel.inner.profile_names.splice(
+            0,
+            panel.inner.profile_names.n_items(),
+            &["Example model", "Another model"],
+        );
+        panel.inner.profile_picker.set_sensitive(true);
+        let picker_widgets = descendants(panel.inner.profile_picker.upcast_ref());
+        let popup = picker_widgets
+            .iter()
+            .find_map(|w| w.downcast_ref::<gtk4::Popover>())
+            .unwrap();
+        popup.popup();
+        settle();
+        assert!(popup.width() >= 260, "model popup width: {}", popup.width());
+        screenshot("model");
+        popup.popdown();
+        let manage = widgets
+            .iter()
+            .filter_map(|w| w.downcast_ref::<gtk4::MenuButton>())
+            .find(|b| {
+                b.tooltip_text().as_deref()
+                    == Some(text("Manage conversations", "Управление диалогами"))
+            })
+            .unwrap();
+        manage.popup();
+        settle();
+        screenshot("chats");
+        manage.popdown();
+        window.close();
+    }
+
+    #[test]
     fn web_tools_never_downgrade_or_reuse_a_different_ssh_route() {
         assert!(web_route_matches(None, None, None));
         assert!(!web_route_matches(Some("jump"), None, None));
@@ -5350,6 +5511,16 @@ mod tests {
     fn gtk_episode_notifications_and_linked_attachment_remove() {
         let (panel, window, _) = universal_fixture();
         panel.inner.profiles.borrow_mut().agent.web_fetch = true;
+        panel.inner.profiles.borrow_mut().agent.web_search.enabled = false;
+        assert!(!panel.inner.effective_agent().web_fetch);
+        assert!(panel.inner.profiles.borrow().agent.web_fetch);
+        let fetch_call = korterm_ai::ToolCall::new(
+            "fetch-disabled",
+            "web_fetch",
+            r#"{"url":"https://example.com"}"#,
+        );
+        assert!(matches!(panel.inner.start_tool(&fetch_call),
+            ToolStart::Immediate(ref message) if message == "refused: web_fetch is off"));
         panel.inner.profiles.borrow_mut().agent.web_search.enabled = true;
         assert!(panel.inner.effective_agent().web_fetch);
         crate::tabler_icons::init();
@@ -5647,18 +5818,43 @@ mod tests {
             panel.inner.with_bound_session(|s| s.input_generation()),
             Some(before + 2)
         );
-        // A detached card must not redirect an action to a different target or chat.
-        panel
-            .inner
-            .confirm_command_transfer(Some(bound), &chat, "second", true, || {});
+        // A pending card keeps its own target when the selected bound changes.
         *panel.inner.bound.borrow_mut() = Some(Bound {
             session: bound.session + 1,
             ..bound
         });
+        panel
+            .inner
+            .confirm_command_transfer(Some(bound), &chat, "second", true, || {});
         confirm_run();
+        let after_switch = before + 3;
         assert_eq!(
             panel.inner.with_session_at(bound, |s| s.input_generation()),
-            Some(before + 2)
+            Some(after_switch)
+        );
+        // The same pending card refuses once its original session is closed.
+        panel
+            .inner
+            .confirm_command_transfer(Some(bound), &chat, "third", true, || {});
+        {
+            let mut test = panel.inner.test_session.borrow_mut();
+            if let Some((target, _)) = test.as_mut() {
+                *target = Bound {
+                    session: bound.session + 1,
+                    ..bound
+                };
+            }
+        }
+        confirm_run();
+        {
+            let mut test = panel.inner.test_session.borrow_mut();
+            if let Some((target, _)) = test.as_mut() {
+                *target = bound;
+            }
+        }
+        assert_eq!(
+            panel.inner.with_session_at(bound, |s| s.input_generation()),
+            Some(after_switch)
         );
         *panel.inner.bound.borrow_mut() = Some(bound);
         panel
@@ -5666,11 +5862,160 @@ mod tests {
             .confirm_command_transfer(Some(bound), &chat, "bad\nline", false, || {});
         assert_eq!(
             panel.inner.with_bound_session(|s| s.input_generation()),
-            Some(before + 2)
+            Some(after_switch)
         );
         panel.inner.profiles.borrow_mut().allow_command_insert = false;
         panel.inner.refresh_profiles_after_settings();
         assert!(!card_button(&panel, "ai-insert-button").is_visible());
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_pending_agent_command_target_stays_pinned_and_refuses_closed_session() {
+        let (panel, window, bound) = universal_fixture();
+        panel.inner.profiles.borrow_mut().agent.run_command = true;
+        let provider = Rc::new(ControlledProvider::default());
+        let before = panel
+            .inner
+            .with_session_at(bound, |s| s.input_generation())
+            .unwrap();
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "Request synthetic input".into());
+        let call =
+            korterm_ai::ToolCall::new("run", "run_command", r#"{"command":"synthetic input"}"#);
+        let ToolStart::Pending(_rx) = panel.inner.start_tool(&call) else {
+            panic!("confirmation required")
+        };
+        let switched = Bound {
+            session: bound.session + 1,
+            ..bound
+        };
+        *panel.inner.bound.borrow_mut() = Some(switched);
+        confirm_run();
+        assert_eq!(
+            panel.inner.with_session_at(bound, |s| s.input_generation()),
+            Some(before + 1)
+        );
+        assert_eq!(
+            panel
+                .inner
+                .command_capture
+                .borrow()
+                .as_ref()
+                .map(|state| state.bound),
+            Some(bound)
+        );
+        panel.inner.stop_clicked();
+
+        // A pending confirmation refuses once the request's original session is gone.
+        *panel.inner.bound.borrow_mut() = Some(bound);
+        panel
+            .inner
+            .commit_and_send(provider, "Request another synthetic input".into());
+        let call =
+            korterm_ai::ToolCall::new("run-2", "run_command", r#"{"command":"synthetic input"}"#);
+        let ToolStart::Pending(rx) = panel.inner.start_tool(&call) else {
+            panic!("confirmation required")
+        };
+        {
+            let mut test = panel.inner.test_session.borrow_mut();
+            if let Some((target, _)) = test.as_mut() {
+                *target = switched;
+            }
+        }
+        confirm_run();
+        assert!(rx.try_recv().unwrap().unwrap().starts_with("refused:"));
+        {
+            let mut test = panel.inner.test_session.borrow_mut();
+            if let Some((target, _)) = test.as_mut() {
+                *target = bound;
+            }
+        }
+        assert_eq!(
+            panel.inner.with_session_at(bound, |s| s.input_generation()),
+            Some(before + 1)
+        );
+        panel.inner.stop_clicked();
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_prepared_request_target_survives_preparation_and_next_request_uses_selection() {
+        let (panel, window, bound) = universal_fixture();
+        let provider = Rc::new(ControlledProvider::default());
+        let switched = Bound {
+            pane: bound.pane + 1,
+            session: bound.session + 1,
+            ..bound
+        };
+        panel.inner.input.buffer().set_text("question");
+        panel.inner.begin_connecting("Preparing");
+        *panel.inner.bound.borrow_mut() = Some(switched);
+        panel.inner.end_connecting();
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "question".into());
+        assert_eq!(
+            panel.inner.running.borrow().as_ref().unwrap().bound,
+            Some(bound)
+        );
+        {
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0][0].content.contains("pane id: 0"));
+            assert!(!requests[0][0].content.contains("pane id: 1"));
+        }
+        panel.inner.stop_clicked();
+
+        // The snapshot is consumed; the next request follows another live pane.
+        let switched = Bound {
+            session: bound.session,
+            ..switched
+        };
+        panel.inner.test_session.borrow_mut().as_mut().unwrap().0 = switched;
+        *panel.inner.bound.borrow_mut() = Some(switched);
+        panel.inner.commit_and_send(provider, "next".into());
+        assert_eq!(
+            panel.inner.running.borrow().as_ref().unwrap().bound,
+            Some(switched)
+        );
+        panel.inner.stop_clicked();
+
+        // A cancelled preparation does not leak its snapshot into a later request.
+        panel.inner.begin_connecting("Preparing");
+        *panel.inner.bound.borrow_mut() = Some(bound);
+        panel.inner.stop_clicked();
+        *panel.inner.bound.borrow_mut() = Some(switched);
+        panel.inner.commit_and_send(
+            Rc::new(ControlledProvider::default()),
+            "after cancel".into(),
+        );
+        assert_eq!(
+            panel.inner.running.borrow().as_ref().unwrap().bound,
+            Some(switched)
+        );
+        panel.inner.stop_clicked();
+        *panel.inner.bound.borrow_mut() = None;
+        panel.inner.begin_connecting("No target");
+        *panel.inner.bound.borrow_mut() = Some(switched);
+        panel.inner.end_connecting();
+        panel
+            .inner
+            .commit_and_send(Rc::new(ControlledProvider::default()), "unbound".into());
+        assert_eq!(panel.inner.running.borrow().as_ref().unwrap().bound, None);
+        panel.inner.stop_clicked();
+        panel.inner.input.buffer().set_text("keep draft");
+        panel.inner.begin_connecting("Target will close");
+        panel.inner.test_session.borrow_mut().take();
+        panel.inner.end_connecting();
+        panel
+            .inner
+            .commit_and_send(Rc::new(ControlledProvider::default()), "keep draft".into());
+        assert!(panel.inner.running.borrow().is_none());
+        assert_eq!(buffer_text(&panel.inner.input.buffer()), "keep draft");
         window.close();
     }
 
@@ -5957,10 +6302,13 @@ mod tests {
                 }
                 "chat" => *panel.inner.chat_id.borrow_mut() = "different-chat".into(),
                 "target" => {
-                    *panel.inner.bound.borrow_mut() = Some(Bound {
-                        session: bound.session + 1,
-                        ..bound
-                    })
+                    let mut test = panel.inner.test_session.borrow_mut();
+                    if let Some((target, _)) = test.as_mut() {
+                        *target = Bound {
+                            session: bound.session + 1,
+                            ..bound
+                        };
+                    }
                 }
                 "permission" => panel.inner.profiles.borrow_mut().agent.run_command = false,
                 "disabled" => panel.set_enabled(false),
@@ -5982,6 +6330,12 @@ mod tests {
                 confirm_cancel();
             } else {
                 confirm_run();
+            }
+            if scenario == "target" {
+                let mut test = panel.inner.test_session.borrow_mut();
+                if let Some((target, _)) = test.as_mut() {
+                    *target = bound;
+                }
             }
             assert!(
                 rx.try_recv().unwrap().unwrap().starts_with("refused:"),
@@ -7623,8 +7977,7 @@ mod tests {
     #[test]
     #[ignore = "requires a GTK display; run only on the test VM"]
     fn gtk_panel_keeps_context_local_until_send_and_completes_mock_stream() {
-        gtk4::init().expect("GTK display");
-        let panel = AiPanel::new();
+        let (panel, window, _) = universal_fixture();
         let history_path = std::env::temp_dir().join(format!(
             "korterm-ai-history-test-{}-{}.json.zst",
             std::process::id(),
@@ -7634,12 +7987,7 @@ mod tests {
                 .as_nanos()
         ));
         *panel.inner.history_path.borrow_mut() = Some(history_path.clone());
-        *panel.inner.bound.borrow_mut() = Some(Bound {
-            tab: 1,
-            pane: 0,
-            session: 0,
-        });
-
+        panel.hide();
         assert!(!panel.widget.is_visible());
         panel.show();
         assert!(panel.widget.is_visible());
@@ -7824,11 +8172,6 @@ mod tests {
             .push(archived);
         panel.inner.rebuild_archive_list();
         assert!(panel.inner.archive_list.first_child().is_some());
-        *panel.inner.bound.borrow_mut() = Some(Bound {
-            tab: 1,
-            pane: 0,
-            session: 0,
-        });
         panel.inner.continue_archived(&archived_id);
         assert_ne!(*panel.inner.chat_id.borrow(), archived_id);
         assert_eq!(*panel.inner.chat_title.borrow(), "Saved diagnosis");
@@ -7862,6 +8205,7 @@ mod tests {
         assert!(panel.inner.input.is_sensitive());
         assert!(panel.inner.status.text().contains("mock provider"));
         let _ = std::fs::remove_file(history_path);
+        window.close();
     }
 
     #[test]
@@ -8226,5 +8570,48 @@ mod tests {
         gtk_settle();
         assert!(!panel.widget.is_visible());
         window.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run only on the test VM"]
+    fn gtk_changing_bound_preserves_window_chat_and_new_chat_resets_it() {
+        gtk4::init().expect("GTK display");
+        let panel = AiPanel::new();
+        panel.inner.bind_to(Bound {
+            tab: 1,
+            pane: 0,
+            session: 1,
+        });
+        let chat_id = panel.inner.chat_id.borrow().clone();
+        panel
+            .inner
+            .conversation
+            .borrow_mut()
+            .push(ChatMessage::user("conversation".into(), vec![]));
+        panel.inner.input.buffer().set_text("draft");
+        panel.inner.attachments.borrow_mut().push(Attachment {
+            title: "selection".into(),
+            text: "attached".into(),
+        });
+
+        panel.inner.bind_to(Bound {
+            tab: 2,
+            pane: 1,
+            session: 2,
+        });
+        assert_eq!(*panel.inner.chat_id.borrow(), chat_id);
+        assert_eq!(buffer_text(&panel.inner.input.buffer()), "draft");
+        assert_eq!(panel.inner.conversation.borrow().len(), 1);
+        let attachments = panel.inner.attachments.borrow();
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].title, "selection");
+        assert_eq!(attachments[0].text, "attached");
+        drop(attachments);
+
+        panel.inner.new_chat();
+        assert_ne!(*panel.inner.chat_id.borrow(), chat_id);
+        assert!(panel.inner.conversation.borrow().is_empty());
+        assert_eq!(buffer_text(&panel.inner.input.buffer()), "");
+        assert!(panel.inner.attachments.borrow().is_empty());
     }
 }

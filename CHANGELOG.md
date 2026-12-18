@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Make preference switches about 20% smaller while keeping a 28 px clickable height.
+
+- Match the assistant target and model popups to the conversation menu, with readable target widths, wrapped long labels and scrolling for long lists.
+
+- Keep one current assistant conversation per window across terminal tabs and panes, with explicit terminal target selection and in-flight actions pinned to their original session.
+
+- Make Web search the master switch for search and page reading, retaining the separate web_fetch opt-in and the AI profile's SSH route.
+
+- Preserve the web_fetch permission when saving and reopening AI assistant settings.
+
 ## 0.9.9
 
 - Keep keyboard focus in the assistant profile editor when switching profiles instead of letting focus removal scroll the settings dialog to the bottom.
