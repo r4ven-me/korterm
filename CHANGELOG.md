@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the hosts and assistant panels, the quick-command bar, and the assistant input on the selected terminal color scheme's built-in palette in GTK interface-colors mode instead of system colors.
+
 ## 0.9.11
 
 - Keep GTK window controls native in desktop-theme mode and improve the built-in palettes for stacked tabs, floating panels, search and preference controls.

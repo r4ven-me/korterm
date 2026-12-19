@@ -96,9 +96,9 @@ fn render_code_label(
     }
 }
 
-/// Applies syntax-highlighted shell markup to `label` and keeps its colours synced with the active theme.
+/// Applies syntax-highlighted shell markup to `label` and keeps its colours synced with the terminal theme.
 pub fn apply_shell_code(label: &gtk4::Label, command: &str, isolate_ltr: bool) {
-    let theme = crate::chrome_theme::active_theme();
+    let theme = crate::chrome_theme::terminal_theme();
     render_code_label(label, "shell", command, isolate_ltr, &theme);
     track_theme(label, command, Some("shell"), isolate_ltr);
 }
@@ -223,7 +223,10 @@ pub fn apply_shell_buffer(buffer: &gtk4::TextBuffer) {
 
 /// Pango colours must update alongside CSS when the terminal or desktop theme changes.
 pub fn refresh_theme() {
-    let theme = crate::chrome_theme::active_theme();
+    // Assistant labels follow the terminal palette, while editable shell buffers (confirmation,
+    // paste and settings dialogs) keep the active interface theme.
+    let label_theme = crate::chrome_theme::terminal_theme();
+    let buffer_theme = crate::chrome_theme::active_theme();
     let live = THEMED_LABELS.with_borrow_mut(|labels| {
         labels.retain(|entry| entry.label.upgrade().is_some());
         labels
@@ -242,7 +245,7 @@ pub fn refresh_theme() {
     });
     for (label, source, language, isolate_ltr) in live {
         if let Some(language) = language {
-            render_code_label(&label, &language, &source, isolate_ltr, &theme);
+            render_code_label(&label, &language, &source, isolate_ltr, &label_theme);
         } else {
             label.set_markup(&inline_markup(&source));
         }
@@ -255,7 +258,7 @@ pub fn refresh_theme() {
             .collect::<Vec<_>>()
     });
     for buffer in live_buffers {
-        highlight_shell_buffer(&buffer, &theme);
+        highlight_shell_buffer(&buffer, &buffer_theme);
     }
 }
 
@@ -606,7 +609,7 @@ fn code_block(language: &str, text: &str) -> gtk4::Widget {
         &language_name,
         text,
         false,
-        &crate::chrome_theme::active_theme(),
+        &crate::chrome_theme::terminal_theme(),
     );
     code.set_xalign(0.0);
     code.set_yalign(0.0);
@@ -723,6 +726,10 @@ fn strip_list_marker(line: &str) -> &str {
 }
 
 fn inline_markup(source: &str) -> String {
+    inline_markup_with_theme(source, &crate::chrome_theme::terminal_theme())
+}
+
+fn inline_markup_with_theme(source: &str, theme: &korterm_render::Theme) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut output = String::new();
     let mut at = 0;
@@ -753,7 +760,6 @@ fn inline_markup(source: &str) -> String {
         if chars[at] == '`' {
             if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
                 let text: String = chars[at + 1..at + 1 + end].iter().collect();
-                let theme = crate::chrome_theme::active_theme();
                 let fg = theme.foreground;
                 output.push_str(&format!(
                     "<span font_family=\"monospace\" foreground=\"#{:02x}{:02x}{:02x}\">",
@@ -1009,6 +1015,19 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(copied.as_str(), COMMAND);
+    }
+
+    #[test]
+    fn inline_markup_uses_the_given_theme_and_defaults_to_the_terminal_palette() {
+        let light = korterm_render::Theme::kornord_light();
+        let color = |theme: &korterm_render::Theme| {
+            format!(
+                "foreground=\"#{:02x}{:02x}{:02x}\"",
+                theme.foreground.r, theme.foreground.g, theme.foreground.b
+            )
+        };
+        assert!(inline_markup_with_theme("`code`", &light).contains(&color(&light)));
+        assert!(inline_markup("`code`").contains(&color(&crate::chrome_theme::terminal_theme())));
     }
 
     #[test]

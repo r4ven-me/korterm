@@ -431,19 +431,21 @@ popover.ai-dialog-menu > arrow {
 .ai-panel .ai-command-capture-bar button.suggested-action image {
     color: inherit;
 }
-window.korterm-own-colors .ai-panel { background-color: #3b4252; color: #fdfdfd; }
-window.korterm-own-colors .ai-panel .dim-label,
-window.korterm-own-colors .ai-panel .ai-tool-note,
-window.korterm-own-colors .ai-panel .ai-empty-hint { color: #fbfce0; }
-window.korterm-own-colors .ai-panel .ai-empty-title { color: #fdfdfd; }
-window.korterm-own-colors .ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop),
-window.korterm-own-colors .ai-panel .ai-header button,
-window.korterm-own-colors .ai-panel .ai-context button { background-color: #434c5e; color: #fdfdfd; }
-window.korterm-own-colors .ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop):hover,
-window.korterm-own-colors .ai-panel .ai-header button:hover,
-window.korterm-own-colors .ai-panel .ai-context button:hover { background-color: #4c566a; }
-window.korterm-own-colors .ai-panel .ai-header button:checked,
-window.korterm-own-colors .ai-panel .ai-context button:checked { background-color: #556076; color: #fbfdff; }
+/* The panel keeps these built-in surfaces in both `interface-colors` modes: this module is
+   recoloured from the terminal scheme, not from the desktop GTK theme. */
+.ai-panel { background-color: #3b4252; color: #fdfdfd; }
+.ai-panel .dim-label,
+.ai-panel .ai-tool-note,
+.ai-panel .ai-empty-hint { color: #fbfce0; }
+.ai-panel .ai-empty-title { color: #fdfdfd; }
+.ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop),
+.ai-panel .ai-header button,
+.ai-panel .ai-context button { background-color: #434c5e; color: #fdfdfd; }
+.ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop):hover,
+.ai-panel .ai-header button:hover,
+.ai-panel .ai-context button:hover { background-color: #4c566a; }
+.ai-panel .ai-header button:checked,
+.ai-panel .ai-context button:checked { background-color: #556076; color: #fbfdff; }
 "#;
 
 fn attachment_button(icon: &str, label: &str) -> gtk4::Button {
@@ -788,7 +790,7 @@ pub fn memory_keys() -> Rc<RefCell<HashMap<String, Zeroizing<String>>>> {
 
 impl AiPanel {
     pub fn new() -> Self {
-        crate::chrome_theme::register(STYLE);
+        crate::chrome_theme::register_terminal(STYLE);
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         widget.add_css_class("ai-panel");
         widget.set_visible(false);
@@ -5377,6 +5379,13 @@ fn redact_then_limit(output: &str, max_chars: usize) -> korterm_ai::privacy::Red
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn panel_keeps_builtin_nord_surfaces_without_the_own_colors_class() {
+        assert!(!STYLE.contains("window.korterm-own-colors"));
+        assert!(STYLE.contains(".ai-panel { background-color: #3b4252; color: #fdfdfd; }"));
+        assert!(STYLE.contains(".ai-panel .ai-composer {\n    background-color: #2e3440;"));
+    }
 
     #[test]
     #[ignore = "GTK only on the test VM; one process per test"]

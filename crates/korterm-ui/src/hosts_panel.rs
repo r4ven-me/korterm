@@ -230,19 +230,21 @@ paned.terminal-column > separator.wide:hover {
     color: #bf616a;
     margin: 12px;
 }
-window.korterm-own-colors .hosts-panel { background-color: #3b4252; }
-window.korterm-own-colors .hosts-panel .group-head.plain { background-color: transparent; opacity: 1; }
-window.korterm-own-colors .hosts-panel .host-card:not(.grouped) { background-color: #434c5e; color: #fdfdfd; }
-window.korterm-own-colors .hosts-panel .host-card:not(.grouped):hover { background-color: #4c566a; }
-window.korterm-own-colors .hosts-panel .host-card:not(.grouped).selected { background-color: #556076; color: #fbfdff; }
-window.korterm-own-colors .hosts-panel .hosts-hint { color: #fbfce0; opacity: 1; }
-window.korterm-own-colors .hosts-panel .hosts-error { color: #fbfcdf; }
-window.korterm-own-colors .hosts-panel .host-card:not(.grouped) .host-addr,
-window.korterm-own-colors .hosts-panel .host-card:not(.grouped) .host-name { color: inherit; opacity: 1; }
+/* The panel keeps these built-in surfaces in both `interface-colors` modes: this module is
+   recoloured from the terminal scheme, not from the desktop GTK theme. */
+.hosts-panel { background-color: #3b4252; }
+.hosts-panel .group-head.plain { background-color: transparent; opacity: 1; }
+.hosts-panel .host-card:not(.grouped) { background-color: #434c5e; color: #fdfdfd; }
+.hosts-panel .host-card:not(.grouped):hover { background-color: #4c566a; }
+.hosts-panel .host-card:not(.grouped).selected { background-color: #556076; color: #fbfdff; }
+.hosts-panel .hosts-hint { color: #fbfce0; opacity: 1; }
+.hosts-panel .hosts-error { color: #fbfcdf; }
+.hosts-panel .host-card:not(.grouped) .host-addr,
+.hosts-panel .host-card:not(.grouped) .host-name { color: inherit; opacity: 1; }
 "#;
 
 fn install_style() {
-    crate::chrome_theme::register(STYLE);
+    crate::chrome_theme::register_terminal(STYLE);
 }
 
 /// The one colour group titles are written in: Nord's darkest. The background is fitted to it,
@@ -3635,6 +3637,15 @@ mod tests {
         assert_eq!(
             name_list(["a", "b", "c", "d", "e", "f", "g", "h"]),
             "a, b, c, d, e, f and 2 more"
+        );
+    }
+
+    #[test]
+    fn panel_keeps_builtin_nord_surfaces_without_the_own_colors_class() {
+        assert!(!STYLE.contains("window.korterm-own-colors"));
+        assert!(STYLE.contains(".hosts-panel { background-color: #3b4252; }"));
+        assert!(
+            STYLE.contains(".hosts-panel .host-card:not(.grouped) { background-color: #434c5e;")
         );
     }
 

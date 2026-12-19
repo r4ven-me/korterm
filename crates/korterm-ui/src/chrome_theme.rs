@@ -73,11 +73,15 @@ const GTK_ACTIVE_TAB_HOVER_BORDER_TOKEN: &str = "#fbfcda";
 struct Registered {
     css: &'static str,
     provider: gtk4::CssProvider,
+    /// Whether the module is coloured from the terminal theme in every `interface-colors` mode.
+    terminal_palette: bool,
 }
 
 struct State {
     /// The theme of the default profile.
     terminal: Theme,
+    /// The terminal theme the installed modules were last coloured from.
+    applied_terminal: Theme,
     mode: InterfaceColors,
     /// What the modules are coloured from now.
     effective: Theme,
@@ -88,6 +92,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State {
         terminal: Theme::kornord_dark(),
+        applied_terminal: Theme::kornord_dark(),
         mode: InterfaceColors::Terminal,
         effective: Theme::kornord_dark(),
         modules: Vec::new(),
@@ -496,8 +501,26 @@ pub fn active_theme() -> Theme {
     STATE.with(|state| state.borrow().effective.clone())
 }
 
+/// The terminal theme in either `interface-colors` mode. Assistant Markdown and code highlights
+/// take their colours from it, because their surfaces follow the built-in terminal palette even in
+/// GTK mode; dialogs, header and the rest of the chrome keep [`active_theme`].
+pub fn terminal_theme() -> Theme {
+    STATE.with(|state| state.borrow().terminal.clone())
+}
+
 /// Installs the CSS of one module for the display, once, in the colours of the active theme.
 pub fn register(css: &'static str) {
+    register_module(css, false);
+}
+
+/// Installs the CSS of one module for the display, once, in the colours of the terminal theme in
+/// either `interface-colors` mode. The inner side panels and the command bar use this so they keep
+/// the built-in palette when the window chrome follows the desktop GTK theme.
+pub fn register_terminal(css: &'static str) {
+    register_module(css, true);
+}
+
+fn register_module(css: &'static str, terminal_palette: bool) {
     let Some(display) = gdk::Display::default() else {
         return;
     };
@@ -506,15 +529,33 @@ pub fn register(css: &'static str) {
         if state.modules.iter().any(|m| std::ptr::eq(m.css, css)) {
             return;
         }
+        let theme = module_theme(terminal_palette, &state.terminal, &state.effective);
         let provider = gtk4::CssProvider::new();
-        provider.load_from_data(&recolor(css, &state.effective));
+        provider.load_from_data(&recolor(css, theme));
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
             gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
-        state.modules.push(Registered { css, provider });
+        state.modules.push(Registered {
+            css,
+            provider,
+            terminal_palette,
+        });
     });
+}
+
+/// The theme a module's CSS is recoloured from.
+fn module_theme<'a>(
+    terminal_palette: bool,
+    terminal: &'a Theme,
+    effective: &'a Theme,
+) -> &'a Theme {
+    if terminal_palette {
+        terminal
+    } else {
+        effective
+    }
 }
 
 /// Sets where the window's parts take their colours from, and recolours every module already
@@ -568,10 +609,12 @@ fn mark_all_windows() {
 /// Makes `effective` the colours of the modules. Returns whether they changed. The caller
 /// refreshes the code blocks after the state is released, because they read the active theme.
 fn apply(state: &mut State, effective: Theme) -> bool {
-    if state.effective == effective {
+    let terminal_changed = state.applied_terminal != state.terminal;
+    if state.effective == effective && !terminal_changed {
         return false;
     }
     state.effective = effective;
+    state.applied_terminal = state.terminal.clone();
     let Some(display) = gdk::Display::default() else {
         return true;
     };
@@ -579,8 +622,9 @@ fn apply(state: &mut State, effective: Theme) -> bool {
         // Do not reload a provider that GTK may currently be using to snapshot a widget. GTK
         // 4.24 can retain a computed style from it until the end of the frame and crash while
         // drawing its outline. Install a complete replacement first, then detach the old object.
+        let theme = module_theme(module.terminal_palette, &state.terminal, &state.effective);
         let replacement = gtk4::CssProvider::new();
-        replacement.load_from_data(&recolor(module.css, &state.effective));
+        replacement.load_from_data(&recolor(module.css, theme));
         gtk4::style_context_add_provider_for_display(
             &display,
             &replacement,
@@ -975,6 +1019,59 @@ mod tests {
         let out = recolor("a { color: #d8dee9; background: #3b4252; }", &theme);
         assert!(out.contains("color: #3b4252"));
         assert!(!out.contains("background: #3b4252"));
+    }
+
+    #[test]
+    fn terminal_theme_accessor_uses_terminal_scheme_not_effective_gtk_palette() {
+        let terminal = Theme::kornord_dark();
+        let gtk = gtk_theme(
+            &terminal,
+            &GtkColors {
+                background: Some(parse_rgb("#f8f8f9")),
+                foreground: Some(parse_rgb("#202020")),
+                selected: Some(parse_rgb("#1f9ede")),
+                ..GtkColors::default()
+            },
+        );
+        let previous = STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            let previous = (state.terminal.clone(), state.effective.clone());
+            state.terminal = terminal.clone();
+            state.effective = gtk.clone();
+            previous
+        });
+        let terminal_colours = terminal_theme();
+        let active_colours = active_theme();
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.terminal = previous.0;
+            state.effective = previous.1;
+        });
+        assert_eq!(terminal_colours, terminal);
+        assert_eq!(active_colours, gtk);
+        assert_ne!(terminal_colours, active_colours);
+    }
+
+    #[test]
+    fn terminal_palette_modules_keep_nord_in_gtk_mode() {
+        let terminal = Theme::kornord_dark();
+        let gtk = gtk_theme(
+            &terminal,
+            &GtkColors {
+                background: Some(parse_rgb("#f8f8f9")),
+                foreground: Some(parse_rgb("#202020")),
+                selected: Some(parse_rgb("#1f9ede")),
+                ..GtkColors::default()
+            },
+        );
+        let css = ".hosts-panel { background-color: #3b4252; }\n\
+                   .ai-composer { background-color: #2e3440; }";
+        assert_eq!(
+            recolor(css, module_theme(true, &terminal, &gtk)),
+            css,
+            "terminal-palette modules must keep the built-in Nord surfaces in GTK mode"
+        );
+        assert_ne!(recolor(css, module_theme(false, &terminal, &gtk)), css);
     }
 
     #[test]

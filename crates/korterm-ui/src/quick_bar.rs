@@ -142,53 +142,82 @@ const STYLE: &str = r#"
     font-size: 0.9em;
     margin: 0 8px;
 }
-/* A menu belongs to the widget tree of the bar, but is not dark like it. */
-.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview),
-.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) label,
-.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) button {
-    color: @theme_fg_color;
+/* A menu belongs to the widget tree of the bar and follows its built-in palette, including
+   its surface and pointer. Labels inherit so group chips keep their own text colours. */
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) {
+    color: #d8dee9;
 }
-.quick-bar popover .menu-danger label {
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) > contents {
+    background-image: none;
+    background-color: #3b4252;
+    color: #d8dee9;
+    border: 1px solid #4c566a;
+}
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) > arrow {
+    background-image: none;
+    background-color: #3b4252;
+    border-color: #4c566a;
+    box-shadow: none;
+}
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) label {
+    color: inherit;
+}
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) .menu-danger label {
     color: #bf616a;
 }
-.quick-bar popover .quick-preview {
+.quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) .quick-preview {
     color: #c5ccd9;
     font-family: monospace;
     font-size: 0.85em;
 }
-/* The all-commands popover is parented to the terminal area, outside `.quick-bar`. In the
-   built-in colour mode, paint its child widgets too: Ubuntu's GTK theme otherwise leaves a white
-   search field and list inside the dark popover surface. GTK mode deliberately keeps GTK's own
-   colours. */
-window.korterm-own-colors popover.quick-all-popover entry,
-window.korterm-own-colors popover.quick-all-popover list,
-window.korterm-own-colors popover.quick-all-popover list row,
-window.korterm-own-colors popover.quick-all-popover button {
+/* The all-commands popover is parented to the terminal area, outside `.quick-bar`. Paint its
+   surface, pointer and child widgets too: Ubuntu's GTK theme otherwise leaves a white popover,
+   search field and list inside the dark palette. It follows the bar's built-in palette in both
+   `interface-colors` modes. */
+popover.quick-all-popover {
+    color: #d8dee9;
+}
+popover.quick-all-popover > contents {
+    background-image: none;
+    background-color: #3b4252;
+    color: #d8dee9;
+    border: 1px solid #4c566a;
+}
+popover.quick-all-popover > arrow {
+    background-image: none;
+    background-color: #3b4252;
+    border-color: #4c566a;
+    box-shadow: none;
+}
+popover.quick-all-popover entry,
+popover.quick-all-popover list,
+popover.quick-all-popover list row,
+popover.quick-all-popover button {
     background-image: none;
     background-color: transparent;
     color: #d8dee9;
 }
-window.korterm-own-colors popover.quick-all-popover entry {
+popover.quick-all-popover entry {
     background-color: #2e3440;
     border: 1px solid #4c566a;
 }
-window.korterm-own-colors popover.quick-all-popover entry:focus-within {
+popover.quick-all-popover entry:focus-within {
     border-color: #88c0d0;
 }
-window.korterm-own-colors popover.quick-all-popover entry text,
-window.korterm-own-colors popover.quick-all-popover entry image,
-window.korterm-own-colors popover.quick-all-popover button label,
-window.korterm-own-colors popover.quick-all-popover button image {
+popover.quick-all-popover entry text,
+popover.quick-all-popover entry image,
+popover.quick-all-popover button label,
+popover.quick-all-popover button image {
     color: inherit;
 }
-window.korterm-own-colors popover.quick-all-popover button:hover {
+popover.quick-all-popover button:hover {
     background-color: #434c5e;
     color: #eceff4;
 }
 /* A border between rows, including the all-commands popover parented to the terminal area. */
 .quick-bar popover list row,
 .quick-all-list row {
-    border-bottom: 1px solid alpha(@theme_fg_color, 0.1);
+    border-bottom: 1px solid alpha(#d8dee9, 0.1);
 }
 .quick-bar popover list row:last-child,
 .quick-all-list row:last-child {
@@ -210,22 +239,22 @@ window.korterm-own-colors popover.quick-all-popover button:hover {
     background-color: #4c566a;
     color: #eceff4;
 }
-/* The preview window beside a command. Surface and text are set together, so the text stays
-   readable on any GTK theme. */
-window.korterm-own-colors .quick-bar { background-color: #3b4252; color: #fdfdfd; }
-window.korterm-own-colors .quick-bar .quick-hint { color: #fbfce0; }
-window.korterm-own-colors .quick-bar .quick-error { color: #fbfcdf; }
-window.korterm-own-colors .quick-bar .quick-list-button,
-window.korterm-own-colors .quick-bar .quick-command { background-color: #434c5e; color: #fdfdfd; }
-window.korterm-own-colors .quick-bar .quick-list-button:hover,
-window.korterm-own-colors .quick-bar .quick-command:hover { background-color: #4c566a; }
-window.korterm-own-colors .quick-bar .quick-list-button:checked,
-window.korterm-own-colors .quick-bar .quick-command:checked { background-color: #556076; color: #fbfdff; }
-window.korterm-own-colors .quick-bar .quick-command.quick-group.quick-drop-into { background-color: #526b7a; color: #fbfce1; }
+/* The bar keeps these built-in surfaces in both `interface-colors` modes: this module is
+   recoloured from the terminal scheme, not from the desktop GTK theme. */
+.quick-bar { background-color: #3b4252; color: #fdfdfd; }
+.quick-bar .quick-hint { color: #fbfce0; }
+.quick-bar .quick-error { color: #fbfcdf; }
+.quick-bar .quick-list-button,
+.quick-bar .quick-command { background-color: #434c5e; color: #fdfdfd; }
+.quick-bar .quick-list-button:hover,
+.quick-bar .quick-command:hover { background-color: #4c566a; }
+.quick-bar .quick-list-button:checked,
+.quick-bar .quick-command:checked { background-color: #556076; color: #fbfdff; }
+.quick-bar .quick-command.quick-group.quick-drop-into { background-color: #526b7a; color: #fbfce1; }
 "#;
 
 fn install_style() {
-    crate::chrome_theme::register(STYLE);
+    crate::chrome_theme::register_terminal(STYLE);
 }
 
 #[derive(Clone)]
@@ -3606,6 +3635,26 @@ mod tests {
             confirm: false,
             hidden_from_bar: false,
         }
+    }
+
+    #[test]
+    fn bar_keeps_builtin_nord_surfaces_without_the_own_colors_class() {
+        assert!(!STYLE.contains("window.korterm-own-colors"));
+        assert!(!STYLE.contains("@theme_fg_color"));
+        assert!(STYLE.contains(".quick-bar { background-color: #3b4252; color: #fdfdfd; }"));
+        assert!(STYLE.contains("popover.quick-all-popover entry {\n    background-color: #2e3440;"));
+        assert!(STYLE.contains(
+            "popover.quick-all-popover > contents {\n    background-image: none;\n    background-color: #3b4252;\n    color: #d8dee9;\n    border: 1px solid #4c566a;"
+        ));
+        assert!(STYLE.contains(
+            "popover.quick-all-popover > arrow {\n    background-image: none;\n    background-color: #3b4252;\n    border-color: #4c566a;\n    box-shadow: none;"
+        ));
+        assert!(STYLE.contains(
+            ".quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) > contents {\n    background-image: none;\n    background-color: #3b4252;\n    color: #d8dee9;\n    border: 1px solid #4c566a;"
+        ));
+        assert!(STYLE.contains(
+            ".quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) > arrow {"
+        ));
     }
 
     #[test]
