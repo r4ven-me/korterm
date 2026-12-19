@@ -50,7 +50,7 @@ pub enum Action {
     Find,
     FindNext,
     FindPrevious,
-    ToggleWindow,
+
     ToggleHosts,
     ToggleQuickBar,
     QuickCommandsList,
@@ -306,12 +306,6 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             "find-previous",
             crate::i18n::text("Previous match", "Предыдущее совпадение"),
             &["<Primary><Shift>g"],
-        ),
-        (
-            Action::ToggleWindow,
-            "toggle-window",
-            crate::i18n::text("Show or hide KorTerm", "Показать или скрыть KorTerm"),
-            &["<Primary>grave"],
         ),
         (
             Action::ToggleHosts,
@@ -609,16 +603,11 @@ mod tests {
     }
 
     #[test]
-    fn toggle_is_bound_to_grave() {
-        let modifiers = ModifierType::CONTROL_MASK;
-        let bindings = Bindings {
-            entries: vec![(Action::ToggleWindow, Key::grave, modifiers)],
-        };
-
-        assert_eq!(
-            bindings.lookup(Key::grave, modifiers),
-            Some(Action::ToggleWindow)
-        );
+    fn window_toggle_is_not_an_in_app_shortcut() {
+        assert!(!is_action_name("toggle-window"));
+        assert!(ACTIONS
+            .iter()
+            .all(|(_, _, _, defaults)| !defaults.contains(&"<Primary>grave")));
     }
 
     #[test]

@@ -1202,8 +1202,7 @@ fn primary_windows(windows: &Windows) -> Vec<Rc<Ui>> {
         .collect()
 }
 
-/// Minimum time between two toggles. One key press can reach KorTerm and the desktop's custom
-/// shortcut at once, and the second toggle would undo the first.
+/// Minimum time between two toggles, to avoid immediately undoing an accidental repeat.
 const TOGGLE_DEBOUNCE: Duration = Duration::from_millis(300);
 
 thread_local! {
@@ -3879,7 +3878,7 @@ impl Ui {
             Action::Find => self.toggle_find(),
             Action::FindNext => self.find_step(true),
             Action::FindPrevious => self.find_step(false),
-            Action::ToggleWindow => self.toggle_window(),
+
             Action::ToggleHosts => self.toggle_hosts(),
             Action::ToggleQuickBar => self.toggle_quick_bar(),
             Action::ToggleAiPanel => self.toggle_ai(),

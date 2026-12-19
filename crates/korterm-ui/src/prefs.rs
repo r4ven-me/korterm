@@ -1884,7 +1884,7 @@ fn shortcut_label<'a>(name: &str, english: &'a str) -> &'a str {
         "find" => text(english, "Найти в терминале"),
         "find-next" => text(english, "Следующее совпадение"),
         "find-previous" => text(english, "Предыдущее совпадение"),
-        "toggle-window" => text(english, "Показать или скрыть KorTerm"),
+
         "toggle-hosts" => text(english, "Показать или скрыть SSH-хосты"),
         "toggle-quick-bar" => text(english, "Показать или скрыть быстрые команды"),
         "quick-commands-list" => text(english, "Список быстрых команд"),

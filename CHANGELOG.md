@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Remove the in-app show/hide shortcut. To show or hide KorTerm globally, bind `korterm --toggle` in your desktop settings.
+
 - Keep the hosts and assistant panels, the quick-command bar, and the assistant input on the selected terminal color scheme's built-in palette in GTK interface-colors mode instead of system colors.
 
 ## 0.9.11

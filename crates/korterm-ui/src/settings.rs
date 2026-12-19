@@ -858,6 +858,8 @@ impl Settings {
         } else {
             serde_yaml_ng::from_str(text).map_err(SettingsError::Parse)?
         };
+        // Keep older configs valid after removing the in-app window toggle.
+        settings.shortcuts.remove("toggle-window");
         let extra = settings.fold_legacy_profiles()?;
         settings.validate()?;
         for (_, profile) in &extra {
@@ -1516,6 +1518,13 @@ profiles:
         let s = Settings::parse("shortcuts:\n  toggle-hosts: ''\n  about: F3\n").unwrap();
         assert_eq!(s.shortcuts["toggle-hosts"], "");
         assert!(Settings::parse("shortcuts:\n  no-such-action: F3\n").is_err());
+    }
+
+    #[test]
+    fn a_legacy_window_toggle_is_ignored_without_losing_other_shortcuts() {
+        let s = Settings::parse("shortcuts:\n  toggle-window: '<Primary>grave'\n  about: F3\n")
+            .unwrap();
+        assert_eq!(s.shortcuts, BTreeMap::from([("about".into(), "F3".into())]));
     }
 
     #[test]
