@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.11
+
 - Keep GTK window controls native in desktop-theme mode and improve the built-in palettes for stacked tabs, floating panels, search and preference controls.
 
 ## 0.9.10
