@@ -833,6 +833,7 @@ fn configure_record(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget 
     let encrypt = gtk4::Switch::new();
     encrypt.set_widget_name("record-encrypt-switch");
     encrypt.set_halign(gtk4::Align::Start);
+    encrypt.set_valign(gtk4::Align::Center);
     encrypt.update_property(&[gtk4::accessible::Property::Label(encrypt_label)]);
     row(&grid, 2, encrypt_label, &encrypt);
 

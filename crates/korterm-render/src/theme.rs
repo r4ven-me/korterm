@@ -64,6 +64,8 @@ const NORD_FOREGROUND: Rgb = rgb(0xd8dee9);
 /// between about 1.1 and 2.0 contrast on Kornord Dark, so this lifts only colours that a theme
 /// would make almost indistinguishable from the background.
 const SURFACE_CONTRAST: f32 = 1.2;
+/// The Nord surface whose contrast against the background [`Theme::calibrated_surface_t`] keeps.
+const NORD_SURFACE_REF: Rgb = rgb(0x3b4252);
 
 const fn rgb(hex: u32) -> Rgb {
     Rgb {
@@ -71,6 +73,12 @@ const fn rgb(hex: u32) -> Rgb {
         g: (hex >> 8) as u8,
         b: hex as u8,
     }
+}
+
+/// Where `colour` sits between Nord's background and foreground, by Rec. 709 luma.
+fn ramp_position(colour: Rgb) -> f64 {
+    let luma = |c: Rgb| 0.2126 * f64::from(c.r) + 0.7152 * f64::from(c.g) + 0.0722 * f64::from(c.b);
+    (luma(colour) - luma(NORD_BACKGROUND)) / (luma(NORD_FOREGROUND) - luma(NORD_BACKGROUND))
 }
 
 impl Theme {
@@ -300,60 +308,63 @@ impl Theme {
     /// Puts a neutral Nord colour on this theme's ramp from background to foreground.
     ///
     /// The interface colours were drawn for Nord (a dark surface a little lighter than the
-    /// background, text near the foreground, and so on). Each channel of such a colour sits at some
-    /// point between Nord's background and foreground; this returns the colour at the same points
-    /// between this theme's. Nord's background and foreground map to this theme's background and
-    /// foreground. For Kornord Dark the result is the colour itself. A colour outside the ramp
-    /// (brighter than Nord's foreground) goes outside this theme's ramp by the same fraction, and
-    /// the channel is limited to 0..=255.
+    /// background, text near the foreground, and so on). The position of such a colour between
+    /// Nord's background and foreground is taken from its luma, and the same position is used for
+    /// all three channels between this theme's background and foreground. Using one scalar keeps
+    /// the hue: a cold slate stays cold and a neutral grey stays neutral on a light theme, instead
+    /// of turning yellow when the blue channel is inverted. For Kornord Dark the result is the
+    /// colour itself. Nord's background maps to this theme's background.
     ///
-    /// A mapped colour other than the background that would sit too close to it is moved towards
-    /// the foreground; see [`Self::separate_from_background`].
+    /// A non-background surface that would sit too close to the background is pushed along the
+    /// ramp; see [`Self::calibrated_surface_t`].
     pub fn from_nord_neutral(&self, nord: Rgb) -> Rgb {
+        if self.background == NORD_BACKGROUND && self.foreground == NORD_FOREGROUND {
+            return nord;
+        }
         if nord == NORD_BACKGROUND {
             return self.background;
         }
-        let bg = NORD_BACKGROUND;
-        let fg = NORD_FOREGROUND;
-        let channel = |c: u8, nbg: u8, nfg: u8, bg: u8, fg: u8| -> u8 {
-            let t = (f64::from(c) - f64::from(nbg)) / (f64::from(nfg) - f64::from(nbg));
-            let v = f64::from(bg) + t * (f64::from(fg) - f64::from(bg));
-            v.round().clamp(0.0, 255.0) as u8
-        };
-        let mapped = Rgb {
-            r: channel(nord.r, bg.r, fg.r, self.background.r, self.foreground.r),
-            g: channel(nord.g, bg.g, fg.g, self.background.g, self.foreground.g),
-            b: channel(nord.b, bg.b, fg.b, self.background.b, self.foreground.b),
-        };
-        self.separate_from_background(mapped)
+        self.ramp_colour(self.calibrated_surface_t(ramp_position(nord)))
     }
 
-    /// Keeps a mapped colour visibly apart from the background. On a theme whose foreground and
-    /// background are close in lightness the linear ramp can leave a panel almost invisible, so
-    /// this moves it towards the foreground until it reaches [`SURFACE_CONTRAST`]. A colour that
-    /// already has that contrast is returned unchanged. Nord's own ramp (Kornord Dark) is never
-    /// adjusted, because its surfaces are meant to be low-contrast; if even the foreground does
-    /// not reach the target, the mapped colour is returned as it is.
-    fn separate_from_background(&self, mapped: Rgb) -> Rgb {
-        let nord_ramp = self.background == NORD_BACKGROUND && self.foreground == NORD_FOREGROUND;
-        if nord_ramp || contrast_ratio(mapped, self.background) >= SURFACE_CONTRAST {
-            return mapped;
+    /// Bends a ramp position so that Nord's reference surface keeps [`SURFACE_CONTRAST`] against
+    /// this theme's background. The curve is `t^gamma` with `gamma < 1` only when the reference
+    /// surface would otherwise be too close to the background, so `0` and `1` stay fixed and the
+    /// order of positions is preserved.
+    fn calibrated_surface_t(&self, t: f64) -> f64 {
+        let t_ref = ramp_position(NORD_SURFACE_REF);
+        let contrast = |position| contrast_ratio(self.ramp_colour(position), self.background);
+        let mut t_need: f64 = 0.25;
+        if !(0.0 < t && t < 1.0)
+            || contrast(t_ref) >= SURFACE_CONTRAST
+            || contrast(t_need) < SURFACE_CONTRAST
+        {
+            return t;
         }
-        let towards = |from: u8, to: u8, t: f64| -> u8 {
-            (f64::from(from) + t * (f64::from(to) - f64::from(from))).round() as u8
-        };
-        for step in 1..=50 {
-            let t = f64::from(step) * 0.02;
-            let candidate = Rgb {
-                r: towards(mapped.r, self.foreground.r, t),
-                g: towards(mapped.g, self.foreground.g, t),
-                b: towards(mapped.b, self.foreground.b, t),
-            };
-            if contrast_ratio(candidate, self.background) >= SURFACE_CONTRAST {
-                return candidate;
+        let mut lo = t_ref;
+        for _ in 0..12 {
+            let mid = f64::midpoint(lo, t_need);
+            if contrast(mid) >= SURFACE_CONTRAST {
+                t_need = mid;
+            } else {
+                lo = mid;
             }
         }
-        mapped
+        let gamma = t_need.ln() / t_ref.ln();
+        t.powf(gamma)
+    }
+
+    fn ramp_colour(&self, t: f64) -> Rgb {
+        let lerp = |from: u8, to: u8| -> u8 {
+            (f64::from(from) + t * (f64::from(to) - f64::from(from)))
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Rgb {
+            r: lerp(self.background.r, self.foreground.r),
+            g: lerp(self.background.g, self.foreground.g),
+            b: lerp(self.background.b, self.foreground.b),
+        }
     }
 
     /// The theme called `name`, by the rule of [`theme_name_index`].
@@ -480,13 +491,47 @@ mod tests {
     #[test]
     fn light_theme_surfaces_stay_visible_against_the_background() {
         for theme in light_themes() {
-            for hex in [0x343b49, 0x3b4252, 0x434c5e] {
+            for (hex, minimum) in [(0x343b49, 1.09), (0x3b4252, 1.2), (0x434c5e, 1.3)] {
                 let surface = theme.from_nord_neutral(rgb(hex));
                 let ratio = contrast_ratio(surface, theme.background);
                 assert!(
-                    ratio >= SURFACE_CONTRAST,
+                    ratio >= minimum,
                     "{} {hex:06x}: contrast {ratio:.2}",
                     theme.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn surfaces_keep_their_order_on_every_builtin_theme() {
+        let order = [0x343b49, 0x3b4252, 0x434c5e, 0x4c566a, 0x556076];
+        for theme in Theme::builtin() {
+            let contrasts: Vec<f32> = order
+                .iter()
+                .map(|&hex| contrast_ratio(theme.from_nord_neutral(rgb(hex)), theme.background))
+                .collect();
+            for pair in contrasts.windows(2) {
+                assert!(pair[0] < pair[1], "{}: {contrasts:?}", theme.name);
+            }
+        }
+    }
+
+    #[test]
+    fn neutral_light_theme_has_no_yellow_cast() {
+        let mut mint = Theme::kornord_dark();
+        mint.background = rgb(0xf8f8f9);
+        mint.foreground = rgb(0x202020);
+        let mut adwaita = Theme::kornord_dark();
+        adwaita.background = rgb(0xfafafa);
+        adwaita.foreground = rgb(0x3d3846);
+        for theme in [mint, adwaita] {
+            for hex in [0x343b49, 0x3b4252, 0x434c5e, 0x4c566a, 0x556076, 0x7b89a4] {
+                let c = theme.from_nord_neutral(rgb(hex));
+                assert!(
+                    i16::from(c.r) - i16::from(c.b) <= 2,
+                    "{hex:06x} -> {c:?} on {:?}",
+                    theme.background
                 );
             }
         }

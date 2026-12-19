@@ -76,10 +76,16 @@ window.korterm-modal-window,
 window.korterm-modal-window.background,
 window.korterm-modal-window.csd,
 window.korterm-modal-window.dialog {
+    border-radius: 14px;
+}
+/* Colours only in the built-in look: with the GTK theme the desktop paints the dialog. */
+window.korterm-modal-window.korterm-own-colors,
+window.korterm-modal-window.korterm-own-colors.background,
+window.korterm-modal-window.korterm-own-colors.csd,
+window.korterm-modal-window.korterm-own-colors.dialog {
     background-image: none;
     background-color: #343b49;
     color: #fbfdf5;
-    border-radius: 14px;
     border: 1px solid #5e81ac;
     border-image: none;
     outline: none;
@@ -106,8 +112,8 @@ window.korterm-modal-window.tiled.csd:backdrop,
 window.korterm-modal-window.fullscreen.csd:backdrop {
     box-shadow: none;
 }
-window.korterm-modal-window decoration,
-window.korterm-modal-window.csd decoration {
+window.korterm-modal-window.korterm-own-colors decoration,
+window.korterm-modal-window.korterm-own-colors.csd decoration {
     background-image: none;
     background-color: transparent;
     border-radius: 14px;
@@ -118,16 +124,15 @@ window.korterm-modal-window.csd decoration {
 }
 window.korterm-modal-window.maximized,
 window.korterm-modal-window.maximized decoration,
-window.korterm-modal-window.maximized headerbar.korterm-modal-header,
+window.korterm-modal-window.korterm-own-colors.maximized headerbar.korterm-modal-header,
 window.korterm-modal-window.maximized .korterm-modal-body,
 window.korterm-modal-window.tiled,
 window.korterm-modal-window.tiled decoration,
-window.korterm-modal-window.tiled headerbar.korterm-modal-header,
+window.korterm-modal-window.korterm-own-colors.tiled headerbar.korterm-modal-header,
 window.korterm-modal-window.tiled .korterm-modal-body {
     border-radius: 0;
 }
-window.korterm-modal-window.csd headerbar.korterm-modal-header,
-window.korterm-modal-window headerbar.korterm-modal-header {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header {
     background-image: none;
     background-color: #2e3440;
     color: #fbfdf2;
@@ -138,12 +143,12 @@ window.korterm-modal-window headerbar.korterm-modal-header {
     min-height: 36px;
     padding: 0 6px;
 }
-window.korterm-modal-window headerbar.korterm-modal-header label,
-window.korterm-modal-window headerbar.korterm-modal-header .title {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header label,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header .title {
     color: #fbfdf2;
     font-weight: 600;
 }
-window.korterm-modal-window headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize) {
     background-image: none;
     background-color: transparent;
     color: #fbfdf5;
@@ -155,16 +160,13 @@ window.korterm-modal-window headerbar.korterm-modal-header button:not(.titlebutt
     margin: 3px 2px;
     padding: 0;
 }
-window.korterm-modal-window headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):hover {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):hover {
     background-color: #434c5e;
     color: #fdfdfd;
 }
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize,
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize,
-window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close {
     background-image: none;
     background-color: transparent;
     color: #fbfdf5;
@@ -178,7 +180,7 @@ window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button
     margin: 4px 2px;
     padding: 0;
 }
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button image {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button image {
     background-image: none;
     background-color: transparent;
     color: #fbfdf5;
@@ -192,31 +194,25 @@ window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize:hover,
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.minimize:active,
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize:hover,
-window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize:active,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize:hover,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.minimize:active,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize:hover,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.maximize:active {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.maximize:active {
     background-image: none;
     background-color: #434c5e;
     color: #fdfdfd;
 }
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:hover,
-window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active {
     background-image: none;
     background-color: #bf616a;
     color: #fbfdf4;
 }
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button:hover image,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button:active image {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button:hover image,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button:active image {
     background-image: none;
     background-color: transparent;
     color: #fdfdfd;
 }
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover image,
-window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active image {
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:hover image,
+window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active image {
     color: #fbfdf4;
 }
 window.korterm-modal-window .korterm-modal-body {
@@ -239,13 +235,20 @@ window.korterm-modal-window.korterm-own-colors button:not(.color) image {
     color: inherit;
 }
 window.korterm-modal-window.korterm-own-colors entry,
+window.korterm-modal-window.korterm-own-colors entry:backdrop,
+window.korterm-modal-window.korterm-own-colors entry:disabled,
 window.korterm-modal-window.korterm-own-colors spinbutton,
+window.korterm-modal-window.korterm-own-colors spinbutton:backdrop,
+window.korterm-modal-window.korterm-own-colors spinbutton:disabled,
+window.korterm-modal-window.korterm-own-colors passwordentry:backdrop,
+window.korterm-modal-window.korterm-own-colors passwordentry:disabled,
 window.korterm-modal-window.korterm-own-colors passwordentry {
     background-image: none;
     background-color: #2e3440;
     color: #fbfdf5;
     border: 1px solid #4c566a;
     border-radius: 8px;
+    box-shadow: none;
 }
 window.korterm-modal-window.korterm-own-colors entry:focus-within,
 window.korterm-modal-window.korterm-own-colors spinbutton:focus-within,
@@ -253,8 +256,20 @@ window.korterm-modal-window.korterm-own-colors passwordentry:focus-within {
     border-color: #88c0d0;
 }
 window.korterm-modal-window.korterm-own-colors entry > text,
+window.korterm-modal-window.korterm-own-colors entry > text:focus-within,
+window.korterm-modal-window.korterm-own-colors entry > text:disabled,
 window.korterm-modal-window.korterm-own-colors spinbutton > text,
-window.korterm-modal-window.korterm-own-colors passwordentry > text {
+window.korterm-modal-window.korterm-own-colors passwordentry > text,
+window.korterm-modal-window.korterm-own-colors passwordentry > text:focus-within,
+window.korterm-modal-window.korterm-own-colors passwordentry > text:disabled,
+window.korterm-modal-window.korterm-own-colors spinbutton text,
+window.korterm-modal-window.korterm-own-colors spinbutton text:focus-within,
+window.korterm-modal-window.korterm-own-colors spinbutton text:disabled {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
     color: #fbfdf5;
     caret-color: #fbfdf5;
 }
@@ -361,23 +376,61 @@ window.korterm-modal-window.korterm-own-colors checkbutton:hover radio:checked {
     color: #fbfdf1;
     box-shadow: none;
 }
-window.korterm-modal-window.korterm-own-colors notebook > header {
+window.korterm-modal-window.korterm-own-colors notebook.frame {
+    background-image: none;
+    background-color: #343b49;
+    border: 1px solid #4c566a;
+    border-radius: 8px;
+}
+window.korterm-modal-window.korterm-own-colors notebook > stack,
+window.korterm-modal-window.korterm-own-colors notebook > stack:backdrop {
+    background-image: none;
+    background-color: #343b49;
+    border: none;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors notebook > header,
+window.korterm-modal-window.korterm-own-colors notebook > header.top,
+window.korterm-modal-window.korterm-own-colors notebook > header:backdrop {
     background-image: none;
     background-color: #2e3440;
+    border: none;
     border-bottom: 1px solid #4c566a;
+    box-shadow: none;
+    padding: 3px 4px 0 4px;
 }
 window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab,
-window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab label {
-    color: #fbfdf3;
+window.korterm-modal-window.korterm-own-colors notebook > header.top > tabs > tab {
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-bottom: none;
     border-radius: 6px 6px 0 0;
+    box-shadow: none;
+    color: #fbfdf3;
+    padding: 5px 12px;
+}
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab label { color: inherit; }
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab:hover:not(:checked),
+window.korterm-modal-window.korterm-own-colors notebook > header.top > tabs > tab:hover:not(:checked) {
+    background-color: #3b4252;
+    color: #fbfdf5;
 }
 window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab:checked,
-window.korterm-modal-window.korterm-own-colors notebook > header > tabs > tab:checked label {
-    color: #fbfdf5;
+window.korterm-modal-window.korterm-own-colors notebook > header.top > tabs > tab:checked,
+window.korterm-modal-window.korterm-own-colors notebook > header.top > tabs > tab:checked:hover {
     background-color: #343b49;
+    border-color: #4c566a;
+    border-bottom-color: transparent;
     box-shadow: inset 0 -2px #88c0d0;
+    color: #fbfdf5;
 }
-window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel) {
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > arrow,
+window.korterm-modal-window.korterm-own-colors notebook > header > tabs > arrow:hover {
+    background: transparent;
+    color: #fbfdf3;
+}
+window.korterm-modal-window.korterm-own-colors button:not(.up):not(.down):not(.toggle):not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel) {
     background-image: none;
     background-color: #3b4252;
     color: #fdfdfd;
@@ -387,8 +440,8 @@ window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.clo
     box-shadow: none;
     outline: none;
 }
-window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):hover,
-window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):active {
+window.korterm-modal-window.korterm-own-colors button:not(.up):not(.down):not(.toggle):not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):hover,
+window.korterm-modal-window.korterm-own-colors button:not(.up):not(.down):not(.toggle):not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):active {
     background-image: none;
     background-color: #4c566a;
     border-color: #81a1c1;
@@ -396,7 +449,7 @@ window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.clo
     box-shadow: none;
     outline: none;
 }
-window.korterm-modal-window.korterm-own-colors button:not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):focus:not(:focus-visible) {
+window.korterm-modal-window.korterm-own-colors button:not(.up):not(.down):not(.toggle):not(.titlebutton):not(.close):not(.minimize):not(.maximize):not(.flat):not(.color):not(.suggested-action):not(.destructive-action):not(.korterm-copy-button):not(.korterm-modal-cancel):not(.confirm-copy-button):not(.confirm-cancel):focus:not(:focus-visible) {
     background-image: none;
     border-image: none;
     box-shadow: none;
@@ -415,46 +468,112 @@ window.korterm-modal-window.korterm-own-colors button.flat:hover {
     background-color: #434c5e;
     color: #fdfdfd;
 }
+window.korterm-modal-window.korterm-own-colors spinbutton > button {
+    background: transparent;
+    color: #fbfdf5;
+    border: none;
+    border-left: 1px solid #4c566a;
+    border-radius: 0;
+    min-width: 28px;
+    min-height: 28px;
+    margin: 0;
+    padding: 0;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors spinbutton > button:last-child { border-radius: 0 7px 7px 0; }
+window.korterm-modal-window.korterm-own-colors spinbutton > button:hover { background-color: #434c5e; }
+window.korterm-modal-window.korterm-own-colors spinbutton > button:active { background-color: #4c566a; }
+window.korterm-modal-window.korterm-own-colors entry > image,
+window.korterm-modal-window.korterm-own-colors passwordentry > image,
+window.korterm-modal-window.korterm-own-colors entry > text > placeholder,
+window.korterm-modal-window.korterm-own-colors passwordentry > text > placeholder { color: #fbfdf3; }
+window.korterm-modal-window.korterm-own-colors dropdown > button {
+    background-image: none;
+    background-color: #3b4252;
+    border: 1px solid #4c566a;
+    border-radius: 8px;
+    box-shadow: none;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors dropdown > button:hover,
+window.korterm-modal-window.korterm-own-colors dropdown > button:active,
+window.korterm-modal-window.korterm-own-colors dropdown > button:checked {
+    background-color: #434c5e;
+    border-color: #81a1c1;
+}
+window.korterm-modal-window.korterm-own-colors dropdown > button > box > stack > row:hover { background: transparent; box-shadow: none; }
+window.korterm-modal-window.korterm-own-colors dropdown popover > contents,
+window.korterm-modal-window.korterm-own-colors dropdown popover > arrow {
+    background-image: none;
+    background-color: #3b4252;
+    border: 1px solid #4c566a;
+    border-radius: 10px;
+}
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:hover,
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected,
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected:hover {
+    background-image: none;
+    background-color: #434c5e;
+    box-shadow: none;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected,
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected:hover { background-color: #4c566a; }
+window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row label { color: inherit; }
+window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar,
+window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar trough { background: transparent; border: none; }
+window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar slider { background-image: none; background-color: #4c566a; border: none; }
+window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar slider:hover { background-color: #556076; }
+window.korterm-modal-window.korterm-own-colors separator { background-image: none; background-color: #4c566a; }
+/* The pill of the reference GTK theme `Kornord-dark`: a solid 40 x 20 px capsule with a 16 px knob
+   inset by 2 px. The transparent 4 px border widens the clickable area to 48 x 28 px. */
 window.korterm-modal-window.korterm-own-colors switch {
     background-image: none;
-    background-color: #2e3440;
+    background-color: #fbfce7;
     background-clip: padding-box;
-    border: 1px solid #81a1c1;
+    border: 4px solid transparent;
     border-image: none;
     border-radius: 9999px;
     box-shadow: none;
     outline: none;
-    /* Transparent vertical padding keeps the clickable area at 28 px high, as required. */
-    padding: 4px 2px;
-    /* Draw the pill with a real rounded border, not a rectangular background overlay. */
-    min-width: 37px;
-    min-height: 18px;
-}
-
-window.korterm-modal-window.korterm-own-colors switch:checked {
-    background-image: none;
-    background-color: #88c0d0;
-    border-color: #88c0d0;
-    box-shadow: none;
+    padding: 0;
+    min-width: 40px;
+    min-height: 20px;
+    color: transparent;
+    transition: background-color 140ms ease-out;
 }
 window.korterm-modal-window.korterm-own-colors switch:hover {
-    border-color: #8fbcbb;
+    background-color: #fbfce6;
+}
+window.korterm-modal-window.korterm-own-colors switch:checked {
+    background-image: none;
+    background-color: #fbfce5;
+    border-color: transparent;
+    box-shadow: none;
+}
+window.korterm-modal-window.korterm-own-colors switch:checked:hover {
+    background-color: #fbfce4;
 }
 window.korterm-modal-window.korterm-own-colors switch > slider {
     background-image: none;
-    background-color: #fbfdf5;
+    background-color: #fbfce3;
     border: none;
     border-radius: 9999px;
     box-shadow: none;
-    min-width: 13px;
-    min-height: 13px;
+    min-width: 16px;
+    min-height: 16px;
     margin: 2px;
 }
 window.korterm-modal-window.korterm-own-colors switch:checked > slider {
-    background-color: #fbfdf7;
+    background-color: #fbfce3;
 }
 window.korterm-modal-window.korterm-own-colors switch > image {
     color: transparent;
+    opacity: 0;
+}
+window.korterm-modal-window.korterm-own-colors switch:focus-visible {
+    outline: 2px solid #88c0d0;
+    outline-offset: -2px;
 }
 window.korterm-modal-window button.suggested-action {
     background-image: none;
@@ -503,8 +622,7 @@ window.korterm-modal-window.korterm-own-colors passwordentry:disabled {
     opacity: 0.45;
 }
 window.korterm-modal-window button:focus-visible,
-window.korterm-modal-window.korterm-own-colors button:focus-visible,
-window.korterm-modal-window.korterm-own-colors switch:focus-visible {
+window.korterm-modal-window.korterm-own-colors button:focus-visible {
     outline: 2px solid #88c0d0;
     outline-offset: 2px;
 }
@@ -1396,12 +1514,12 @@ mod tests {
             let header_bg = theme.from_nord_neutral(hex_rgb(0x2e3440));
             let body_fg = extract_recolored(
                 &recolored,
-                "window.korterm-modal-window,\nwindow.korterm-modal-window.background,\nwindow.korterm-modal-window.csd,\nwindow.korterm-modal-window.dialog {",
+                "window.korterm-modal-window.korterm-own-colors.dialog {",
                 "color:",
             );
             let header_fg = extract_recolored(
                 &recolored,
-                "window.korterm-modal-window.csd headerbar.korterm-modal-header,\nwindow.korterm-modal-window headerbar.korterm-modal-header {",
+                "window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header {",
                 "color:",
             );
             let heading_fg = extract_recolored(&recolored, ".korterm-modal-title {", "color:");
@@ -1466,12 +1584,12 @@ mod tests {
             );
             let close_hover_bg = extract_recolored(
                 &recolored,
-                "window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {",
+                "window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active {",
                 "background-color:",
             );
             let close_hover_fg = extract_recolored(
                 &recolored,
-                "window.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window headerbar.korterm-modal-header windowcontrols button.close:active {",
+                "window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:hover,\nwindow.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active {",
                 "color:",
             );
             let badge_fg = extract_recolored(&recolored, ".korterm-modal-badge {", "color:");
@@ -1570,27 +1688,129 @@ mod tests {
             &STYLE[open..end]
         };
         let track = block("window.korterm-modal-window.korterm-own-colors switch {");
-        assert!(track.contains("min-width: 37px;"));
-        assert!(track.contains("min-height: 18px;"));
-        assert!(track.contains("padding: 4px 2px;"));
-        assert!(track.contains("border: 1px solid #81a1c1;"));
+        assert!(track.contains("min-width: 40px;"));
+        assert!(track.contains("min-height: 20px;"));
+        assert!(track.contains("border: 4px solid transparent;"));
         assert!(track.contains("border-radius: 9999px;"));
         assert!(track.contains("background-image: none;"));
         assert!(track.contains("background-clip: padding-box;"));
         assert!(!track.contains("background-size:"));
         let hover = block("window.korterm-modal-window.korterm-own-colors switch:hover {");
-        assert!(hover.contains("border-color: #8fbcbb;"));
+        assert!(hover.contains("background-color: #fbfce6;"));
         let checked = block("window.korterm-modal-window.korterm-own-colors switch:checked {");
-        assert!(checked.contains("border-color: #88c0d0;"));
-        assert!(STYLE.find("switch:hover {") > STYLE.find("switch:checked {"));
+        assert!(checked.contains("background-color: #fbfce5;"));
+        let checked_hover =
+            block("window.korterm-modal-window.korterm-own-colors switch:checked:hover {");
+        assert!(checked_hover.contains("background-color: #fbfce4;"));
+        assert!(STYLE.find("switch:checked:hover {") > STYLE.find("switch:checked {"));
         let slider = block("window.korterm-modal-window.korterm-own-colors switch > slider {");
-        assert!(slider.contains("min-width: 13px;"));
-        assert!(slider.contains("min-height: 13px;"));
+        assert!(slider.contains("min-width: 16px;"));
+        assert!(slider.contains("min-height: 16px;"));
         assert!(slider.contains("margin: 2px;"));
-        // The track is about 20% smaller than before (46 x 22 px); the knob keeps a 2 px inset.
-        // Track 37 x 18 px plus 5 px vertical padding gives 28 px of hit height.
-        assert_eq!(18.0 + 2.0 * 4.0 + 2.0 * 1.0, 28.0);
-        assert_eq!(37.0 - 2.0 * 2.0, 33.0);
+        // Visible capsule 40 x 20 px; the transparent 4 px border gives a 48 x 28 px hit area.
+        assert_eq!(20.0 + 2.0 * 4.0, 28.0);
+        assert_eq!(40.0 + 2.0 * 4.0, 48.0);
+        // The knob (16 px) sits inside the capsule with 2 px on each side.
+        assert_eq!(40.0 - 2.0 * 2.0 - 16.0, 20.0);
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_builtin_preference_controls_render_without_desktop_colors() {
+        use gtk4::{gdk::prelude::*, graphene};
+
+        gtk4::init().unwrap();
+        let theme = korterm_render::Theme::kornord_dark();
+        crate::chrome_theme::set_theme(&theme, crate::settings::InterfaceColors::Terminal);
+        let win = gtk4::Window::new();
+        style_window(&win, false);
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        let make_switch = |active| {
+            let switch = gtk4::Switch::new();
+            switch.set_active(active);
+            switch.set_halign(gtk4::Align::Center);
+            body.append(&switch);
+            switch
+        };
+        let off = make_switch(false);
+        let on = make_switch(true);
+        let spin = gtk4::SpinButton::with_range(50.0, 200.0, 1.0);
+        spin.set_halign(gtk4::Align::Center);
+        spin.set_value(100.0);
+        body.append(&spin);
+        win.set_child(Some(&wrap_body(&body)));
+        win.set_default_size(260, 160);
+        win.present();
+        // Wait for allocation, focus and switch transitions before sampling pixels.
+        let main = gtk4::glib::MainLoop::new(None, false);
+        let quit = main.clone();
+        gtk4::glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            quit.quit()
+        });
+        main.run();
+        let render = |widget: &gtk4::Widget| {
+            let paintable = gtk4::WidgetPaintable::new(Some(widget));
+            let (w, h) = (paintable.intrinsic_width(), paintable.intrinsic_height());
+            let snapshot = gtk4::Snapshot::new();
+            paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+            let texture = win.renderer().unwrap().render_texture(
+                snapshot.to_node().unwrap(),
+                Some(&graphene::Rect::new(0.0, 0.0, w as f32, h as f32)),
+            );
+            let stride = w as usize * 4;
+            let mut pixels = vec![0; stride * h as usize];
+            #[allow(deprecated)]
+            texture.download(&mut pixels, stride);
+            let pixels = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&p| u32::from_ne_bytes(p))
+                .collect::<Vec<_>>();
+            (w, h, pixels)
+        };
+        for (switch, track) in [(off, 0xff5b667e), (on, 0xff81a1c1)] {
+            let (width, height, pixels) = render(switch.upcast_ref());
+            assert!(
+                width >= 48 && height >= 28,
+                "switch target {width}×{height}"
+            );
+            let layer_bounds = |matches: &dyn Fn(u32) -> bool| {
+                let mut bounds = (width, height, 0, 0);
+                for (i, &pixel) in pixels.iter().enumerate() {
+                    if matches(pixel) {
+                        let (x, y) = (i as i32 % width, i as i32 / width);
+                        bounds = (
+                            bounds.0.min(x),
+                            bounds.1.min(y),
+                            bounds.2.max(x),
+                            bounds.3.max(y),
+                        );
+                    }
+                }
+                (bounds.2 - bounds.0 + 1, bounds.3 - bounds.1 + 1)
+            };
+            // The outermost curve pixels can be antialiased (not exact track RGB).
+            assert_eq!(layer_bounds(&|pixel| pixel >> 24 > 16), (40, 20));
+            let (w, h) = layer_bounds(&|pixel| pixel == track);
+            assert!((38..=40).contains(&w) && h == 20, "solid track {w}×{h}");
+            let (w, h) = layer_bounds(&|pixel| pixel == 0xff2e3440);
+            assert!(
+                (14..=16).contains(&w) && (14..=16).contains(&h),
+                "solid knob {w}×{h}"
+            );
+        }
+        let text = spin.first_child().expect("spinbutton text node");
+        let (_, _, pixels) = render(&text);
+        let background = pixels
+            .iter()
+            .filter(|&&p| p == 0xff2e3440 || p == 0)
+            .count();
+        assert!(
+            background > pixels.len() / 2,
+            "spin text has a desktop-theme background"
+        );
+        win.close();
     }
 
     #[test]

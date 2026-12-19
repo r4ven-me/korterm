@@ -306,6 +306,7 @@ popover.ai-dialog-menu > arrow {
 }
 .ai-panel .ai-message-user {
     background-color: #466c59;
+    color: #fbfce2;
     border: 1px solid #668f77;
     border-radius: 10px;
     margin-left: 56px;
@@ -313,6 +314,7 @@ popover.ai-dialog-menu > arrow {
 }
 .ai-panel .ai-message-assistant {
     background-color: #486278;
+    color: #fbfce2;
     border: 1px solid #6987a0;
     border-radius: 10px;
     margin-left: 4px;
@@ -429,6 +431,19 @@ popover.ai-dialog-menu > arrow {
 .ai-panel .ai-command-capture-bar button.suggested-action image {
     color: inherit;
 }
+window.korterm-own-colors .ai-panel { background-color: #3b4252; color: #fdfdfd; }
+window.korterm-own-colors .ai-panel .dim-label,
+window.korterm-own-colors .ai-panel .ai-tool-note,
+window.korterm-own-colors .ai-panel .ai-empty-hint { color: #fbfce0; }
+window.korterm-own-colors .ai-panel .ai-empty-title { color: #fdfdfd; }
+window.korterm-own-colors .ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop),
+window.korterm-own-colors .ai-panel .ai-header button,
+window.korterm-own-colors .ai-panel .ai-context button { background-color: #434c5e; color: #fdfdfd; }
+window.korterm-own-colors .ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop):hover,
+window.korterm-own-colors .ai-panel .ai-header button:hover,
+window.korterm-own-colors .ai-panel .ai-context button:hover { background-color: #4c566a; }
+window.korterm-own-colors .ai-panel .ai-header button:checked,
+window.korterm-own-colors .ai-panel .ai-context button:checked { background-color: #556076; color: #fbfdff; }
 "#;
 
 fn attachment_button(icon: &str, label: &str) -> gtk4::Button {

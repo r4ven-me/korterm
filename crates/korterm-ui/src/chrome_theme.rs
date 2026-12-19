@@ -55,6 +55,20 @@ const AI_RUN_ACCENT_TOKEN: &str = "#fbfceb";
 const AI_RUN_TEXT_TOKEN: &str = "#fbfcea";
 const HEADER_HOVER_TEXT_TOKEN: &str = "#fbfce9";
 const HEADER_CHECKED_TEXT_TOKEN: &str = "#fbfce8";
+const SWITCH_OFF_TRACK_TOKEN: &str = "#fbfce7";
+const SWITCH_OFF_HOVER_TOKEN: &str = "#fbfce6";
+const SWITCH_ON_TRACK_TOKEN: &str = "#fbfce5";
+const SWITCH_ON_HOVER_TOKEN: &str = "#fbfce4";
+const SWITCH_KNOB_TOKEN: &str = "#fbfce3";
+const AI_BUBBLE_TEXT_TOKEN: &str = "#fbfce2";
+const QUICK_DROP_TEXT_TOKEN: &str = "#fbfce1";
+const PANEL_DIM_TEXT_TOKEN: &str = "#fbfce0";
+const PANEL_ERROR_TEXT_TOKEN: &str = "#fbfcdf";
+const GTK_PANEL_OPEN_BG_TOKEN: &str = "#fbfcde";
+const GTK_ACTIVE_TAB_BG_TOKEN: &str = "#fbfcdd";
+const GTK_ACTIVE_TAB_BORDER_TOKEN: &str = "#fbfcdc";
+const GTK_ACTIVE_TAB_HOVER_BG_TOKEN: &str = "#fbfcdb";
+const GTK_ACTIVE_TAB_HOVER_BORDER_TOKEN: &str = "#fbfcda";
 
 struct Registered {
     css: &'static str,
@@ -126,26 +140,49 @@ fn read_gtk_colors() -> Option<GtkColors> {
     gdk::Display::default()?;
     let probe = gtk4::Label::new(None);
     let context = probe.style_context();
-    let look = |name: &str| {
-        context.lookup_color(name).map(|c| Rgb {
-            r: (c.red() * 255.0).round() as u8,
-            g: (c.green() * 255.0).round() as u8,
-            b: (c.blue() * 255.0).round() as u8,
-        })
-    };
+    let look = |name: &str| context.lookup_color(name);
+    let background = look("theme_bg_color")
+        .or_else(|| look("bg_color"))
+        .map(|c| rgba_to_rgb(c, None));
+    let over = |name: &str| look(name).map(|c| rgba_to_rgb(c, background));
     Some(GtkColors {
-        background: look("theme_bg_color"),
-        foreground: look("theme_fg_color"),
-        error: look("error_color"),
-        success: look("success_color"),
-        warning: look("warning_color"),
-        selected: look("theme_selected_bg_color"),
+        background,
+        foreground: over("theme_fg_color")
+            .or_else(|| over("fg_color"))
+            .or_else(|| over("theme_text_color")),
+        error: over("error_color"),
+        success: over("success_color"),
+        warning: over("warning_color"),
+        selected: over("theme_selected_bg_color"),
     })
 }
 
+/// The opaque colour of `colour`. A translucent colour is blended over `backdrop`, so that
+/// `rgba(0, 0, 0, 0.87)` on a light theme reads as the dark grey it looks like on screen.
+/// Without a backdrop the colour is taken as it is.
+fn rgba_to_rgb(colour: gdk::RGBA, backdrop: Option<Rgb>) -> Rgb {
+    let channel = |v: f32, under: Option<u8>| -> u8 {
+        let under = f32::from(under.unwrap_or(0));
+        let a = if backdrop.is_some() {
+            colour.alpha()
+        } else {
+            1.0
+        };
+        ((v * 255.0) * a + under * (1.0 - a))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgb {
+        r: channel(colour.red(), backdrop.map(|b| b.r)),
+        g: channel(colour.green(), backdrop.map(|b| b.g)),
+        b: channel(colour.blue(), backdrop.map(|b| b.b)),
+    }
+}
+
 fn effective_theme(terminal: &Theme, mode: InterfaceColors) -> Theme {
-    match (mode, read_gtk_colors()) {
-        (InterfaceColors::Gtk, Some(colors)) => gtk_theme(terminal, &colors),
+    match mode {
+        InterfaceColors::Gtk => read_gtk_colors()
+            .map_or_else(|| terminal.clone(), |colors| gtk_theme(terminal, &colors)),
         _ => terminal.clone(),
     }
 }
@@ -182,20 +219,83 @@ pub fn recolor(css: &str, theme: &Theme) -> String {
 
 fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
     let hex = format!("#{digits}");
-    let panel_surfaces =
-        ["#343b49", "#434c5e"].map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
-    let tab_inactive_surfaces = ["#2e3440", "#343b49", "#3a4252"]
+    let panel_surfaces = ["#343b49", "#434c5e", "#3b4252"]
         .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
-    let tab_active_surfaces = ["#4c566a", "#556076", "#434c5e"]
+    let tab_inactive_surfaces = ["#2e3440", "#343b49", "#3a4252", "#3b4252"]
         .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
-    let tab_hover_surfaces = ["#3c4454", "#4c566a", "#556076"]
+    let tab_active_surfaces = ["#4c566a", "#556076", "#434c5e", "#5b6780"]
+        .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
+    let tab_hover_surfaces = ["#3c4454", "#4c566a", "#556076", "#434c5e"]
         .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
     let white = Rgb {
         r: 255,
         g: 255,
         b: 255,
     };
+    let neutral = |hex| theme.from_nord_neutral(parse_rgb(hex));
+    let canonical =
+        theme.background == parse_rgb("#2e3440") && theme.foreground == parse_rgb("#d8dee9");
+    let reference_gtk =
+        theme.background == parse_rgb("#434c5e") && theme.foreground == parse_rgb("#d8dee9");
+    let reference_tints = canonical || reference_gtk;
+    // These GTK-only states keep the shades previously rendered on Kornord-dark.
+    // Other desktop palettes still use the neutral ramp, including on light GTK themes.
+    let gtk_state = |nord, previous| {
+        if reference_gtk {
+            parse_rgb(previous)
+        } else {
+            neutral(nord)
+        }
+    };
+    let tint = |hex, slot: usize, opacity| {
+        if reference_tints {
+            parse_rgb(hex)
+        } else {
+            blend_rgb(theme.ansi[slot], neutral("#3b4252"), opacity)
+        }
+    };
+    let bubbles = || [tint("#466c59", 2, 0.24), tint("#486278", 4, 0.24)];
+    let drop_bg = || tint("#526b7a", 6, 0.35);
     match hex.as_str() {
+        GTK_PANEL_OPEN_BG_TOKEN => return gtk_state("#434c5e", "#556177"),
+        GTK_ACTIVE_TAB_BG_TOKEN => return gtk_state("#4c566a", "#5d6981"),
+        GTK_ACTIVE_TAB_BORDER_TOKEN => return gtk_state("#6e7b94", "#7b89a3"),
+        GTK_ACTIVE_TAB_HOVER_BG_TOKEN => return gtk_state("#556076", "#65728a"),
+        GTK_ACTIVE_TAB_HOVER_BORDER_TOKEN => return gtk_state("#7b89a4", "#8695b0"),
+        "#5e81ac" if !canonical => return blend_rgb(theme.ansi[4], neutral("#4c566a"), 0.5),
+        "#466c59" => return bubbles()[0],
+        "#486278" => return bubbles()[1],
+        "#668f77" => return tint("#668f77", 2, 0.45),
+        "#6987a0" => return tint("#6987a0", 4, 0.45),
+        "#c5dfce" | "#c8d9e8" => {
+            let user = hex == "#c5dfce";
+            let base = if reference_tints {
+                parse_rgb(&hex)
+            } else {
+                theme.ansi[if user { 2 } else { 4 }]
+            };
+            return contrast_color(base, &[bubbles()[usize::from(!user)]], 4.5);
+        }
+        "#526b7a" => return drop_bg(),
+        AI_BUBBLE_TEXT_TOKEN => return contrast_color(theme.foreground, &bubbles(), 4.5),
+        PANEL_DIM_TEXT_TOKEN => return contrast_color(neutral("#c5ccd9"), &panel_surfaces, 4.5),
+        PANEL_ERROR_TEXT_TOKEN => return contrast_color(theme.ansi[1], &panel_surfaces, 4.5),
+        QUICK_DROP_TEXT_TOKEN => return contrast_color(theme.foreground, &[drop_bg()], 4.5),
+        SWITCH_OFF_TRACK_TOKEN | SWITCH_OFF_HOVER_TOKEN => {
+            let base = neutral(if hex == SWITCH_OFF_TRACK_TOKEN {
+                "#5b667e"
+            } else {
+                "#66738e"
+            });
+            return contrast_color(base, &[neutral("#343b49")], 1.2);
+        }
+        SWITCH_ON_TRACK_TOKEN | SWITCH_ON_HOVER_TOKEN => {
+            let accent = theme.ansi[if hex == SWITCH_ON_TRACK_TOKEN { 4 } else { 6 }];
+            // Some ANSI palettes straddle middle grey. Tune the track rather than making
+            // the same knob alternate between light and dark as the pointer moves.
+            return contrast_color(accent, &[theme.background], 3.0);
+        }
+        SWITCH_KNOB_TOKEN => return theme.background,
         CONTRAST_TEXT_TOKEN => {
             let dialog_surfaces = ["#3b4252", "#4c566a", "#434c5e"]
                 .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
@@ -275,7 +375,7 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
         }
         MODAL_DIM_TEXT_TOKEN => {
             let base = theme.from_nord_neutral(parse_rgb("#c5ccd9"));
-            let surfaces = ["#2e3440", "#343b49", "#3b4252"]
+            let surfaces = ["#2e3440", "#343b49", "#3b4252", "#434c5e"]
                 .map(|surface| theme.from_nord_neutral(parse_rgb(surface)));
             return contrast_color(base, &surfaces, 4.5);
         }
@@ -368,18 +468,26 @@ fn parse_rgb(hex: &str) -> Rgb {
 }
 
 fn contrast_color(base: Rgb, surfaces: &[Rgb], ratio: f32) -> Rgb {
-    surfaces
+    let weakest = |candidate| {
+        surfaces
+            .iter()
+            .map(|&surface| korterm_render::contrast_ratio(candidate, surface))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if weakest(base) >= ratio {
+        return base;
+    }
+    let adjusted = surfaces
         .iter()
-        .map(|surface| korterm_render::with_contrast(base, *surface, ratio))
-        .max_by(|a, b| {
-            let weakest = |candidate: Rgb| {
-                surfaces
-                    .iter()
-                    .map(|surface| korterm_render::contrast_ratio(candidate, *surface))
-                    .fold(f32::INFINITY, f32::min)
-            };
-            weakest(*a).total_cmp(&weakest(*b))
-        })
+        .map(|&surface| korterm_render::with_contrast(base, surface, ratio))
+        .max_by(|&a, &b| weakest(a).total_cmp(&weakest(b)))
+        .unwrap_or(base);
+    if weakest(adjusted) >= ratio {
+        return adjusted;
+    }
+    [adjusted, parse_rgb("#000000"), parse_rgb("#ffffff")]
+        .into_iter()
+        .max_by(|&a, &b| weakest(a).total_cmp(&weakest(b)))
         .unwrap_or(base)
 }
 
@@ -668,7 +776,7 @@ mod tests {
                 assert!(korterm_render::contrast_ratio(selection, surface) >= 4.5);
             }
             assert!(korterm_render::contrast_ratio(session_green_text, session_green) >= 4.5);
-            for surface in ["#4c566a", "#556076", "#434c5e"] {
+            for surface in ["#4c566a", "#556076", "#434c5e", "#5b6780"] {
                 let surface = theme.from_nord_neutral(parse_rgb(surface));
                 assert!(
                     korterm_render::contrast_ratio(tab_active_text, surface) >= 4.5,
@@ -683,7 +791,7 @@ mod tests {
                     korterm_render::contrast_ratio(tab_active_close, surface)
                 );
             }
-            for surface in ["#2e3440", "#343b49", "#3a4252"] {
+            for surface in ["#2e3440", "#343b49", "#3a4252", "#3b4252"] {
                 let surface = theme.from_nord_neutral(parse_rgb(surface));
                 assert!(
                     korterm_render::contrast_ratio(tab_inactive_text, surface) >= 4.5,
@@ -698,7 +806,7 @@ mod tests {
                     korterm_render::contrast_ratio(tab_inactive_close, surface)
                 );
             }
-            for surface in ["#3c4454", "#4c566a", "#556076"] {
+            for surface in ["#3c4454", "#4c566a", "#556076", "#434c5e"] {
                 let surface = theme.from_nord_neutral(parse_rgb(surface));
                 assert!(
                     korterm_render::contrast_ratio(tab_hover_text, surface) >= 4.5,
@@ -766,6 +874,75 @@ mod tests {
                 theme.name,
                 korterm_render::contrast_ratio(header_checked_text, checked_bg)
             );
+        }
+    }
+
+    #[test]
+    fn tinted_surfaces_and_switches_keep_semantic_colors() {
+        let nord = Theme::kornord_dark();
+        let mint = gtk_theme(
+            &nord,
+            &GtkColors {
+                background: Some(parse_rgb("#f8f8f9")),
+                foreground: Some(rgba_to_rgb(
+                    gdk::RGBA::new(0.0, 0.0, 0.0, 0.87),
+                    Some(parse_rgb("#f8f8f9")),
+                )),
+                error: Some(parse_rgb("#fc4138")),
+                selected: Some(parse_rgb("#1f9ede")),
+                ..GtkColors::default()
+            },
+        );
+        assert_eq!(mint.foreground, parse_rgb("#202020"));
+        let kornord_gtk = gtk_theme(
+            &nord,
+            &GtkColors {
+                background: Some(parse_rgb("#434c5e")),
+                ..GtkColors::default()
+            },
+        );
+        for theme in Theme::builtin().into_iter().chain([mint, kornord_gtk]) {
+            let color = |hex: &str| {
+                replacement(
+                    &hex[1..],
+                    u32::from_str_radix(&hex[1..], 16).unwrap(),
+                    &theme,
+                )
+            };
+            let contrast = korterm_render::contrast_ratio;
+            for (fg, bg) in [
+                ("#c5dfce", "#466c59"),
+                ("#c8d9e8", "#486278"),
+                (AI_BUBBLE_TEXT_TOKEN, "#466c59"),
+                (AI_BUBBLE_TEXT_TOKEN, "#486278"),
+                (QUICK_DROP_TEXT_TOKEN, "#526b7a"),
+            ] {
+                assert!(
+                    contrast(color(fg), color(bg)) >= 4.5,
+                    "{}: {fg} on {bg}",
+                    theme.name
+                );
+            }
+            for track in [SWITCH_ON_TRACK_TOKEN, SWITCH_ON_HOVER_TOKEN] {
+                assert!(
+                    contrast(color(SWITCH_KNOB_TOKEN), color(track)) >= 3.0,
+                    "{}: {track}",
+                    theme.name
+                );
+            }
+            assert!(
+                contrast(color(SWITCH_OFF_TRACK_TOKEN), color("#343b49")) >= 1.2,
+                "{}: off track",
+                theme.name
+            );
+            if theme == nord {
+                for tint in [
+                    "#5e81ac", "#466c59", "#668f77", "#486278", "#6987a0", "#526b7a",
+                ] {
+                    assert_eq!(color(tint), parse_rgb(tint));
+                }
+                assert_eq!(color(SWITCH_KNOB_TOKEN), nord.background);
+            }
         }
     }
 

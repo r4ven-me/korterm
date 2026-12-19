@@ -141,7 +141,7 @@ paned.terminal-column > separator.wide:hover {
 }
 .korterm-context-menu .menu-danger label,
 .korterm-context-menu .menu-danger image {
-    color: #ffc4ca;
+    color: #fbfdf0;
 }
 .hosts-panel .host-section {
     margin-bottom: 4px;
@@ -230,6 +230,15 @@ paned.terminal-column > separator.wide:hover {
     color: #bf616a;
     margin: 12px;
 }
+window.korterm-own-colors .hosts-panel { background-color: #3b4252; }
+window.korterm-own-colors .hosts-panel .group-head.plain { background-color: transparent; opacity: 1; }
+window.korterm-own-colors .hosts-panel .host-card:not(.grouped) { background-color: #434c5e; color: #fdfdfd; }
+window.korterm-own-colors .hosts-panel .host-card:not(.grouped):hover { background-color: #4c566a; }
+window.korterm-own-colors .hosts-panel .host-card:not(.grouped).selected { background-color: #556076; color: #fbfdff; }
+window.korterm-own-colors .hosts-panel .hosts-hint { color: #fbfce0; opacity: 1; }
+window.korterm-own-colors .hosts-panel .hosts-error { color: #fbfcdf; }
+window.korterm-own-colors .hosts-panel .host-card:not(.grouped) .host-addr,
+window.korterm-own-colors .hosts-panel .host-card:not(.grouped) .host-name { color: inherit; opacity: 1; }
 "#;
 
 fn install_style() {

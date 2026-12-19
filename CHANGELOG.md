@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep GTK window controls native in desktop-theme mode and improve the built-in palettes for stacked tabs, floating panels, search and preference controls.
+
 ## 0.9.10
 
 - Make preference switches about 20% smaller while keeping a 28 px clickable height.

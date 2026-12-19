@@ -130,7 +130,7 @@ const STYLE: &str = r#"
     border-color: #88c0d0;
     background-color: #526b7a;
     box-shadow: inset 0 0 0 2px #88c0d0;
-    color: #eceff4;
+    color: #fbfce1;
 }
 .quick-bar .quick-hint {
     color: #c5ccd9;
@@ -212,6 +212,16 @@ window.korterm-own-colors popover.quick-all-popover button:hover {
 }
 /* The preview window beside a command. Surface and text are set together, so the text stays
    readable on any GTK theme. */
+window.korterm-own-colors .quick-bar { background-color: #3b4252; color: #fdfdfd; }
+window.korterm-own-colors .quick-bar .quick-hint { color: #fbfce0; }
+window.korterm-own-colors .quick-bar .quick-error { color: #fbfcdf; }
+window.korterm-own-colors .quick-bar .quick-list-button,
+window.korterm-own-colors .quick-bar .quick-command { background-color: #434c5e; color: #fdfdfd; }
+window.korterm-own-colors .quick-bar .quick-list-button:hover,
+window.korterm-own-colors .quick-bar .quick-command:hover { background-color: #4c566a; }
+window.korterm-own-colors .quick-bar .quick-list-button:checked,
+window.korterm-own-colors .quick-bar .quick-command:checked { background-color: #556076; color: #fbfdff; }
+window.korterm-own-colors .quick-bar .quick-command.quick-group.quick-drop-into { background-color: #526b7a; color: #fbfce1; }
 "#;
 
 fn install_style() {

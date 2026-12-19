@@ -1296,6 +1296,7 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
     let web = grid();
     let web_enabled = gtk4::Switch::new();
     web_enabled.set_halign(gtk4::Align::Start);
+    web_enabled.set_valign(gtk4::Align::Center);
     web_enabled.set_active(profiles.borrow().agent.web_search.enabled);
     {
         let profiles = Rc::clone(profiles);
@@ -1603,6 +1604,7 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
     let fetch_enabled = gtk4::Switch::new();
     fetch_enabled.set_widget_name("ai-web-fetch-enabled");
     fetch_enabled.set_halign(gtk4::Align::Start);
+    fetch_enabled.set_valign(gtk4::Align::Center);
     fetch_enabled.set_active(profiles.borrow().agent.web_fetch);
     {
         let profiles = Rc::clone(profiles);

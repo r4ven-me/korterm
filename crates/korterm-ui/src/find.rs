@@ -16,6 +16,45 @@ const STYLE: &str = r#"
 .find-bar button {
     border-radius: 8px;
 }
+/* In the built-in look the find bar must not take the light controls of the GTK theme (Mint-Y
+   paints entries white). */
+window.korterm-own-colors .find-bar entry {
+    background-image: none;
+    background-color: #2e3440;
+    color: #fbfdf5;
+    caret-color: #fbfdf5;
+    border: 1px solid #4c566a;
+    box-shadow: none;
+}
+window.korterm-own-colors .find-bar entry > text {
+    background: transparent;
+    color: inherit;
+    caret-color: inherit;
+    border: none;
+    box-shadow: none;
+}
+window.korterm-own-colors .find-bar entry.find-error { color: #fbfdf0; }
+window.korterm-own-colors .find-bar entry:focus-within {
+    border-color: #88c0d0;
+}
+window.korterm-own-colors .find-bar button {
+    background-image: none;
+    background-color: transparent;
+    color: #fbfdf5;
+    border: 1px solid transparent;
+    box-shadow: none;
+}
+window.korterm-own-colors .find-bar button:hover {
+    background-color: #434c5e;
+    color: #fdfdfd;
+}
+window.korterm-own-colors .find-bar button:checked {
+    background-color: #4c566a;
+    color: #fdfdfd;
+}
+window.korterm-own-colors .find-bar label {
+    color: #fbfdf3;
+}
 entry.find-error {
     color: #ff7b72;
 }

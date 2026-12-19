@@ -39,14 +39,14 @@ headerbar.korterm-main-header button {
     min-width: 28px;
     min-height: 28px;
     padding: 0;
-    border-width: 1px;
     margin: 3px 2px;
 }
+headerbar.korterm-main-header button:not(.titlebutton) { border-width: 1px; }
 /* GtkMenuButton has an outer `menubutton` node around its real toggle button. Keep that wrapper
    invisible so header menu controls have exactly one surface, like every neighbouring action. */
 headerbar.korterm-main-header button.header-panel-open {
     background-image: none;
-    background-color: #434c5e;
+    background-color: #fbfcde;
     color: #eceff4;
     border-radius: 6px;
 }
@@ -128,9 +128,7 @@ window.korterm-own-colors headerbar.korterm-main-header windowcontrols button im
 window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.minimize:hover,
 window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.minimize:active,
 window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.maximize:hover,
-window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.maximize:active,
-window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:hover,
-window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:active {
+window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.maximize:active {
     background-image: none;
     background-color: #434c5e;
     color: #eceff4;
@@ -142,15 +140,17 @@ window.korterm-own-colors headerbar.korterm-main-header windowcontrols button:ac
     color: #eceff4;
 }
 /* A close action is destructive, not the desktop's generic selection action. This also avoids
-   Breeze GTK painting it bright blue while the pointer is over it. */
-headerbar.korterm-main-header windowcontrols button.close:hover,
-headerbar.korterm-main-header windowcontrols button.close:active {
+   Breeze GTK painting it bright blue while the pointer is over it. Scoped to the built-in look:
+   with the GTK theme the desktop draws its own close button, and a flat override here would
+   replace its round hover shape with a square. */
+window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:hover,
+window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:active {
     background-image: none;
     background-color: #bf616a;
     color: white;
 }
-headerbar.korterm-main-header windowcontrols button.close:hover image,
-headerbar.korterm-main-header windowcontrols button.close:active image {
+window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:hover image,
+window.korterm-own-colors headerbar.korterm-main-header windowcontrols button.close:active image {
     color: white;
 }
 .session-strip {
@@ -178,7 +178,10 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
     margin: 0 18px 2px 18px;
     padding: 2px 6px 3px 6px;
     box-shadow: inset 0 1px alpha(#81a1c1, 0.55);
+    border: 1px solid alpha(#4c566a, 0.32);
+    border-top: none;
 }
+
 .session-strip .linked {
     border-radius: 8px;
 }
@@ -247,6 +250,15 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
     background-color: #556076;
     border-color: #7b89a4;
     box-shadow: inset 0 1px alpha(#eceff4, 0.16);
+}
+/* Preserve the desktop-theme active shades without changing the built-in tab hierarchy. */
+window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active {
+    background-color: #fbfcdd;
+    border-color: #fbfcdc;
+}
+window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active:hover {
+    background-color: #fbfcdb;
+    border-color: #fbfcda;
 }
 /* Strip GTK theme borders, gradients and checked fills from the inner buttons so title and close
    share one seamless tab pill. Keep `box-shadow: none` on the base selector so dynamic accent
@@ -348,6 +360,54 @@ headerbar.korterm-main-header windowcontrols button.close:active image {
 .session-strip .session-numbers button.session-current:checked {
     background-color: #fcfcfc;
 }
+/* In the built-in look the lower row must not merge with the terminal (#2e3440, the same colour
+   as the canvas), so it sits one step above it and the main row sits above that. */
+window.korterm-own-colors .session-strip.main-row {
+    background-color: #434c5e;
+}
+window.korterm-own-colors .session-strip.lower-row {
+    background-color: #3b4252;
+    border: 1px solid alpha(#4c566a, 0.45);
+    border-top: none;
+    box-shadow: inset 0 1px alpha(#81a1c1, 0.45);
+}
+window.korterm-own-colors .session-strip.main-row .session-tab-group {
+    background-color: #343b49;
+    border-color: #4c566a;
+}
+window.korterm-own-colors .session-strip.lower-row .session-tab-group {
+    background-color: #2e3440;
+    border-color: #4c566a;
+}
+window.korterm-own-colors .session-strip .session-tab-group.tab-current:not(.tab-active) {
+    background-color: #3b4252;
+    border-color: #5b6780;
+}
+window.korterm-own-colors .session-strip .session-tab-group:not(.tab-active):hover {
+    background-color: #4c566a;
+    border-color: #6e7b94;
+}
+window.korterm-own-colors .session-strip .session-tab-group.tab-active {
+    background-color: #556076;
+    border-color: #7b89a4;
+    box-shadow: inset 0 1px alpha(#eceff4, 0.14);
+}
+window.korterm-own-colors .session-strip .session-tab-group.tab-active:hover {
+    background-color: #5b6780;
+    border-color: #8896b2;
+}
+window.korterm-own-colors .session-strip.lower-row .session-tab-group.tab-current:not(.tab-active) {
+    background-color: #343b49;
+}
+window.korterm-own-colors .session-strip.lower-row .session-tab-group:not(.tab-active):hover {
+    background-color: #434c5e;
+}
+window.korterm-own-colors .session-strip > button {
+    background-color: #343b49;
+    border-color: #556076;
+    color: #fdfdfd;
+}
+window.korterm-own-colors .session-strip > button:hover { background-color: #4c566a; }
 /* The question dialogs (exit, close, delete). GTK draws them; a GTK theme or the user's gtk.css can
    give them a dark background and a dark text colour at once. Set both, so the text stays readable. */
 /* Slightly rounded corners for every popup: menus, popovers, dialogs and the settings windows. */
@@ -431,7 +491,7 @@ window.dialog.message .dialog-action-area button {
     border: 1px solid #5b6780;
     border-radius: 8px;
     margin: 4px;
-    box-shadow: inset 0 1px alpha(#eceff4, 0.08), 0 1px 2px alpha(#000000, 0.28);
+    box-shadow: inset 0 1px alpha(#eceff4, 0.08), 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 window.dialog.message .dialog-action-area button label {
     color: #fdfdfd;
@@ -444,7 +504,7 @@ window.dialog.message .dialog-action-area button:hover {
 window.dialog.message .dialog-action-area button:active,
 window.dialog.message .dialog-action-area button:checked {
     background-color: #434c5e;
-    box-shadow: inset 0 2px 4px alpha(#000000, 0.28);
+    box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.28);
     color: #eceff4;
 }
 window.dialog.message .dialog-action-area button:hover label,
@@ -534,7 +594,7 @@ popover.quick-preview-popup > contents {
     background-image: none;
     border: 1px solid #4c566a;
     border-radius: 8px;
-    box-shadow: 0 2px 8px alpha(#000000, 0.35);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     padding: 0;
 }
 popover.header-action-preview > contents label,
@@ -548,7 +608,7 @@ tooltip.background {
     background-image: none;
     border: 1px solid #4c566a;
     border-radius: 8px;
-    box-shadow: 0 2px 8px alpha(#000000, 0.35);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     color: #eceff4;
     padding: 4px 8px;
 }
@@ -5077,7 +5137,7 @@ mod tests {
         assert!(panel_open.contains("background-color: #434c5e;"));
         let gtk_open_selector = "headerbar.korterm-main-header button.header-panel-open {";
         let (gtk_open, _) = rule(STYLE, gtk_open_selector);
-        assert!(gtk_open.contains("background-color: #434c5e;"));
+        assert!(gtk_open.contains("background-color: #fbfcde;"));
 
         let gtk_light = crate::chrome_theme::gtk_theme(
             &korterm_render::Theme::kornord_dark(),
@@ -5112,6 +5172,33 @@ mod tests {
                 "light theme active panel toggle must recolor: {open}"
             );
         }
+    }
+
+    #[test]
+    fn desktop_kornord_keeps_previous_active_tab_and_panel_shades() {
+        use crate::chrome_theme::{gtk_theme, recolor, GtkColors};
+        use alacritty_terminal::vte::ansi::Rgb;
+        use korterm_render::Theme;
+
+        let nord = Theme::kornord_dark();
+        let gtk = gtk_theme(
+            &nord,
+            &GtkColors {
+                background: Some(Rgb {
+                    r: 0x43,
+                    g: 0x4c,
+                    b: 0x5e,
+                }),
+                foreground: Some(nord.foreground),
+                selected: Some(nord.ansi[4]),
+                ..GtkColors::default()
+            },
+        );
+        let css = recolor(STYLE, &gtk);
+        assert!(css.contains("button.header-panel-open {\n    background-image: none;\n    background-color: #556177;"));
+        assert!(css.contains("window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active {\n    background-color: #5d6981;\n    border-color: #7b89a3;"));
+        assert!(css.contains("window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active:hover {\n    background-color: #65728a;\n    border-color: #8695b0;"));
+        assert!(recolor(STYLE, &nord).contains("window.korterm-own-colors .session-strip .session-tab-group.tab-active {\n    background-color: #556076;"));
     }
 
     #[test]
