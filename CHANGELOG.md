@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.14
+
 - Keep the assistant panel at its current width when adding a terminal selection to an open chat.
 
 ## 0.9.13
