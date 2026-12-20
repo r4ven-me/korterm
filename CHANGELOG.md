@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the assistant panel at its current width when adding a terminal selection to an open chat.
+
 ## 0.9.13
 
 - Add light and dark monochrome system tray icons in Preferences > System. The tray icon remains opt-in and full-color by default.

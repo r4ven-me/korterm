@@ -1642,19 +1642,22 @@ impl AiPanel {
         self.show_panel();
     }
 
-    /// Opens the panel (binding to the focused pane if needed) and applies its saved width.
+    /// Opens the panel if hidden and focuses the composer without resizing an open panel.
     pub fn show(&self) {
         self.show_panel();
         self.inner.input.grab_focus();
     }
 
     fn show_panel(&self) {
+        let opening = !self.widget.get_visible();
         self.widget.set_visible(true);
         if self.inner.follow_active.get() {
             self.inner.bind_to_focused();
         }
         self.inner.sync_context_label();
-        self.inner.apply_saved_width();
+        if opening {
+            self.inner.apply_saved_width();
+        }
     }
 
     /// Makes the plugin's panel available or not; turning it off closes it and stops a running
@@ -8417,6 +8420,15 @@ mod tests {
         ));
         gtk_settle();
         assert_stable("narrow_panel_long_input", pos_narrow, w_narrow);
+
+        // The current allocation can differ from the saved width (for example after resizing
+        // the window). Invoking the terminal action must not restore the saved width again.
+        panel.inner.profiles.borrow_mut().panel_width = slot_narrow + 100;
+        let draft = buffer_text(&panel.inner.input.buffer());
+        panel.add_selection_to_draft();
+        gtk_settle();
+        assert_stable("add_selection_to_open_panel", pos_narrow, w_narrow);
+        assert_eq!(buffer_text(&panel.inner.input.buffer()), draft);
 
         // Sending a long (>=48 char) prompt with an unbroken URL and a long-titled attachment
         // updates chat_picker, user body_label, expander, status, and assistant bubble.
