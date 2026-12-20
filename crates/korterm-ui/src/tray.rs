@@ -17,52 +17,72 @@ const COLOR_ICON_NAME: &str = "me.r4ven.KorTerm-tray";
 
 // Decode on the main thread. The tray service only receives owned ARGB bytes, so it does not
 // need to find an SVG in the panel's icon theme or use its cache.
-fn monochrome_pixmaps(style: TrayIconStyle) -> Vec<ksni::Icon> {
+fn monochrome_pixmaps(style: TrayIconStyle) -> Result<Vec<ksni::Icon>, String> {
     let svg: &[u8] = match style {
-        TrayIconStyle::Color => return Vec::new(),
+        TrayIconStyle::Color => return Ok(Vec::new()),
         TrayIconStyle::Light => include_bytes!("../../../data/icons/tray-light.svg"),
         TrayIconStyle::Dark => include_bytes!("../../../data/icons/tray-dark.svg"),
     };
-    [16, 22, 24, 32, 48, 64]
+    let icons = [16, 22, 24, 32, 48, 64]
         .into_iter()
-        .filter_map(|size| match icon_at_size(svg, size) {
-            Ok(icon) => Some(icon),
-            Err(err) => {
-                eprintln!("korterm: cannot render {size}px monochrome tray icon: {err}");
-                None
-            }
+        .map(|size| {
+            icon_at_size(svg, size)
+                .map_err(|err| format!("cannot render {size}px monochrome tray icon: {err}"))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(icons)
 }
 
-fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, glib::Error> {
+fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(svg));
-    let pixbuf = gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &stream,
-        size,
-        size,
-        true,
-        gio::Cancellable::NONE,
-    )?;
-    let pixels = pixbuf.read_pixel_bytes();
-    let width = pixbuf.width();
-    let height = pixbuf.height();
+    let pixbuf =
+        gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, gio::Cancellable::NONE)
+            .map_err(|err| err.to_string())?;
     let channels = pixbuf.n_channels() as usize;
-    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    if channels != 4 || pixbuf.bits_per_sample() != 8 {
+        return Err(format!(
+            "unexpected pixbuf layout: {channels} channels, {} bits",
+            pixbuf.bits_per_sample()
+        ));
+    }
+    let pixels = pixbuf.read_pixel_bytes();
+    let width = pixbuf.width() as usize;
+    let height = pixbuf.height() as usize;
+    let rowstride = pixbuf.rowstride() as usize;
+    let row_bytes = width * channels;
+    if rowstride < row_bytes || pixels.len() < rowstride * height.saturating_sub(1) + row_bytes {
+        return Err("pixbuf rows are shorter than their pixels".into());
+    }
+    let mut data = Vec::with_capacity(width * height * 4);
     for y in 0..height {
-        let start = (y * pixbuf.rowstride()) as usize;
-        let row = &pixels[start..start + width as usize * channels];
-        for pixel in row.chunks_exact(channels) {
+        let start = y * rowstride;
+        for pixel in pixels[start..start + row_bytes].chunks_exact(channels) {
             // StatusNotifierItem expects alpha first (network-order ARGB), not Pixbuf's RGBA.
-            let alpha = pixel.get(3).copied().unwrap_or(255);
-            data.extend_from_slice(&[alpha, pixel[0], pixel[1], pixel[2]]);
+            data.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
         }
     }
     Ok(ksni::Icon {
-        width,
-        height,
+        width: width as i32,
+        height: height as i32,
         data,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monochrome_icons_are_argb_sized_and_complete() {
+        for style in [TrayIconStyle::Light, TrayIconStyle::Dark] {
+            let icons = monochrome_pixmaps(style).expect("monochrome icons");
+            assert_eq!(icons.len(), 6);
+            for icon in icons {
+                assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            }
+        }
+        assert!(monochrome_pixmaps(TrayIconStyle::Color).unwrap().is_empty());
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -176,6 +196,7 @@ impl Runtime {
         online: Arc<AtomicBool>,
         title: Arc<Mutex<String>>,
         style: TrayIconStyle,
+        pixmaps: Vec<ksni::Icon>,
     ) -> Result<Self, ksni::Error> {
         let offline_at_spawn = Arc::new(AtomicBool::new(false));
         // Without this, a watcher that is not yet on the bus (korterm can autostart before the
@@ -184,7 +205,7 @@ impl Runtime {
         // and the watcher is picked up later if and when it appears.
         let handle = TrayItem {
             id,
-            pixmaps: monochrome_pixmaps(style),
+            pixmaps,
             commands,
             online: Arc::clone(&online),
             title,
@@ -263,23 +284,23 @@ impl Manager {
         if enabled {
             if let Some(runtime) = self.runtime.borrow_mut().as_mut() {
                 if runtime.style != style {
-                    let pixmaps = monochrome_pixmaps(style);
-                    if runtime
+                    let pixmaps = monochrome_pixmaps(style)?;
+                    runtime
                         .handle
                         .update(|item| item.pixmaps = pixmaps)
-                        .is_some()
-                    {
-                        runtime.style = style;
-                    }
+                        .ok_or_else(|| "system tray service stopped".to_string())?;
+                    runtime.style = style;
                 }
                 return Ok(());
             }
+            let pixmaps = monochrome_pixmaps(style)?;
             let runtime = Runtime::start(
                 self.id.clone(),
                 self.commands.clone(),
                 Arc::clone(&self.online),
                 Arc::clone(&self.title),
                 style,
+                pixmaps,
             )
             .map_err(|err| err.to_string())?;
             self.runtime.replace(Some(runtime));
