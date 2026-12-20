@@ -52,7 +52,7 @@ link-url: true
 |---|---|---|
 | `theme` | `Kornord Dark` | Active colour scheme. Built-in or user theme name. |
 | `adapt-extended-colors` | `false` | Match indexed colours 16 to 255 to the theme. |
-| `interface-colors` | `gtk` | Source of colours for the tab strip, side panels and bars: `gtk` (the desktop GTK theme) or `terminal` (the active profile's theme). |
+| `interface-colors` | `terminal` | Source of colours for the tab strip, side panels and bars: `gtk` (the desktop GTK theme) or `terminal` (the active profile's theme). |
 | `split-divider-color` | `#88c0d0` | Colour of the divider between panes. |
 | `split-divider-width` | `4` | Divider width in pixels, 1 to 16. |
 
@@ -86,7 +86,7 @@ link-url: true
 | `scrollback-lines` | `10000` | Number of scrollback lines kept per pane, 0 to 100000. |
 | `tab-title` | empty | Tab name template: `{title}`, `{cwd}`, `{cwd-name}`, `{user}`, `{host}`. Empty shows the shell's title. |
 | `double-click-empty-tab-bar-new-tab` | `false` | Double-click empty tab-bar space to open a new tab in that group. |
-| `hide-single-tab-bar` | `false` | Hide the tab bar when the current session has only one tab. The header new-tab button stays available. |
+| `hide-single-tab-bar` | `true` | Hide the tab bar when the current session has only one tab. The header new-tab button stays available. |
 | `middle-click-tab-close` | `false` | Close a tab by middle-clicking its tab button. |
 | `scrollbar` | `true` | Show a scrollbar in the pane under the pointer. Drag it to scroll the history. |
 | `scroll-on-keystroke` | `true` | Typing jumps back to the live screen when it was scrolled up. |
@@ -114,6 +114,7 @@ link-url: true
 | Key | Default | Meaning |
 |---|---|---|
 | `tray-icon` | `false` | Show a tray icon (StatusNotifier). |
+| `tray-icon-style` | `color` | Tray icon appearance: `color`, `light` (for dark panels), or `dark` (for light panels). |
 | `autostart` | `false` | Start KorTerm on login. Writes an XDG autostart entry. |
 | `autostart-hidden` | `false` | Autostarted KorTerm stays hidden. Needs `tray-icon` and `autostart`. |
 

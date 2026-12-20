@@ -10,9 +10,9 @@
 
 `Nord` is the old name of Kornord Dark. It still works in `config.yaml`.
 
-The tab strip, side panels and bars take colours from the desktop GTK theme.
-They can also take colours from the active profile's theme. See `interface-colors` in
-[Configuration](Configuration).
+The interface follows the active profile's terminal theme by default. To use the desktop
+GTK theme for window controls and other interface surfaces, set `interface-colors: gtk`.
+See [Configuration](Configuration).
 
 ## User themes
 

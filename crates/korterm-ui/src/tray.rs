@@ -6,12 +6,64 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
+use gtk4::{gdk_pixbuf, gio, glib};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 
 use crate::i18n::text;
+use crate::settings::TrayIconStyle;
 
-const ICON_NAME: &str = "me.r4ven.KorTerm-tray";
+const COLOR_ICON_NAME: &str = "me.r4ven.KorTerm-tray";
+
+// Decode on the main thread. The tray service only receives owned ARGB bytes, so it does not
+// need to find an SVG in the panel's icon theme or use its cache.
+fn monochrome_pixmaps(style: TrayIconStyle) -> Vec<ksni::Icon> {
+    let svg: &[u8] = match style {
+        TrayIconStyle::Color => return Vec::new(),
+        TrayIconStyle::Light => include_bytes!("../../../data/icons/tray-light.svg"),
+        TrayIconStyle::Dark => include_bytes!("../../../data/icons/tray-dark.svg"),
+    };
+    [16, 22, 24, 32, 48, 64]
+        .into_iter()
+        .filter_map(|size| match icon_at_size(svg, size) {
+            Ok(icon) => Some(icon),
+            Err(err) => {
+                eprintln!("korterm: cannot render {size}px monochrome tray icon: {err}");
+                None
+            }
+        })
+        .collect()
+}
+
+fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, glib::Error> {
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(svg));
+    let pixbuf = gdk_pixbuf::Pixbuf::from_stream_at_scale(
+        &stream,
+        size,
+        size,
+        true,
+        gio::Cancellable::NONE,
+    )?;
+    let pixels = pixbuf.read_pixel_bytes();
+    let width = pixbuf.width();
+    let height = pixbuf.height();
+    let channels = pixbuf.n_channels() as usize;
+    let mut data = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        let start = (y * pixbuf.rowstride()) as usize;
+        let row = &pixels[start..start + width as usize * channels];
+        for pixel in row.chunks_exact(channels) {
+            // StatusNotifierItem expects alpha first (network-order ARGB), not Pixbuf's RGBA.
+            let alpha = pixel.get(3).copied().unwrap_or(255);
+            data.extend_from_slice(&[alpha, pixel[0], pixel[1], pixel[2]]);
+        }
+    }
+    Ok(ksni::Icon {
+        width,
+        height,
+        data,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Command {
@@ -25,6 +77,7 @@ pub(crate) enum Command {
 
 struct TrayItem {
     id: String,
+    pixmaps: Vec<ksni::Icon>,
     commands: SyncSender<Command>,
     online: Arc<AtomicBool>,
     title: Arc<Mutex<String>>,
@@ -56,7 +109,15 @@ impl ksni::Tray for TrayItem {
     }
 
     fn icon_name(&self) -> String {
-        ICON_NAME.into()
+        if self.pixmaps.is_empty() {
+            COLOR_ICON_NAME.into()
+        } else {
+            String::new()
+        }
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        self.pixmaps.clone()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -104,6 +165,7 @@ fn item(label: &str, icon_name: &str, command: Command) -> StandardItem<TrayItem
 /// A registered tray item. Dropping it unregisters the item.
 struct Runtime {
     handle: Handle<TrayItem>,
+    style: TrayIconStyle,
     online: Arc<AtomicBool>,
 }
 
@@ -113,6 +175,7 @@ impl Runtime {
         commands: SyncSender<Command>,
         online: Arc<AtomicBool>,
         title: Arc<Mutex<String>>,
+        style: TrayIconStyle,
     ) -> Result<Self, ksni::Error> {
         let offline_at_spawn = Arc::new(AtomicBool::new(false));
         // Without this, a watcher that is not yet on the bus (korterm can autostart before the
@@ -121,6 +184,7 @@ impl Runtime {
         // and the watcher is picked up later if and when it appears.
         let handle = TrayItem {
             id,
+            pixmaps: monochrome_pixmaps(style),
             commands,
             online: Arc::clone(&online),
             title,
@@ -131,7 +195,11 @@ impl Runtime {
         if !offline_at_spawn.load(Ordering::Acquire) {
             online.store(true, Ordering::Release);
         }
-        Ok(Self { handle, online })
+        Ok(Self {
+            handle,
+            style,
+            online,
+        })
     }
 }
 
@@ -191,9 +259,19 @@ impl Manager {
         }
     }
 
-    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+    pub(crate) fn configure(&self, enabled: bool, style: TrayIconStyle) -> Result<(), String> {
         if enabled {
-            if self.runtime.borrow().is_some() {
+            if let Some(runtime) = self.runtime.borrow_mut().as_mut() {
+                if runtime.style != style {
+                    let pixmaps = monochrome_pixmaps(style);
+                    if runtime
+                        .handle
+                        .update(|item| item.pixmaps = pixmaps)
+                        .is_some()
+                    {
+                        runtime.style = style;
+                    }
+                }
                 return Ok(());
             }
             let runtime = Runtime::start(
@@ -201,6 +279,7 @@ impl Manager {
                 self.commands.clone(),
                 Arc::clone(&self.online),
                 Arc::clone(&self.title),
+                style,
             )
             .map_err(|err| err.to_string())?;
             self.runtime.replace(Some(runtime));
