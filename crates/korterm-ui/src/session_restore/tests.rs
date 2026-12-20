@@ -66,8 +66,9 @@ fn terminal() -> Terminal {
 fn single_tab_bar_reclaims_space_and_returns_for_multiple_tabs_or_groups() {
     let mut t = terminal();
     let top = |t: &Terminal| t.group_areas()[0].panes.y;
+    assert_eq!(top(&t), 0.0);
+    t.settings.hide_single_tab_bar = false;
     assert!(top(&t) > 0.0);
-
     t.settings.hide_single_tab_bar = true;
     assert_eq!(top(&t), 0.0);
     assert!(!t.tab_row_at(1.0, 1.0));

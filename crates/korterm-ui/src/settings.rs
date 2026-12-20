@@ -128,6 +128,14 @@ pub enum LanguagePreference {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayIconStyle {
+    Color,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowGrid {
     pub columns: u16,
@@ -209,6 +217,8 @@ pub struct Settings {
     /// Whether the application exposes its system tray icon.
     #[serde(rename = "tray-icon")]
     pub tray_icon: bool,
+    #[serde(rename = "tray-icon-style")]
+    pub tray_icon_style: TrayIconStyle,
     /// Whether KorTerm starts with the desktop session.
     #[serde(rename = "autostart")]
     pub autostart: bool,
@@ -518,13 +528,14 @@ impl Default for Settings {
             legacy_default_profile: None,
             legacy_profiles: Vec::new(),
             tray_icon: false,
+            tray_icon_style: TrayIconStyle::Color,
             autostart: false,
             autostart_hidden: false,
             confirm_close: true,
             restore_tabs: false,
             double_click_empty_tab_bar_new_tab: false,
             middle_click_tab_close: false,
-            hide_single_tab_bar: false,
+            hide_single_tab_bar: true,
             ssh_manager: false,
             ssh_manager_panel_visible: false,
             ssh_auto_group: false,
@@ -554,7 +565,7 @@ impl Default for Settings {
             scrollbar: true,
             split_divider_width: crate::layout::DIVIDER,
             copy_on_select: CopyOnSelect::Off,
-            interface_colors: InterfaceColors::Gtk,
+            interface_colors: InterfaceColors::Terminal,
             cursor_style: CursorStyle::Block,
             cursor_style_blink: true,
             cursor_blink_interval: DEFAULT_CURSOR_BLINK_MS,
@@ -1380,14 +1391,21 @@ mod tests {
     }
 
     #[test]
-    fn interface_colors_default_to_the_gtk_theme() {
-        assert_eq!(Settings::default().interface_colors, InterfaceColors::Gtk);
+    fn interface_colors_default_to_the_terminal_theme() {
+        assert_eq!(
+            Settings::default().interface_colors,
+            InterfaceColors::Terminal
+        );
         assert_eq!(
             Settings::parse("").unwrap().interface_colors,
+            InterfaceColors::Terminal
+        );
+        let s = Settings::parse("interface-colors: gtk\n").unwrap();
+        let saved = serde_yaml_ng::to_string(&s).unwrap();
+        assert_eq!(
+            Settings::parse(&saved).unwrap().interface_colors,
             InterfaceColors::Gtk
         );
-        let s = Settings::parse("interface-colors: terminal\n").unwrap();
-        assert_eq!(s.interface_colors, InterfaceColors::Terminal);
         assert!(Settings::parse("interface-colors: dark\n").is_err());
     }
 
@@ -1769,11 +1787,31 @@ profiles:
     }
 
     #[test]
-    fn hide_single_tab_bar_is_opt_in_and_round_trips() {
-        assert!(!Settings::default().hide_single_tab_bar);
-        let settings = Settings::parse("hide-single-tab-bar: true\n").unwrap();
+    fn hide_single_tab_bar_defaults_on_and_respects_opt_out() {
+        assert!(Settings::parse("{}").unwrap().hide_single_tab_bar);
+        let settings = Settings::parse("hide-single-tab-bar: false\n").unwrap();
         let saved = serde_yaml_ng::to_string(&settings).unwrap();
-        assert!(Settings::parse(&saved).unwrap().hide_single_tab_bar);
+        assert!(!Settings::parse(&saved).unwrap().hide_single_tab_bar);
+    }
+
+    #[test]
+    fn tray_icon_style_defaults_to_color_and_round_trips() {
+        let legacy = Settings::parse("tray-icon: true\n").unwrap();
+        assert_eq!(legacy.tray_icon_style, TrayIconStyle::Color);
+        for (value, style) in [
+            ("color", TrayIconStyle::Color),
+            ("light", TrayIconStyle::Light),
+            ("dark", TrayIconStyle::Dark),
+        ] {
+            let settings = Settings::parse(&format!("tray-icon-style: {value}\n")).unwrap();
+            assert_eq!(settings.tray_icon_style, style);
+            let saved = serde_yaml_ng::to_string(&settings).unwrap();
+            assert!(saved.contains(&format!("tray-icon-style: {value}\n")));
+            let reloaded = Settings::parse(&saved).unwrap();
+            assert_eq!(reloaded.tray_icon_style, style);
+            assert!(!reloaded.tray_icon);
+        }
+        assert!(Settings::parse("tray-icon-style: auto\n").is_err());
     }
 
     #[test]

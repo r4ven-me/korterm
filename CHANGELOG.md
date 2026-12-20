@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add light and dark monochrome system tray icons in Preferences > System. The tray icon remains opt-in and full-color by default.
+- Use the selected terminal color scheme for the interface by default (Kornord Dark on a fresh setup), and hide the tab bar when only one tab is open. Explicit settings still take precedence.
+- Include the window header in the initial size calculation so it does not take rows away from the configured terminal grid.
+
 ## 0.9.12
 
 - Remove the in-app show/hide shortcut. To show or hide KorTerm globally, bind `korterm --toggle` in your desktop settings.

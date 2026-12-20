@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use korterm_render::{Palette, Theme};
 
 use crate::i18n::text;
-use crate::settings::{LanguagePreference, Settings, WindowGrid};
+use crate::settings::{LanguagePreference, Settings, TrayIconStyle, WindowGrid};
 use crate::Ui;
 
 /// Applies a change to the working settings.
@@ -460,12 +460,50 @@ fn system_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Grid {
     grid.attach(&restore_note, 0, line, 2, 1);
     line += 1;
 
+    let tray_visible = switch(settings.tray_icon, {
+        let edit = Rc::clone(edit);
+        move |on| edit(&move |s| s.tray_icon = on)
+    });
+    row(
+        &grid,
+        line,
+        text("Show tray icon", "Показывать значок в области уведомлений"),
+        &tray_visible,
+    );
+    line += 1;
+
+    let tray_style = choice(
+        &[
+            text("Color", "Цветной"),
+            text("Light (for dark panels)", "Светлый (для тёмной панели)"),
+            text("Dark (for light panels)", "Тёмный (для светлой панели)"),
+        ],
+        match settings.tray_icon_style {
+            TrayIconStyle::Color => 0,
+            TrayIconStyle::Light => 1,
+            TrayIconStyle::Dark => 2,
+        },
+        {
+            let edit = Rc::clone(edit);
+            move |index| {
+                let style = match index {
+                    1 => TrayIconStyle::Light,
+                    2 => TrayIconStyle::Dark,
+                    _ => TrayIconStyle::Color,
+                };
+                edit(&move |s| s.tray_icon_style = style);
+            }
+        },
+    );
+    row(
+        &grid,
+        line,
+        text("Tray icon style", "Стиль значка в трее"),
+        &tray_style,
+    );
+    line += 1;
+
     for (label, value, set) in [
-        (
-            text("Show tray icon", "Показывать значок в области уведомлений"),
-            settings.tray_icon,
-            0,
-        ),
         (
             text("Start automatically", "Запускать автоматически"),
             settings.autostart,
@@ -483,7 +521,6 @@ fn system_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Grid {
         let control = switch(value, {
             let edit = Rc::clone(edit);
             move |on| match set {
-                0 => edit(&move |s: &mut Settings| s.tray_icon = on),
                 1 => edit(&move |s: &mut Settings| s.autostart = on),
                 _ => edit(&move |s: &mut Settings| s.autostart_hidden = on),
             }
@@ -1213,7 +1250,7 @@ pub(crate) fn row(grid: &gtk4::Grid, line: i32, label: &str, field: &impl IsA<gt
     caption.set_xalign(0.0);
     caption.set_wrap(true);
     caption.set_hexpand(true);
-    if field.as_ref().is::<gtk4::Switch>() {
+    if field.as_ref().is::<gtk4::Switch>() || field.as_ref().is::<gtk4::DropDown>() {
         field
             .as_ref()
             .update_relation(&[gtk4::accessible::Relation::LabelledBy(&[

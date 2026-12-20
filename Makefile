@@ -8,6 +8,7 @@ MANDIR      := $(PREFIX)/share/man/man1
 ICONROOT     := $(PREFIX)/share/icons/hicolor
 SMALL_ICON_SIZES := 16 22 24 32 48 64
 TRAY_ICON_SIZES := 16 22 24 32 48 64
+
 APP_ID      := me.r4ven.KorTerm
 FONTDIR     := $(PREFIX)/share/fonts/korterm
 
@@ -92,6 +93,7 @@ install: build ## Install the binary, desktop entry, icons and fonts under PREFI
 	for s in $(SMALL_ICON_SIZES); do install -Dm644 "data/icons/$${s}x$${s}.png" "$(ICONROOT)/$${s}x$${s}/apps/$(APP_ID).png"; done
 	for s in $(TRAY_ICON_SIZES); do install -Dm644 "data/icons/tray-$${s}x$${s}.png" "$(ICONROOT)/$${s}x$${s}/apps/$(APP_ID)-tray.png"; done
 
+
 	install -Dm644 "data/$(APP_ID).png" "$(ICONROOT)/512x512/apps/$(APP_ID).png"
 	install -d "$(FONTDIR)"
 	install -m644 packaging/fonts/HackNerdFontMono-*.ttf "$(FONTDIR)/"
@@ -103,6 +105,7 @@ uninstall: ## Remove what install put in PREFIX
 	rm -f "$(BINDIR)/korterm" "$(APPDIR)/$(APP_ID).desktop" "$(METAINFO_DIR)/$(APP_ID).metainfo.xml" "$(MANDIR)/korterm.1" "$(ICONROOT)/512x512/apps/$(APP_ID).png"
 	for s in $(SMALL_ICON_SIZES); do rm -f "$(ICONROOT)/$${s}x$${s}/apps/$(APP_ID).png"; done
 	for s in $(TRAY_ICON_SIZES); do rm -f "$(ICONROOT)/$${s}x$${s}/apps/$(APP_ID)-tray.png"; done
+
 	rm -rf "$(FONTDIR)"
 	rm -f "$(ICONROOT)/scalable/actions/$(APP_ID)-split-stack-symbolic.svg"
 	-update-desktop-database "$(APPDIR)" 2>/dev/null

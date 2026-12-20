@@ -74,6 +74,7 @@ for s in 16 22 24 32 48 64; do
     install -Dm644 "data/icons/${s}x${s}.png" "$pkg/usr/share/icons/hicolor/${s}x${s}/apps/$APP_ID.png"
     install -Dm644 "data/icons/tray-${s}x${s}.png" "$pkg/usr/share/icons/hicolor/${s}x${s}/apps/$APP_ID-tray.png"
 done
+
 install -Dm644 "data/$APP_ID.png" "$pkg/usr/share/icons/hicolor/512x512/apps/$APP_ID.png"
 install -Dm644 LICENSE "$pkg/usr/share/doc/korterm/copyright"
 install -Dm644 THIRD_PARTY_LICENSES.md "$pkg/usr/share/doc/korterm/THIRD_PARTY_LICENSES.md"

@@ -1040,12 +1040,13 @@ pub fn run(
     let tray_manager = Rc::new(tray::Manager::new(tray_tx, &app_id, &tray_profile_name));
 
     if settings.tray_icon {
+        let style = settings.tray_icon_style;
         let tray_manager = Rc::downgrade(&tray_manager);
         app.connect_startup(move |_| {
             let Some(tray_manager) = tray_manager.upgrade() else {
                 return;
             };
-            if let Err(err) = tray_manager.set_enabled(true) {
+            if let Err(err) = tray_manager.configure(true, style) {
                 eprintln!("korterm: system tray is unavailable: {err}");
             }
         });
@@ -2540,12 +2541,14 @@ fn open_window(
                 t.behavior.padding,
                 t.tab_rows_visible(),
             );
-            let extra_height = if quick.widget.is_visible() {
+            let quick_height = if quick.widget.is_visible() {
                 quick.widget.measure(gtk4::Orientation::Vertical, width).0
             } else {
                 0
             };
-            window.set_default_size(width, height + extra_height);
+            // GTK's default window size includes the client-side titlebar; the grid size does not.
+            let title_height = chrome.header.measure(gtk4::Orientation::Vertical, width).0;
+            window.set_default_size(width, height + quick_height + title_height);
         }
     }
     if primary && start_hidden && tray_manager.available() {
@@ -4067,7 +4070,7 @@ impl Ui {
 
         // Change the actual tray runtime only after all other fallible preparation succeeded.
         self.tray_manager
-            .set_enabled(settings.tray_icon)
+            .configure(settings.tray_icon, settings.tray_icon_style)
             .map_err(|err| {
                 format!(
                     "{}: {err}",
@@ -7838,6 +7841,7 @@ mod tests {
         settings.tray_icon = false;
         settings.confirm_close = false;
         settings.restore_tabs = false;
+        settings.hide_single_tab_bar = false;
         settings.ssh_manager = false;
         settings.ai_assistant = false;
         settings.quick_commands = false;
