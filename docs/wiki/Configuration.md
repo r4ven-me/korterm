@@ -103,7 +103,7 @@ link-url: true
 | `ssh-file-manager` | empty | Command that opens an `sftp://` address. Empty uses the system default. |
 | `ssh-auto-group` | `false` | SSH connections open in tab groups named after their host groups. |
 | `quick-commands` | `false` | Quick commands plugin. See [Quick commands](Plugin-Quick-Commands). |
-| `quick-commands-bar-visible` | `false` | Show the quick commands bar in new windows. The header button and F3 list stay available. |
+| `quick-commands-bar-visible` | `false` | Show the quick commands bar in new windows. The header button and F2 list stay available. |
 | `session-recording` | `false` | Session recording plugin. Turning it off ends every recording. See [Session recording](Plugin-Session-Recording). |
 | `record-always` | `false` | Record every pane of every window from its start, while session recording is on. |
 | `ai-assistant` | `false` | AI chat panel. See [AI assistant](Plugin-AI-Assistant). |

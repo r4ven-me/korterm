@@ -17,7 +17,7 @@ The plugin's gear edits the list and sets both keys.
 
 ## All-commands list
 
-**F3** opens a searchable list of every command, even when the bar is hidden.
+**F2** opens a searchable list of every command above the bar, or at the bottom left of the terminal column when the bar is hidden.
 
 - Type to filter.
 - Up and Down select a result. Selection scrolls into view and focus stays in the search field.
@@ -43,7 +43,7 @@ Right-click a command button for:
 Right-click the bar to add a command or a new group.
 
 A group has a distinct button with a folder icon. Its menu can change or reset the icon.
-Deleting a group asks first. All of its commands disappear from the bar and remain available as ungrouped entries in the F3 list.
+Deleting a group asks first. All of its commands disappear from the bar and remain available as ungrouped entries in the all-commands list.
 
 Commands and groups keep their mixed order. Hovering separates the full name, command preview, and click hint.
 

@@ -7,6 +7,9 @@ use std::sync::LazyLock;
 
 use gtk4::gdk::{Key, ModifierType};
 
+pub(crate) const DEFAULT_TOGGLE_HOSTS: &str = "F3";
+pub(crate) const DEFAULT_QUICK_COMMANDS_LIST: &str = "F2";
+
 /// Something a shortcut does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -311,7 +314,7 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             Action::ToggleHosts,
             "toggle-hosts",
             crate::i18n::text("Show or hide the SSH hosts", "Показать или скрыть SSH-узлы"),
-            &["F2"],
+            &[DEFAULT_TOGGLE_HOSTS],
         ),
         // No default key here; leave remaining F-keys to terminal applications.
         (
@@ -327,7 +330,7 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             Action::QuickCommandsList,
             "quick-commands-list",
             crate::i18n::text("List quick commands", "Список быстрых команд"),
-            &["F3"],
+            &[DEFAULT_QUICK_COMMANDS_LIST],
         ),
         (
             Action::RecordTab,
@@ -487,17 +490,17 @@ mod tests {
     }
 
     #[test]
-    fn f1_and_f2_are_the_defaults_for_about_and_the_host_list() {
-        assert_eq!(default_of(Action::ToggleHosts), "F2");
+    fn f1_and_f3_are_the_defaults_for_about_and_the_host_list() {
+        assert_eq!(default_of(Action::ToggleHosts), "F3");
         assert_eq!(default_of(Action::About), "F1");
         let bindings = Bindings {
             entries: vec![
-                (Action::ToggleHosts, Key::F2, ModifierType::empty()),
+                (Action::ToggleHosts, Key::F3, ModifierType::empty()),
                 (Action::About, Key::F1, ModifierType::empty()),
             ],
         };
         assert_eq!(
-            bindings.lookup(Key::F2, ModifierType::empty()),
+            bindings.lookup(Key::F3, ModifierType::empty()),
             Some(Action::ToggleHosts)
         );
         assert_eq!(
@@ -510,7 +513,7 @@ mod tests {
             ModifierType::SHIFT_MASK,
             ModifierType::ALT_MASK,
         ] {
-            assert_eq!(bindings.lookup(Key::F2, mods), None);
+            assert_eq!(bindings.lookup(Key::F3, mods), None);
             assert_eq!(bindings.lookup(Key::F1, mods), None);
         }
         assert!(
@@ -545,7 +548,7 @@ mod tests {
         let mut overrides = BTreeMap::new();
         overrides.insert("toggle-hosts".to_string(), String::new());
         overrides.insert("about".to_string(), "<Primary>F1".to_string());
-        assert!(accelerators_of(&overrides, "toggle-hosts", &["F2"]).is_empty());
+        assert!(accelerators_of(&overrides, "toggle-hosts", &[DEFAULT_TOGGLE_HOSTS]).is_empty());
         assert_eq!(
             accelerators_of(&overrides, "about", &["F1"]),
             ["<Primary>F1"]
@@ -565,16 +568,16 @@ mod tests {
     }
 
     #[test]
-    fn f3_is_the_default_for_the_quick_commands_list() {
-        assert_eq!(default_of(Action::QuickCommandsList), "F3");
+    fn f2_is_the_default_for_the_quick_commands_list() {
+        assert_eq!(default_of(Action::QuickCommandsList), "F2");
         let bindings = Bindings {
-            entries: vec![(Action::QuickCommandsList, Key::F3, ModifierType::empty())],
+            entries: vec![(Action::QuickCommandsList, Key::F2, ModifierType::empty())],
         };
         assert_eq!(
-            bindings.lookup(Key::F3, ModifierType::empty()),
+            bindings.lookup(Key::F2, ModifierType::empty()),
             Some(Action::QuickCommandsList)
         );
-        assert_eq!(bindings.lookup(Key::F3, ModifierType::CONTROL_MASK), None);
+        assert_eq!(bindings.lookup(Key::F2, ModifierType::CONTROL_MASK), None);
     }
 
     #[test]

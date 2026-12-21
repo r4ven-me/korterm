@@ -1636,7 +1636,7 @@ fn open_window(
         window.add_action(&action);
     }
     {
-        quick.attach(Rc::downgrade(&ui));
+        quick.attach(Rc::downgrade(&ui), &column);
         {
             let weak = Rc::downgrade(&ui);
             quick.widget.connect_visible_notify(move |widget| {
@@ -2032,7 +2032,7 @@ fn open_window(
             if confirm_overlay::is_active(&window) {
                 return glib::Propagation::Proceed;
             }
-            // Function keys are the exception: they type nothing, and F2 must hide the host list
+            // Function keys are the exception: they type nothing, and F3 must hide the host list
             // even from its own search field.
             let in_text_field = gtk4::prelude::GtkWindowExt::focus(&window)
                 .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());

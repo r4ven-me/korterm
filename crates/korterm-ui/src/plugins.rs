@@ -483,7 +483,12 @@ fn configure_ssh(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     detected.add_css_class("dim-label");
     grid.attach(&detected, 1, 1, 1, 1);
 
-    let (key, reset) = shortcut_buttons(state, edit, "toggle-hosts", "F2");
+    let (key, reset) = shortcut_buttons(
+        state,
+        edit,
+        "toggle-hosts",
+        crate::shortcut::DEFAULT_TOGGLE_HOSTS,
+    );
     let keys = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     keys.append(&key);
     keys.append(&reset);
@@ -1682,7 +1687,12 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         text("Show or hide the bar", "Показать или скрыть панель"),
         &bar_keys,
     );
-    let (list_key, list_reset) = shortcut_buttons(state, edit, "quick-commands-list", "F3");
+    let (list_key, list_reset) = shortcut_buttons(
+        state,
+        edit,
+        "quick-commands-list",
+        crate::shortcut::DEFAULT_QUICK_COMMANDS_LIST,
+    );
     let list_keys = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     list_keys.append(&list_key);
     list_keys.append(&list_reset);

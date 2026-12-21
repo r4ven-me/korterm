@@ -1870,7 +1870,7 @@ fn card(inner: &Rc<Inner>, entry: &Entry, group: Option<usize>, selected: bool) 
                 return glib::Propagation::Stop;
             }
             // Ctrl+E (and nothing else held) on the letter's hardware key, so it works in any
-            // layout, with Caps Lock too. F2 is left alone: it hides the host list.
+            // layout, with Caps Lock too. The shortcut controller handles function keys.
             let held = state
                 & (gdk::ModifierType::CONTROL_MASK
                     | gdk::ModifierType::SHIFT_MASK

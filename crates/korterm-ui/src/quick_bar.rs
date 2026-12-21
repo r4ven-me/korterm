@@ -4,9 +4,8 @@
 //! click adds, edits, moves and deletes them. The file is watched, so every window shows a change
 //! at once.
 //!
-//! The list also opens on its own shortcut (`quick-commands-list`, F3 by default), pointing near
-//! the terminal even while the bar itself is hidden: the popover is parented to the terminal area,
-//! not to the bar, so the shortcut works whether or not the bar is shown.
+//! The list also opens on its own shortcut (`quick-commands-list`, F2 by default), at the bottom
+//! of the terminal column even while the bar itself is hidden.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -325,8 +324,7 @@ fn indexed_match(name: &str, text: &str, query: &str) -> bool {
 
 struct Inner {
     widget: gtk4::Box,
-    /// The first button of the bar, which the list of commands points near when opened by a
-    /// click; the shortcut opens the same list without it (see `open_list`).
+    /// The first button of the bar, which anchors the list whenever the bar is shown.
     list_button: gtk4::Button,
     /// The buttons of the commands, or a hint or an error in their place.
     buttons: gtk4::Box,
@@ -395,9 +393,8 @@ impl QuickBar {
         widget.add_css_class("quick-bar");
         widget.set_visible(false);
 
-        // A plain button, not a `MenuButton`: the list it opens is parented to the terminal area
-        // (see `open_list`), so the `quick-commands-list` shortcut can also summon it while the
-        // bar is hidden, which a popover tied to this button alone could not do.
+        // The list is parented to the terminal column instead of this button so its shortcut
+        // works even while the bar is hidden.
         let all = tabler_icons::named_button("korterm-tabler-list-symbolic");
         all.add_css_class("flat");
         all.add_css_class("quick-list-button");
@@ -413,10 +410,7 @@ impl QuickBar {
         }
         line.append(&gtk4::Label::new(None));
         all.set_child(Some(&line));
-        crate::chrome::set_tooltip_top(
-            &all,
-            text("All quick commands (F3)", "Все быстрые команды (F3)"),
-        );
+        crate::chrome::set_tooltip_top(&all, text("All quick commands", "Все быстрые команды"));
         all.set_focus_on_click(false);
         widget.append(&all);
 
@@ -480,6 +474,7 @@ impl QuickBar {
         let list_popover = gtk4::Popover::new();
         list_popover.set_autohide(true);
         list_popover.set_position(gtk4::PositionType::Top);
+        list_popover.set_halign(gtk4::Align::Start);
         list_popover.add_css_class("quick-all-popover");
         list_popover.set_child(Some(&content));
 
@@ -650,19 +645,24 @@ impl QuickBar {
             });
         }
         {
-            // Escape and a second F3 both close the list. Caught here, on the popover itself, in
-            // the capture phase: once it has the grab, key presses may never reach the window's
-            // own shortcut controller at all (a different surface), and `search` is a
-            // `SearchEntry`, which answers Escape itself (clearing its text) rather than passing
-            // it on, so it cannot be left to the popover's own default handling either.
+            // The popover has its own surface, so its shortcut may not reach the window. Catch
+            // Escape here too, before SearchEntry handles it by clearing the query.
             let weak = Rc::downgrade(&inner);
             let keys = gtk4::EventControllerKey::new();
             keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
-            keys.connect_key_pressed(move |_, key, _, _| {
-                if matches!(key, gdk::Key::Escape | gdk::Key::F3) {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.list_popover.popdown();
-                    }
+            keys.connect_key_pressed(move |_, key, keycode, state| {
+                let Some(inner) = weak.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if key == gdk::Key::Escape
+                    || ui(&inner).is_some_and(|ui| {
+                        let latin =
+                            crate::input::latin_keyval(&ui.area.display(), keycode, key, state);
+                        ui.terminal.borrow().bindings.lookup(latin, state)
+                            == Some(crate::shortcut::Action::QuickCommandsList)
+                    })
+                {
+                    inner.list_popover.popdown();
                     return glib::Propagation::Stop;
                 }
                 glib::Propagation::Proceed
@@ -702,13 +702,11 @@ impl QuickBar {
     }
 
     /// Connects the bar to its window and starts reading the file.
-    pub fn attach(&self, ui: Weak<Ui>) {
+    pub fn attach(&self, ui: Weak<Ui>, column: &gtk4::Box) {
         *self.inner.ui.borrow_mut() = ui;
         let inner = &self.inner;
-        // Parented to the terminal area, not to `list_button`: the area is always there, so the
-        // list can be popped up by its shortcut even while the bar itself is hidden.
+        inner.list_popover.set_parent(column);
         if let Some(window) = inner.ui.borrow().upgrade() {
-            inner.list_popover.set_parent(&window.area);
             let keys = gtk4::EventControllerKey::new();
             keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
             let weak = Rc::downgrade(inner);
@@ -1015,7 +1013,25 @@ fn list_size_controls(scroll: &gtk4::ScrolledWindow) -> (gtk4::Button, gtk4::Box
     (button, controls)
 }
 
-/// Points at the list button when it is visible and at the terminal's bottom left otherwise.
+fn list_anchor(button: &gtk4::Button, column: &gtk4::Widget) -> gdk::Rectangle {
+    let bounds = button
+        .is_mapped()
+        .then(|| button.compute_bounds(column))
+        .flatten();
+    if let Some(bounds) = bounds {
+        return gdk::Rectangle::new(
+            bounds.x().round() as i32,
+            bounds.y().round() as i32,
+            bounds.width().round().max(1.0) as i32,
+            bounds.height().round().max(1.0) as i32,
+        );
+    }
+    // GTK aligns the popup to the start of this rectangle but points the arrow at its center.
+    let x = 8;
+    let width = (column.width() - x).clamp(1, 56);
+    gdk::Rectangle::new(x, (column.height() - 1).max(0), width, 1)
+}
+
 fn open_list(inner: &Rc<Inner>) {
     if inner.active_drag.borrow().is_some() {
         return;
@@ -1027,19 +1043,12 @@ fn open_list(inner: &Rc<Inner>) {
     let Some(ui) = ui(inner) else {
         return;
     };
-    let from_button = (inner.list_button.is_visible() && inner.list_button.is_mapped())
-        .then(|| {
-            inner
-                .list_button
-                .compute_point(&ui.area, &gtk4::graphene::Point::new(0.0, 0.0))
-        })
-        .flatten();
-    let (x, y) = from_button
-        .map(|p| (f64::from(p.x()), f64::from(p.y())))
-        .unwrap_or((8.0, f64::from(ui.area.height())));
+    let Some(column) = inner.list_popover.parent() else {
+        return;
+    };
     inner
         .list_popover
-        .set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        .set_pointing_to(Some(&list_anchor(&inner.list_button, &column)));
     ui.terminal.borrow_mut().popup_open = true;
     // Populate before GTK measures and maps the popup, including its first opening.
     prepare_list(inner);
@@ -1218,8 +1227,8 @@ fn rebuild(inner: &Rc<Inner>) {
     let list = inner.commands.borrow().clone();
     if !list.items.iter().any(item_on_bar) {
         let hint = gtk4::Label::new(Some(text(
-            "No buttons on the bar. Open all quick commands (F3).",
-            "На панели нет кнопок. Откройте все быстрые команды (F3).",
+            "No buttons on the bar. Open all quick commands.",
+            "На панели нет кнопок. Откройте все быстрые команды.",
         )));
         hint.add_css_class("quick-hint");
         inner.buttons.append(&hint);
@@ -3675,6 +3684,71 @@ mod tests {
         assert_eq!(scroll_value(20.0, -64.0, 0.0, 1000.0, 200.0), 0.0);
         assert_eq!(scroll_value(0.0, 64.0, 0.0, 100.0, 200.0), 0.0);
         assert_eq!(scroll_value(10.0, -64.0, 10.0, 1000.0, 200.0), 10.0);
+    }
+
+    #[test]
+    #[ignore = "needs a GTK display"]
+    fn gtk_list_anchors_to_the_terminal_column_with_or_without_the_bar() {
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let bar = QuickBar::new();
+        let window = gtk4::Window::new();
+        window.set_default_size(900, 600);
+        let body = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        let hosts = gtk4::Label::new(Some("SSH hosts"));
+        hosts.set_width_request(240);
+        body.append(&hosts);
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        column.set_hexpand(true);
+        let terminal = gtk4::Label::new(Some("Terminal"));
+        terminal.set_vexpand(true);
+        column.append(&terminal);
+        column.append(&bar.widget);
+        body.append(&column);
+        window.set_child(Some(&body));
+        window.present();
+
+        let inner = &bar.inner;
+        inner.list_popover.set_parent(&column);
+        let pump = || {
+            let until = std::time::Instant::now() + Duration::from_millis(150);
+            while std::time::Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        for shown in [true, false] {
+            bar.widget.set_visible(shown);
+            pump();
+            let rect = list_anchor(&inner.list_button, column.upcast_ref());
+            assert!(rect.x() < 40, "x must be local to the terminal column");
+            if shown {
+                assert!(inner.list_button.is_mapped());
+                assert!(rect.width() > 1);
+                assert!(rect.y() >= terminal.height());
+                assert!(rect.y() + rect.height() <= column.height());
+            } else {
+                assert!(!inner.list_button.is_mapped());
+                assert_eq!(rect, gdk::Rectangle::new(8, column.height() - 1, 56, 1));
+                assert!(inner.list_popover.has_arrow());
+            }
+            inner.list_popover.set_pointing_to(Some(&rect));
+            inner.list_popover.popup();
+            pump();
+            let surface = inner.list_popover.surface().unwrap();
+            let popup = surface.clone().downcast::<gdk::Popup>().unwrap();
+            let bounds = column.compute_bounds(&window).unwrap();
+            let content = inner.list_popover.child().unwrap();
+            let content_bounds = content.compute_bounds(&inner.list_popover).unwrap();
+            let x = popup.position_x() + content_bounds.x() as i32;
+            let bottom =
+                popup.position_y() + content_bounds.y() as i32 + content_bounds.height() as i32;
+            assert!(x >= bounds.x() as i32, "list must not cover SSH hosts");
+            assert!((bottom - (bounds.y() as i32 + rect.y())).abs() < 48);
+            inner.list_popover.popdown();
+        }
+        inner.list_popover.unparent();
+        window.close();
     }
 
     #[test]

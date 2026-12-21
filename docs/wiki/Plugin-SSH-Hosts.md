@@ -10,7 +10,7 @@ The header button with a server icon opens a side panel. It lists the hosts of `
 - Each host is a card with its name and `user@host:port`.
 - Groups are coloured sections. You can collapse them.
 - Drag the divider between the panel and the terminal to change the panel width. KorTerm remembers it.
-- **F2** shows or hides the panel. You can change the key in the gear or in Shortcuts. F1 shows About.
+- **F3** shows or hides the panel. You can change the key in the gear or in Shortcuts. F1 shows About.
 
 ## Connecting
 

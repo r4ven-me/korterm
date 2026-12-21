@@ -209,8 +209,8 @@ pub fn delete_group(parent: &gtk4::Window, path: PathBuf, expected: Group, done:
         Some(parent),
         &message,
         text(
-            "The group and its buttons will disappear from the bar. Its commands will stay in the all-commands list (F3).",
-            "Группа и её кнопки исчезнут с панели. Команды останутся в общем списке (F3).",
+            "The group and its buttons will disappear from the bar. Its commands will stay in the all-commands list.",
+            "Группа и её кнопки исчезнут с панели. Команды останутся в общем списке.",
         ),
         text("Cancel", "Отмена"),
         text("Delete", "Удалить"),
