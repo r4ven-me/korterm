@@ -727,6 +727,10 @@ struct Inner {
     memory_keys: Rc<RefCell<HashMap<String, Zeroizing<String>>>>,
     profiles_saving: RefCell<Option<glib::SourceId>>,
     width_restore_pending: Cell<bool>,
+    /// Keep the last width in this window even if reloading profiles replaces the saved value.
+    panel_width_in_window: Cell<Option<i32>>,
+    /// A locally resized composer keeps its height across profile refreshes in this window.
+    resized_input_height: Cell<Option<i32>>,
     /// Assistant tool calls and tool results of the request in flight. Never stored in history.
     agent_messages: RefCell<Vec<Message>>,
     agent_provider: RefCell<Option<Rc<dyn Provider>>>,
@@ -1186,6 +1190,8 @@ impl AiPanel {
             memory_keys: memory_keys(),
             profiles_saving: RefCell::new(None),
             width_restore_pending: Cell::new(false),
+            panel_width_in_window: Cell::new(None),
+            resized_input_height: Cell::new(None),
             agent_messages: RefCell::new(Vec::new()),
             agent_provider: RefCell::new(None),
             agent_proxy: RefCell::new(None),
@@ -1501,6 +1507,7 @@ impl AiPanel {
                         *korterm_ai::profiles::INPUT_HEIGHT_RANGE.start(),
                         *korterm_ai::profiles::INPUT_HEIGHT_RANGE.end(),
                     );
+                    inner.resized_input_height.set(Some(height));
                     inner.set_input_height(height);
                 }
             });
@@ -1615,6 +1622,19 @@ impl AiPanel {
     }
 
     pub fn hide(&self) {
+        if self.widget.is_mapped() && !self.inner.width_restore_pending.get() {
+            let width = self
+                .inner
+                .paned
+                .borrow()
+                .as_ref()
+                .and_then(|p| p.upgrade())
+                .map(|paned| paned.width() - paned.position())
+                .filter(|&width| width > 0);
+            if let Some(width) = width {
+                self.inner.remember_width(width);
+            }
+        }
         self.inner.conversation_menu.popdown();
         crate::chrome::hide_hover_preview_for_tree(self.widget.upcast_ref());
         self.inner.invalidate_pending_commands();
@@ -2149,8 +2169,14 @@ impl Inner {
             return;
         };
         match Profiles::load(&path) {
-            Ok(profiles) => {
-                let input_height = profiles.input_height;
+            Ok(mut profiles) => {
+                if let Some(width) = self.panel_width_in_window.get() {
+                    profiles.panel_width = width;
+                }
+                let input_height = self
+                    .resized_input_height
+                    .get()
+                    .unwrap_or(profiles.input_height);
                 *self.profiles.borrow_mut() = profiles;
                 self.set_input_height(input_height);
                 self.rebuild_profile_picker();
@@ -2348,9 +2374,14 @@ impl Inner {
         }
     }
 
+    fn remember_width(&self, width: i32) {
+        self.panel_width_in_window.set(Some(width));
+        self.profiles.borrow_mut().panel_width = width;
+    }
+
     /// Remembers `width` in `ai.yaml`, debounced: a drag saves once, at its end.
     fn schedule_width_save(&self, width: i32) {
-        self.profiles.borrow_mut().panel_width = width;
+        self.remember_width(width);
         self.schedule_profiles_save();
     }
 
@@ -7338,6 +7369,43 @@ mod tests {
         window.present();
         gtk_wait_until(|| !panel.inner.width_restore_pending.get());
         assert_eq!(paned.width() - paned.position(), 480);
+        assert!(!history_path.exists());
+
+        let chosen_width = 560;
+        paned.set_position(paned.width() - chosen_width);
+        gtk_settle();
+        assert_eq!(paned.width() - paned.position(), chosen_width);
+        let chat = panel.inner.chat_id.borrow().clone();
+        panel.hide();
+        gtk_settle();
+        let profiles_path = directory.path().join("ai.yaml");
+        Profiles::default().save(&profiles_path).unwrap();
+        *panel.inner.profiles_path.borrow_mut() = Some(profiles_path.clone());
+        panel.inner.resized_input_height.set(Some(180));
+        panel.inner.set_input_height(180);
+        panel.inner.schedule_width_save(chosen_width);
+        panel.inner.reload_profiles();
+        assert_eq!(panel.inner.profiles.borrow().panel_width, chosen_width);
+        assert_eq!(panel.inner.input_scroll.min_content_height(), 180);
+        gtk_wait_until(|| panel.inner.profiles_saving.borrow().is_none());
+        let profiles = Profiles::load(&profiles_path).unwrap();
+        assert_eq!(profiles.panel_width, chosen_width);
+        assert_eq!(profiles.input_height, 180);
+
+        // A later reload must not change this window's last width on reopen either.
+        Profiles::default().save(&profiles_path).unwrap();
+        panel.inner.reload_profiles();
+        panel.add_selection_to_draft();
+        gtk_wait_until(|| !panel.inner.width_restore_pending.get() && panel.widget.is_mapped());
+        gtk_settle();
+        assert_eq!(paned.width() - paned.position(), chosen_width);
+        panel.inner.set_input_height(200);
+        panel.inner.schedule_profiles_save();
+        gtk_wait_until(|| panel.inner.profiles_saving.borrow().is_none());
+        let profiles = Profiles::load(&profiles_path).unwrap();
+        assert_eq!(profiles.panel_width, chosen_width);
+        assert_eq!(profiles.input_height, 200);
+        assert_eq!(*panel.inner.chat_id.borrow(), chat);
         assert!(!history_path.exists());
         window.close();
     }
