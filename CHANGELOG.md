@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Anchor the quick-command list to the bar or the bottom-left of the terminal column when the bar is hidden. By default, F2 now opens the command list and F3 toggles SSH hosts; custom shortcuts still take precedence.
+- Restore resized assistant and SSH panel widths after restarting KorTerm, including when quitting immediately after resizing.
 
 - Keep the assistant and SSH side panels at their last width when reopening them. Retain the assistant composer height across profile refreshes, and save SSH panel width changes even if the panel is hidden immediately.
 
