@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Fix the startup terminal resize jump when opening windows (including custom `initial-window-grid` sizes and HiDPI resize handling) by realizing the window before spawning the shell, seeding initial PTY dimensions and cell size, ignoring zero viewports in `fit_grid`, and deduplicating identical PTY resizes.
+- Add the "Use native window frame" (`native-window-frame`) option in Preferences → Appearance for the main window and dialogs.
+
 ## 0.9.16
 
 ## 0.9.15

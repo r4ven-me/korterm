@@ -1325,6 +1325,7 @@ fn activate(
 /// process: only it may start hidden.
 /// Makes the window's own parts (tab strip, panels, bars) follow the active profile's theme.
 fn follow_theme(themes: &[korterm_render::Theme], settings: &Settings) {
+    chrome_theme::set_native_frame(settings.native_window_frame);
     if let Some(theme) = korterm_render::Theme::find(themes, &settings.theme) {
         chrome_theme::set_theme(theme, settings.interface_colors);
     }
@@ -1339,69 +1340,6 @@ fn open_window(
     start_hidden: bool,
 ) -> bool {
     follow_theme(&startup.themes, &startup.settings);
-    // This is deliberately the first Session creation: activate runs only in the registered
-    // primary application, after remote command lines have already been forwarded.
-    let allow_session_restore =
-        primary && startup.settings.restore_tabs && !startup.active_profile.borrow().explicit_cli;
-    let session =
-        match session_restore::initial_session(startup.options.clone(), allow_session_restore) {
-            Ok(session) => session,
-            Err(err) => {
-                eprintln!("korterm: cannot start shell: {err}");
-                return false;
-            }
-        };
-    let terminal: Shared = Rc::new(RefCell::new(Terminal {
-        tabs: vec![Tab::new(0, session, startup.font.size)],
-        next_tab_id: 1,
-        tab_stacks: tab_stacks::StackStore::default(),
-        active: 0,
-        groups: vec![TabGroup {
-            id: 0,
-            tabs: Vec::new(),
-            active: 0,
-        }],
-        focus: 0,
-        arrangement: layout::Node::leaf(0),
-        next_group: 1,
-        workspaces: vec![Workspace::slot(0)],
-        session_names: load_session_names(),
-        recorded_sessions: std::collections::HashSet::new(),
-        current: 0,
-        popup_open: false,
-        pointer_at: None,
-        session_options: startup.options.clone(),
-        default_points: startup.font.size,
-        viewport: [0.0; 2],
-        font: startup.font.clone(),
-        palette: startup.palette.clone(),
-        atlases: HashMap::new(),
-        renderer: None,
-        scale: 1.0,
-        blink_on: true,
-        blink_started: Instant::now(),
-        search: find::Search::default(),
-        hovered_pane: None,
-        group_hint: None,
-        bar_pane: None,
-        bar_alpha: 0.0,
-        bar_fading: false,
-        bar_hot: false,
-        bar_dragging: Cell::new(false),
-        bar_motion_at: Instant::now(),
-        trace_key: None,
-        trace_wakeup: None,
-        behavior: startup.behavior,
-        bindings: shortcut::Bindings::from_settings(&startup.settings.shortcuts),
-        tab_names: tab_title::Names::new(&startup.settings.tab_title),
-        cwd_polled: Instant::now(),
-        settings: startup.settings.clone(),
-        themes: startup.themes.clone(),
-    }));
-
-    if primary && !startup.active_profile.borrow().explicit_cli {
-        terminal.borrow_mut().restore_saved_tabs();
-    }
     let area = gtk4::GLArea::new();
     area.set_hexpand(true);
     area.set_vexpand(true);
@@ -1462,6 +1400,8 @@ fn open_window(
     let ai = ai_panel::AiPanel::new();
     let outer = gtk4::Paned::new(gtk4::Orientation::Horizontal);
     outer.add_css_class("terminal-column");
+    outer.set_hexpand(true);
+    outer.set_vexpand(true);
     {
         let outer = outer.clone();
         let sync = move |panel: &gtk4::Widget| {
@@ -1493,10 +1433,176 @@ fn open_window(
         // desktop entry's ID for the compositor without changing D-Bus command routing.
         window.connect_map(wayland::set_desktop_app_id);
     }
-    let confirm_root = confirm_overlay::wrap_window_content(&window, &outer);
+    let native_frame = startup.settings.native_window_frame;
+    chrome.set_native_frame(native_frame);
+    let confirm_root = if native_frame {
+        let window_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        window_box.set_hexpand(true);
+        window_box.set_vexpand(true);
+        window_box.append(&chrome.header);
+        window_box.append(&outer);
+        confirm_overlay::wrap_window_content(&window, &window_box)
+    } else {
+        confirm_overlay::wrap_window_content(&window, &outer)
+    };
     window.set_child(Some(&window_shape::content(&confirm_root)));
-    window.set_titlebar(Some(&chrome.header));
-    window_shape::install(&window, &chrome.header);
+    if !native_frame {
+        window.set_titlebar(Some(&chrome.header));
+    }
+    window_shape::install_with_frame(&window, &chrome.header, native_frame);
+    // The desktop is also set when GTK creates the X window, which happens before it is mapped.
+    // Connect before realizing `area`, since realizing a child realizes the toplevel window.
+    window.connect_realize(|window| x11::assign_current_desktop(window.upcast_ref()));
+    quick.set_initially_visible(startup.settings.quick_commands_bar_visible);
+    quick.set_enabled(startup.settings.quick_commands);
+
+    // Realizing creates the GL context and resolves scale factor before the first PTY spawn,
+    // without mapping the native window. This keeps --hidden flicker-free while avoiding an
+    // initial 80x24 -> target-grid resize jump on startup.
+    gtk4::prelude::WidgetExt::realize(&area);
+    let scale = (area.scale_factor() as f32).max(1.0);
+    let mut initial_atlases = HashMap::new();
+    let initial_metrics = match load_atlas(&startup.font, startup.font.size, scale) {
+        Ok(mut atlas) => {
+            atlas.pre_rasterize_common();
+            let metrics = atlas.metrics();
+            initial_atlases.insert(atlas_key(startup.font.size), atlas);
+            Some(metrics)
+        }
+        Err(err) => {
+            eprintln!(
+                "korterm: cannot load the font at {} pt: {err}",
+                startup.font.size
+            );
+            None
+        }
+    };
+    let extra_height_for = |measure_width: i32| {
+        let csd_title = window_csd_titlebar_height(&window, measure_width);
+        let embedded_header = if native_frame {
+            let (min, nat, _, _) = chrome
+                .header
+                .measure(gtk4::Orientation::Vertical, measure_width);
+            nat.max(min)
+        } else {
+            0
+        };
+        let quick_h = if quick.widget.property::<bool>("visible") {
+            let (min, nat, _, _) = quick
+                .widget
+                .measure(gtk4::Orientation::Vertical, measure_width);
+            nat.max(min)
+        } else {
+            0
+        };
+        csd_title + embedded_header + quick_h
+    };
+    let tab_rows_visible = !startup.settings.hide_single_tab_bar;
+    let mut initial_options = startup.options.clone();
+    if let Some(metrics) = initial_metrics {
+        let initial_size = if let Some(grid) = startup.settings.initial_window_grid {
+            let (width, height) = initial_grid_size(
+                grid,
+                metrics,
+                scale,
+                startup.behavior.padding,
+                tab_rows_visible,
+            );
+            window.set_default_size(width, height + extra_height_for(width));
+            TermSize::new(usize::from(grid.columns), usize::from(grid.rows))
+        } else {
+            let extra_h = extra_height_for(960);
+            let area_w = 960.0 * scale;
+            let area_h = (600 - extra_h).max(1) as f32 * scale;
+            let pad = (startup.behavior.padding * scale).round() * 2.0;
+            let row = tab_row_space(scale, tab_rows_visible);
+            let (cols, rows) = grid_size(metrics, area_w - pad, area_h - pad - row);
+            TermSize::new(cols, rows)
+        };
+        initial_options.size = Some(initial_size);
+        initial_options.cell_size = Some(cell_pixels(metrics));
+    }
+
+    // This is deliberately the first Session creation: activate runs only in the registered
+    // primary application, after remote command lines have already been forwarded.
+    let allow_session_restore =
+        primary && startup.settings.restore_tabs && !startup.active_profile.borrow().explicit_cli;
+    let session =
+        match session_restore::initial_session(initial_options.clone(), allow_session_restore) {
+            Ok(session) => session,
+            Err(err) => {
+                window.destroy();
+                eprintln!("korterm: cannot start shell: {err}");
+                return false;
+            }
+        };
+    let terminal: Shared = Rc::new(RefCell::new(Terminal {
+        tabs: vec![Tab::new(0, session, startup.font.size)],
+        next_tab_id: 1,
+        tab_stacks: tab_stacks::StackStore::default(),
+        active: 0,
+        groups: vec![TabGroup {
+            id: 0,
+            tabs: Vec::new(),
+            active: 0,
+        }],
+        focus: 0,
+        arrangement: layout::Node::leaf(0),
+        next_group: 1,
+        workspaces: vec![Workspace::slot(0)],
+        session_names: load_session_names(),
+        recorded_sessions: std::collections::HashSet::new(),
+        current: 0,
+        popup_open: false,
+        pointer_at: None,
+        session_options: initial_options,
+        default_points: startup.font.size,
+        viewport: [0.0; 2],
+        font: startup.font.clone(),
+        palette: startup.palette.clone(),
+        atlases: initial_atlases,
+        renderer: None,
+        scale,
+        blink_on: true,
+        blink_started: Instant::now(),
+        search: find::Search::default(),
+        hovered_pane: None,
+        group_hint: None,
+        bar_pane: None,
+        bar_alpha: 0.0,
+        bar_fading: false,
+        bar_hot: false,
+        bar_dragging: Cell::new(false),
+        bar_motion_at: Instant::now(),
+        trace_key: None,
+        trace_wakeup: None,
+        behavior: startup.behavior,
+        bindings: shortcut::Bindings::from_settings(&startup.settings.shortcuts),
+        tab_names: tab_title::Names::new(&startup.settings.tab_title),
+        cwd_polled: Instant::now(),
+        settings: startup.settings.clone(),
+        themes: startup.themes.clone(),
+    }));
+
+    if primary && !startup.active_profile.borrow().explicit_cli {
+        terminal.borrow_mut().restore_saved_tabs();
+        if let Some(grid) = startup.settings.initial_window_grid {
+            let t = terminal.borrow();
+            let restored_visible = t.tab_rows_visible();
+            if restored_visible != tab_rows_visible {
+                if let Some(metrics) = metrics_at(&t, t.default_points) {
+                    let (width, height) = initial_grid_size(
+                        grid,
+                        metrics,
+                        t.scale,
+                        t.behavior.padding,
+                        restored_visible,
+                    );
+                    window.set_default_size(width, height + extra_height_for(width));
+                }
+            }
+        }
+    }
     let ended_bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     ended_bar.add_css_class("ended-bar");
     ended_bar.set_halign(gtk4::Align::Center);
@@ -1661,7 +1767,6 @@ fn open_window(
             }
         });
         window.add_action(&action);
-        quick.set_initially_visible(startup.settings.quick_commands_bar_visible);
         ui.show_quick_bar(startup.settings.quick_commands);
         ui.chrome.set_quick_active(quick.widget.is_visible());
     }
@@ -1693,10 +1798,6 @@ fn open_window(
             }
         });
         window.add_action(&action);
-    }
-    {
-        // The desktop is also set when GTK creates the X window, which happens before it is mapped.
-        window.connect_realize(|window| x11::assign_current_desktop(window.upcast_ref()));
     }
     // Split and new-tab actions shared with the terminal's context menu.
     for (name, run) in [("split-side", 0), ("split-stack", 1), ("new-tab", 2)] {
@@ -1904,23 +2005,10 @@ fn open_window(
 
     {
         let terminal = Rc::clone(&terminal);
-        area.connect_realize(move |area| {
-            area.make_current();
-            let mut t = terminal.borrow_mut();
-            // A GLArea may be realized again with a different context. Drop all objects while
-            // the new context is current; the old renderer must never cross that boundary.
-            t.renderer.take();
-            t.scale = area.scale_factor() as f32;
-            // The default size's atlas is made here, paying the FreeType cost during realization
-            // instead of on the first keypress.
-            let size = t.font.size;
-            if ensure_atlas(&mut t, size) {
-                match GlRenderer::new() {
-                    Ok(renderer) => t.renderer = Some(renderer),
-                    Err(err) => eprintln!("korterm: {err}"),
-                }
-            }
-        });
+        area.connect_realize(move |area| init_gl_area(area, &terminal));
+    }
+    if area.is_realized() {
+        init_gl_area(&area, &terminal);
     }
 
     {
@@ -1933,9 +2021,21 @@ fn open_window(
 
     {
         let terminal = Rc::clone(&terminal);
-        area.connect_resize(move |area, width, height| {
+        area.connect_resize(move |area, _width, _height| {
+            let (logical_w, logical_h) = (area.width(), area.height());
+            if logical_w <= 0 || logical_h <= 0 {
+                return;
+            }
             let mut t = terminal.borrow_mut();
-            t.viewport = [width as f32 * t.scale, height as f32 * t.scale];
+            let scale = (area.scale_factor() as f32).max(1.0);
+            if scale != t.scale {
+                t.scale = scale;
+                t.atlases.clear();
+                if let Some(renderer) = t.renderer.as_mut() {
+                    renderer.forget_atlases();
+                }
+            }
+            t.viewport = [logical_w as f32 * t.scale, logical_h as f32 * t.scale];
             fit_grid(&mut t);
             drop(t);
             area.queue_render();
@@ -2535,29 +2635,6 @@ fn open_window(
     }
     if startup.settings.ai_assistant && startup.settings.ai_assistant_panel_visible {
         ai.show_at_startup();
-    }
-    // Realizing creates the GL context and pre-rasterizes common glyphs without mapping the
-    // native window. This keeps --hidden flicker-free while making its first reveal responsive.
-    gtk4::prelude::WidgetExt::realize(&area);
-    if let Some(grid) = startup.settings.initial_window_grid {
-        let t = terminal.borrow();
-        if let Some(metrics) = metrics_at(&t, t.default_points) {
-            let (width, height) = initial_grid_size(
-                grid,
-                metrics,
-                t.scale,
-                t.behavior.padding,
-                t.tab_rows_visible(),
-            );
-            let quick_height = if quick.widget.is_visible() {
-                quick.widget.measure(gtk4::Orientation::Vertical, width).0
-            } else {
-                0
-            };
-            // GTK's default window size includes the client-side titlebar; the grid size does not.
-            let title_height = chrome.header.measure(gtk4::Orientation::Vertical, width).0;
-            window.set_default_size(width, height + quick_height + title_height);
-        }
     }
     if primary && start_hidden && tray_manager.available() {
         window.set_visible(false);
@@ -3725,7 +3802,14 @@ impl Ui {
             } else {
                 None
             };
-            let mut options = t.session_options.clone();
+            let mut rect = t.focus_panes();
+            if !t.tab_rows_visible() && t.tabs.len() == 1 {
+                let row = tab_row_space(t.scale, true);
+                rect.y += row;
+                rect.h = (rect.h - row).max(0.0);
+            }
+            let points = t.default_points;
+            let mut options = spawn_options_for_rect(&mut t, rect, points);
             if command.is_some() {
                 options.shell = command;
             }
@@ -4455,7 +4539,26 @@ impl Ui {
             if t.tabs[t.active].playback {
                 return;
             }
-            let session = match Session::spawn(t.session_options.clone()) {
+            let points = t.default_points;
+            let area = t.focus_panes();
+            let divider = t.behavior.divider_width;
+            let rect = {
+                let tab = &t.tabs[t.active];
+                let mut preview = tab.layout.clone();
+                let id = tab.next_pane;
+                if preview.split(tab.active_pane, vertical, id) {
+                    preview
+                        .layout(area, divider)
+                        .0
+                        .into_iter()
+                        .find(|(pane_id, _)| *pane_id == id)
+                        .map_or(area, |(_, rect)| rect)
+                } else {
+                    area
+                }
+            };
+            let options = spawn_options_for_rect(&mut t, rect, points);
+            let session = match Session::spawn(options) {
                 Ok(session) => session,
                 Err(err) => {
                     eprintln!("korterm: cannot split: {err}");
@@ -4958,7 +5061,16 @@ impl Ui {
     fn new_session(&self) {
         let workspace = {
             let mut t = self.terminal.borrow_mut();
-            let session = match Session::spawn(t.session_options.clone()) {
+            let row = tab_row_space(t.scale, !t.settings.hide_single_tab_bar);
+            let rect = layout::Rect {
+                x: 0.0,
+                y: row,
+                w: t.viewport[0],
+                h: (t.viewport[1] - row).max(0.0),
+            };
+            let points = t.default_points;
+            let options = spawn_options_for_rect(&mut t, rect, points);
+            let session = match Session::spawn(options) {
                 Ok(session) => session,
                 Err(err) => {
                     eprintln!("korterm: cannot start a session: {err}");
@@ -5777,8 +5889,71 @@ fn initial_grid_size(
     )
 }
 
+fn cell_pixels(metrics: korterm_render::CellMetrics) -> (u16, u16) {
+    (
+        metrics.width.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+        metrics.height.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+    )
+}
+
+fn window_csd_titlebar_height(window: &gtk4::ApplicationWindow, width: i32) -> i32 {
+    let body = window.child();
+    let mut total = 0;
+    let mut child = window.first_child();
+    while let Some(widget) = child {
+        let next = widget.next_sibling();
+        if body.as_ref() != Some(&widget) && widget.property::<bool>("visible") {
+            let (min, nat, _, _) = widget.measure(gtk4::Orientation::Vertical, width);
+            total += nat.max(min);
+        }
+        child = next;
+    }
+    total
+}
+
+fn init_gl_area(area: &gtk4::GLArea, terminal: &Shared) {
+    area.make_current();
+    let mut t = terminal.borrow_mut();
+    // A GLArea may be realized again with a different context. Drop all objects while
+    // the new context is current; the old renderer must never cross that boundary.
+    t.renderer.take();
+    let scale = (area.scale_factor() as f32).max(1.0);
+    if scale != t.scale {
+        t.scale = scale;
+        t.atlases.clear();
+    }
+    // The default size's atlas is made here, paying the FreeType cost during realization
+    // instead of on the first keypress.
+    let size = t.font.size;
+    if ensure_atlas(&mut t, size) {
+        match GlRenderer::new() {
+            Ok(renderer) => t.renderer = Some(renderer),
+            Err(err) => eprintln!("korterm: {err}"),
+        }
+    }
+}
+
+fn spawn_options_for_rect(t: &mut Terminal, rect: layout::Rect, points: f32) -> SessionOptions {
+    let mut options = t.session_options.clone();
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return options;
+    }
+    ensure_atlas(t, points);
+    let Some(metrics) = metrics_at(t, points) else {
+        return options;
+    };
+    let pad = (t.behavior.padding * t.scale).round() * 2.0;
+    let (columns, lines) = grid_size(metrics, rect.w - pad, rect.h - pad);
+    options.size = Some(TermSize::new(columns, lines));
+    options.cell_size = Some(cell_pixels(metrics));
+    options
+}
+
 /// Sizes every pane's grid to its rectangle, using the metrics of its own font size.
 fn fit_grid(t: &mut Terminal) {
+    if t.viewport[0] <= 0.0 || t.viewport[1] <= 0.0 {
+        return;
+    }
     ensure_tab_atlases(t);
     let t: &Terminal = t;
     let pad = (t.behavior.padding * t.scale).round() * 2.0;
@@ -5791,16 +5966,16 @@ fn fit_grid(t: &mut Terminal) {
         for tab in tabs {
             let (panes, _) = tab.layout.layout(group.panes, t.behavior.divider_width);
             for (id, rect) in panes {
+                if rect.w <= 0.0 || rect.h <= 0.0 {
+                    continue;
+                }
                 let Some(pane) = tab.panes.iter().find(|pane| pane.id == id) else {
                     continue;
                 };
                 let Some(metrics) = metrics_at(t, pane.points) else {
                     continue;
                 };
-                let cell = (
-                    metrics.width.round().clamp(1.0, f32::from(u16::MAX)) as u16,
-                    metrics.height.round().clamp(1.0, f32::from(u16::MAX)) as u16,
-                );
+                let cell = cell_pixels(metrics);
                 let (columns, lines) = grid_size(metrics, rect.w - pad, rect.h - pad);
                 if !pane.session.is_replay() {
                     pane.session.resize(TermSize::new(columns, lines), cell);
@@ -6943,6 +7118,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fit_grid_ignores_zero_viewport_and_spawn_options_uses_rect() {
+        let mut terminal = headless_terminal();
+        let initial = Session::spawn(SessionOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+            size: Some(TermSize::new(120, 36)),
+            cell_size: Some((8, 16)),
+            ..SessionOptions::default()
+        })
+        .expect("spawn sized session");
+        terminal.tabs[0].panes[0].session = initial;
+        terminal.viewport = [0.0, 0.0];
+        fit_grid(&mut terminal);
+        terminal.tabs[0].panes[0].session.with_term(|term| {
+            assert_eq!(term.columns(), 120);
+            assert_eq!(term.screen_lines(), 36);
+        });
+        terminal.tabs[0].panes[0].session.kill();
+
+        let atlas = load_atlas(&terminal.font, terminal.default_points, 1.0).expect("load atlas");
+        let metrics = atlas.metrics();
+        terminal
+            .atlases
+            .insert(atlas_key(terminal.default_points), atlas);
+        let pad = (terminal.behavior.padding * terminal.scale).round() * 2.0;
+        let rect = layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 100.0 * metrics.width + pad,
+            h: 30.0 * metrics.height + pad,
+        };
+        let points = terminal.default_points;
+        let options = spawn_options_for_rect(&mut terminal, rect, points);
+        assert_eq!(options.size, Some(TermSize::new(100, 30)));
+        assert_eq!(options.cell_size, Some(cell_pixels(metrics)));
     }
 
     #[test]

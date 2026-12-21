@@ -832,6 +832,34 @@ fn visual_page(settings: &Settings, edit: &Edit) -> gtk4::Grid {
     );
     line += 1;
 
+    let native_frame_label = text(
+        "Use native window frame",
+        "Использовать нативную рамку окна",
+    );
+    let native_frame = switch(settings.native_window_frame, {
+        let edit = Rc::clone(edit);
+        move |on| edit(&move |s: &mut Settings| s.native_window_frame = on)
+    });
+    native_frame.update_property(&[gtk4::accessible::Property::Label(native_frame_label)]);
+    crate::chrome::set_tooltip(
+        &native_frame,
+        text(
+            "Show the system window border and titlebar instead of KorTerm's custom window frame.",
+            "Показывать системную рамку и заголовок окна вместо собственной рамки KorTerm.",
+        ),
+    );
+    row(&grid, line, native_frame_label, &native_frame);
+    line += 1;
+    let native_frame_note = gtk4::Label::new(Some(text(
+        "Takes effect for new windows and dialogs, or after restarting KorTerm.",
+        "Вступает в силу для новых окон и диалогов или после перезапуска KorTerm.",
+    )));
+    native_frame_note.set_xalign(0.0);
+    native_frame_note.set_wrap(true);
+    native_frame_note.add_css_class("dim-label");
+    grid.attach(&native_frame_note, 0, line, 2, 1);
+    line += 1;
+
     let blinking = switch(settings.cursor_style_blink, {
         let edit = Rc::clone(edit);
         move |on| edit(&move |s: &mut Settings| s.cursor_style_blink = on)
