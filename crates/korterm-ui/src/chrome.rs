@@ -14,18 +14,22 @@ const STYLE: &str = r#"
    edges. In terminal-colour mode that root surface and its CSD border must use the same palette;
    otherwise a light desktop theme leaks through as bright strips around either dark or light
    built-in terminal themes. */
-window.korterm-main-window.korterm-own-colors {
+window.korterm-main-window.korterm-own-colors:not(.korterm-native-frame) {
     background-image: none;
     background-color: #2e3440;
     color: #d8dee9;
     border: none;
     outline: none;
 }
-window.korterm-main-window.korterm-own-colors decoration {
+window.korterm-main-window.korterm-own-colors:not(.korterm-native-frame) decoration {
     background-image: none;
     background-color: #2e3440;
     border: none;
     outline: none;
+    box-shadow: none;
+}
+window.korterm-main-window.korterm-native-frame headerbar.korterm-main-header {
+    border-radius: 0;
     box-shadow: none;
 }
 /* The title bar of the main window. With `interface-colors = gtk` the GTK theme draws the bar
@@ -454,14 +458,14 @@ window.korterm-own-colors popover modelbutton:disabled,
 window.korterm-own-colors popover.menu button.model:disabled {
     color: alpha(#d8dee9, 0.45);
 }
-window.csd:not(.korterm-main-window),
-window.csd:not(.korterm-main-window) decoration,
-window.dialog:not(.korterm-main-window),
-window.dialog:not(.korterm-main-window) decoration {
+window.csd:not(.korterm-main-window):not(.korterm-native-frame),
+window.csd:not(.korterm-main-window):not(.korterm-native-frame) decoration,
+window.dialog:not(.korterm-main-window):not(.korterm-native-frame),
+window.dialog:not(.korterm-main-window):not(.korterm-native-frame) decoration {
     border-radius: 10px;
 }
-window.csd:not(.korterm-main-window) headerbar,
-window.dialog:not(.korterm-main-window) headerbar {
+window.csd:not(.korterm-main-window):not(.korterm-native-frame) headerbar,
+window.dialog:not(.korterm-main-window):not(.korterm-native-frame) headerbar {
     border-radius: 10px 10px 0 0;
 }
 /* GtkAlertDialog is split into independently themed surfaces. Paint the header and action area
@@ -770,6 +774,7 @@ pub struct Chrome {
     overlays: Rc<RefCell<Vec<gtk4::Widget>>>,
     pub header: gtk4::HeaderBar,
     title: gtk4::Label,
+    menu: gtk4::MenuButton,
     new_tab: gtk4::Button,
     split_side: gtk4::Button,
     split_stack: gtk4::Button,
@@ -912,6 +917,7 @@ impl Chrome {
             overlays: Rc::new(RefCell::new(Vec::new())),
             header,
             title,
+            menu,
             new_tab,
             split_side,
             split_stack,
@@ -934,6 +940,14 @@ impl Chrome {
             sessions,
             session_signature: Rc::new(RefCell::new(String::new())),
         }
+    }
+
+    /// Configures the header bar as an in-window toolbar when using a native window frame,
+    /// or as the window's CSD titlebar otherwise.
+    pub fn set_native_frame(&self, native: bool) {
+        self.header.set_show_title_buttons(!native);
+        self.title.set_visible(!native);
+        self.menu.set_margin_end(if native { 0 } else { 10 });
     }
 
     /// Shows or hides the header button of the SSH host list.

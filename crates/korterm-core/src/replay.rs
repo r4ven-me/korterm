@@ -80,7 +80,8 @@ impl Session {
     /// Events must be ordered; equal timestamps retain file order. All sizes are validated before
     /// any output is parsed. This API does not validate an archive/asciicast header or decode JSON.
     pub fn replay_events(options: SessionOptions, events: Vec<ReplayEvent>) -> io::Result<Self> {
-        validate_size(options.size.unwrap_or(TermSize::new(80, 24)))?;
+        let size = options.size.unwrap_or(TermSize::new(80, 24));
+        validate_size(size)?;
         let mut duration = Duration::ZERO;
         for event in &events {
             if event.at < duration {
@@ -110,6 +111,12 @@ impl Session {
             input_generation: Arc::new(AtomicU64::new(0)),
             write_markers: markers,
             child_pid: 0,
+            last_window_size: Mutex::new(WindowSize {
+                num_lines: size.lines.clamp(1, usize::from(u16::MAX)) as u16,
+                num_cols: size.columns.clamp(1, usize::from(u16::MAX)) as u16,
+                cell_width: 1,
+                cell_height: 1,
+            }),
             identity: capture::next_identity(),
             capture: capture::shared(),
             replay: Some(Mutex::new(ReplayState {

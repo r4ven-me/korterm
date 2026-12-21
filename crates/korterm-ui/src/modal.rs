@@ -72,17 +72,17 @@ pub(crate) fn present_command_confirm(parent: &gtk4::Window) -> bool {
 }
 
 const STYLE: &str = r#"
-window.korterm-modal-window,
-window.korterm-modal-window.background,
-window.korterm-modal-window.csd,
-window.korterm-modal-window.dialog {
+window.korterm-modal-window:not(.korterm-native-frame),
+window.korterm-modal-window:not(.korterm-native-frame).background,
+window.korterm-modal-window:not(.korterm-native-frame).csd,
+window.korterm-modal-window:not(.korterm-native-frame).dialog {
     border-radius: 14px;
 }
 /* Colours only in the built-in look: with the GTK theme the desktop paints the dialog. */
-window.korterm-modal-window.korterm-own-colors,
-window.korterm-modal-window.korterm-own-colors.background,
-window.korterm-modal-window.korterm-own-colors.csd,
-window.korterm-modal-window.korterm-own-colors.dialog {
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame),
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).background,
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).csd,
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).dialog {
     background-image: none;
     background-color: #343b49;
     color: #fbfdf5;
@@ -90,30 +90,36 @@ window.korterm-modal-window.korterm-own-colors.dialog {
     border-image: none;
     outline: none;
 }
-window.korterm-modal-window.csd,
-window.korterm-modal-window.background.csd,
-window.korterm-modal-window.dialog.csd {
+/* In native-frame mode paint only the inner body so GTK's default Wayland titlebar keeps the desktop look. */
+window.korterm-modal-window.korterm-own-colors.korterm-native-frame .korterm-modal-body {
+    background-image: none;
+    background-color: #343b49;
+    color: #fbfdf5;
+}
+window.korterm-modal-window:not(.korterm-native-frame).csd,
+window.korterm-modal-window:not(.korterm-native-frame).background.csd,
+window.korterm-modal-window:not(.korterm-native-frame).dialog.csd {
     box-shadow: 0 3px 9px 1px rgba(0, 0, 0, 0.5);
     margin: 0;
     transition: none;
 }
-window.korterm-modal-window.csd:backdrop,
-window.korterm-modal-window.background.csd:backdrop,
-window.korterm-modal-window.dialog.csd:backdrop {
+window.korterm-modal-window:not(.korterm-native-frame).csd:backdrop,
+window.korterm-modal-window:not(.korterm-native-frame).background.csd:backdrop,
+window.korterm-modal-window:not(.korterm-native-frame).dialog.csd:backdrop {
     box-shadow: 0 3px 9px 1px rgba(0, 0, 0, 0.35);
     margin: 0;
     transition: none;
 }
-window.korterm-modal-window.maximized.csd,
-window.korterm-modal-window.tiled.csd,
-window.korterm-modal-window.fullscreen.csd,
-window.korterm-modal-window.maximized.csd:backdrop,
-window.korterm-modal-window.tiled.csd:backdrop,
-window.korterm-modal-window.fullscreen.csd:backdrop {
+window.korterm-modal-window:not(.korterm-native-frame).maximized.csd,
+window.korterm-modal-window:not(.korterm-native-frame).tiled.csd,
+window.korterm-modal-window:not(.korterm-native-frame).fullscreen.csd,
+window.korterm-modal-window:not(.korterm-native-frame).maximized.csd:backdrop,
+window.korterm-modal-window:not(.korterm-native-frame).tiled.csd:backdrop,
+window.korterm-modal-window:not(.korterm-native-frame).fullscreen.csd:backdrop {
     box-shadow: none;
 }
-window.korterm-modal-window.korterm-own-colors decoration,
-window.korterm-modal-window.korterm-own-colors.csd decoration {
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame) decoration,
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).csd decoration {
     background-image: none;
     background-color: transparent;
     border-radius: 14px;
@@ -122,14 +128,14 @@ window.korterm-modal-window.korterm-own-colors.csd decoration {
     outline: none;
     box-shadow: none;
 }
-window.korterm-modal-window.maximized,
-window.korterm-modal-window.maximized decoration,
-window.korterm-modal-window.korterm-own-colors.maximized headerbar.korterm-modal-header,
-window.korterm-modal-window.maximized .korterm-modal-body,
-window.korterm-modal-window.tiled,
-window.korterm-modal-window.tiled decoration,
-window.korterm-modal-window.korterm-own-colors.tiled headerbar.korterm-modal-header,
-window.korterm-modal-window.tiled .korterm-modal-body {
+window.korterm-modal-window:not(.korterm-native-frame).maximized,
+window.korterm-modal-window:not(.korterm-native-frame).maximized decoration,
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).maximized headerbar.korterm-modal-header,
+window.korterm-modal-window:not(.korterm-native-frame).maximized .korterm-modal-body,
+window.korterm-modal-window:not(.korterm-native-frame).tiled,
+window.korterm-modal-window:not(.korterm-native-frame).tiled decoration,
+window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).tiled headerbar.korterm-modal-header,
+window.korterm-modal-window:not(.korterm-native-frame).tiled .korterm-modal-body {
     border-radius: 0;
 }
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header {
@@ -215,13 +221,13 @@ window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header wi
 window.korterm-modal-window.korterm-own-colors headerbar.korterm-modal-header windowcontrols button.close:active image {
     color: #fbfdf4;
 }
-window.korterm-modal-window .korterm-modal-body {
+window.korterm-modal-window:not(.korterm-native-frame) .korterm-modal-body {
     border-radius: 0 0 13px 13px;
 }
-window.korterm-modal-window.korterm-own-colors label {
+window.korterm-own-colors .korterm-modal-body label {
     color: #fbfdf5;
 }
-window.korterm-modal-window.korterm-own-colors label.dim-label {
+window.korterm-own-colors .korterm-modal-body label.dim-label {
     color: #fbfdf3;
 }
 window.korterm-modal-window.korterm-own-colors label.error {
@@ -230,8 +236,8 @@ window.korterm-modal-window.korterm-own-colors label.error {
     box-shadow: none;
     color: #fbfdf0;
 }
-window.korterm-modal-window.korterm-own-colors button:not(.color) label,
-window.korterm-modal-window.korterm-own-colors button:not(.color) image {
+window.korterm-own-colors .korterm-modal-body button:not(.color) label,
+window.korterm-own-colors .korterm-modal-body button:not(.color) image {
     color: inherit;
 }
 window.korterm-modal-window.korterm-own-colors entry,
@@ -455,7 +461,7 @@ window.korterm-modal-window.korterm-own-colors button:not(.up):not(.down):not(.t
     box-shadow: none;
     outline: none;
 }
-window.korterm-modal-window.korterm-own-colors button.flat {
+window.korterm-own-colors .korterm-modal-body button.flat {
     background-image: none;
     background-color: transparent;
     border: 1px solid transparent;
@@ -464,7 +470,7 @@ window.korterm-modal-window.korterm-own-colors button.flat {
     box-shadow: none;
     color: #fbfdf5;
 }
-window.korterm-modal-window.korterm-own-colors button.flat:hover {
+window.korterm-own-colors .korterm-modal-body button.flat:hover {
     background-color: #434c5e;
     color: #fdfdfd;
 }
@@ -801,10 +807,12 @@ pub(crate) fn install_style() {
     crate::chrome_theme::register(STYLE);
 }
 
-fn apply_body_clip(window: &gtk4::Window) {
+fn apply_body_style(window: &gtk4::Window) {
     if let Some(child) = window.child() {
-        child.set_overflow(gtk4::Overflow::Hidden);
         child.add_css_class("korterm-modal-body");
+        if !window.has_css_class("korterm-native-frame") {
+            child.set_overflow(gtk4::Overflow::Hidden);
+        }
     }
 }
 
@@ -816,43 +824,52 @@ pub(crate) fn wrap_body(content: &impl IsA<gtk4::Widget>) -> gtk4::Box {
     shell
 }
 
-/// Applies KorTerm's rounded CSD modal styling and theme class to `window`.
+/// Applies KorTerm's modal styling and theme class to `window`.
+/// Uses the native window frame when `native-window-frame` is enabled, otherwise rounded CSD.
 ///
 /// Preserves any existing `HeaderBar` titlebar if already set (such as the recordings browser).
 pub(crate) fn style_window(window: &impl IsA<gtk4::Window>, resizable: bool) {
     let window = window.as_ref();
     let already_styled = window.has_css_class("korterm-modal-window");
+    let native_frame = crate::chrome_theme::native_frame();
     install_style();
     window.add_css_class("korterm-modal-window");
+    if native_frame {
+        window.add_css_class("korterm-native-frame");
+    } else {
+        window.remove_css_class("korterm-native-frame");
+    }
     crate::chrome_theme::mark_window(window);
 
-    if let Some(existing) = window.titlebar() {
-        existing.add_css_class("korterm-modal-header");
-        if existing.has_css_class("korterm-modal-own-header") {
-            if let Ok(header) = existing.downcast::<gtk4::HeaderBar>() {
-                header.set_decoration_layout(Some(if resizable {
-                    ":minimize,maximize,close"
-                } else {
-                    ":close"
-                }));
+    if !native_frame {
+        if let Some(existing) = window.titlebar() {
+            existing.add_css_class("korterm-modal-header");
+            if existing.has_css_class("korterm-modal-own-header") {
+                if let Ok(header) = existing.downcast::<gtk4::HeaderBar>() {
+                    header.set_decoration_layout(Some(if resizable {
+                        ":minimize,maximize,close"
+                    } else {
+                        ":close"
+                    }));
+                }
             }
-        }
-    } else {
-        let header = gtk4::HeaderBar::new();
-        header.set_show_title_buttons(true);
-        header.set_decoration_layout(Some(if resizable {
-            ":minimize,maximize,close"
         } else {
-            ":close"
-        }));
-        header.add_css_class("korterm-modal-header");
-        header.add_css_class("korterm-modal-own-header");
-        window.set_titlebar(Some(&header));
+            let header = gtk4::HeaderBar::new();
+            header.set_show_title_buttons(true);
+            header.set_decoration_layout(Some(if resizable {
+                ":minimize,maximize,close"
+            } else {
+                ":close"
+            }));
+            header.add_css_class("korterm-modal-header");
+            header.add_css_class("korterm-modal-own-header");
+            window.set_titlebar(Some(&header));
+        }
     }
 
-    apply_body_clip(window);
+    apply_body_style(window);
     if !already_styled {
-        window.connect_child_notify(apply_body_clip);
+        window.connect_child_notify(apply_body_style);
     }
 }
 
@@ -1514,7 +1531,7 @@ mod tests {
             let header_bg = theme.from_nord_neutral(hex_rgb(0x2e3440));
             let body_fg = extract_recolored(
                 &recolored,
-                "window.korterm-modal-window.korterm-own-colors.dialog {",
+                "window.korterm-modal-window.korterm-own-colors:not(.korterm-native-frame).dialog {",
                 "color:",
             );
             let header_fg = extract_recolored(
@@ -1712,6 +1729,29 @@ mod tests {
         assert_eq!(40.0 + 2.0 * 4.0, 48.0);
         // The knob (16 px) sits inside the capsule with 2 px on each side.
         assert_eq!(40.0 - 2.0 * 2.0 - 16.0, 20.0);
+    }
+
+    #[test]
+    fn native_frame_modal_scopes_frame_and_preserves_body_contrast() {
+        assert!(STYLE.contains(
+            "window.korterm-modal-window.korterm-own-colors.korterm-native-frame .korterm-modal-body {"
+        ));
+        assert!(STYLE.contains("window.korterm-own-colors .korterm-modal-body label {"));
+        assert!(STYLE.contains("window.korterm-own-colors .korterm-modal-body button.flat {"));
+        for theme in korterm_render::Theme::builtin() {
+            let recolored = crate::chrome_theme::recolor(STYLE, &theme);
+            let modal_bg = theme.from_nord_neutral(hex_rgb(0x343b49));
+            let body_fg = extract_recolored(
+                &recolored,
+                "window.korterm-modal-window.korterm-own-colors.korterm-native-frame .korterm-modal-body {",
+                "color:",
+            );
+            assert!(
+                korterm_render::contrast_ratio(body_fg, modal_bg) >= 4.5,
+                "{}: native-frame modal body contrast too low",
+                theme.name
+            );
+        }
     }
 
     #[test]

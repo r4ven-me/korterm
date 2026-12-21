@@ -10,36 +10,41 @@ use gtk4::{glib, graphene, gsk};
 
 const RADIUS: f32 = 12.0;
 const STYLE: &str = r#"
-window.korterm-main-window {
+window.korterm-main-window:not(.korterm-native-frame) {
     border-radius: 12px;
 }
 /* Theme outline shadows can leave a dark rim around the clipped bottom corners. */
-window.korterm-main-window.csd {
+window.korterm-main-window:not(.korterm-native-frame).csd {
     box-shadow: 0 3px 9px 1px rgba(0, 0, 0, 0.5);
 }
-window.korterm-main-window.csd.korterm-square {
+window.korterm-main-window:not(.korterm-native-frame).csd.korterm-square {
     box-shadow: none;
 }
-window.korterm-main-window decoration {
+window.korterm-main-window:not(.korterm-native-frame) decoration {
     border-radius: 12px;
 }
-window.korterm-main-window headerbar.korterm-main-header {
+window.korterm-main-window:not(.korterm-native-frame) headerbar.korterm-main-header {
     border-radius: 12px 12px 0 0;
 }
-window.korterm-main-window.korterm-square,
-window.korterm-main-window.korterm-square decoration,
-window.korterm-main-window.korterm-square headerbar.korterm-main-header {
+window.korterm-main-window.korterm-native-frame headerbar.korterm-main-header {
+    border-radius: 0;
+}
+window.korterm-main-window:not(.korterm-native-frame).korterm-square,
+window.korterm-main-window:not(.korterm-native-frame).korterm-square decoration,
+window.korterm-main-window:not(.korterm-native-frame).korterm-square headerbar.korterm-main-header {
     border-radius: 0;
 }
 "#;
 
 /// Tiled windows (GTK sets the `tiled` class) touch their neighbours, so they stay square too.
+/// Native-frame windows rely on the window manager / default decoration frame and are never clipped.
 fn is_square(window: &gtk4::Window) -> bool {
-    radius(
-        window.is_maximized(),
-        window.is_fullscreen(),
-        window.has_css_class("tiled"),
-    ) == 0.0
+    window.has_css_class("korterm-native-frame")
+        || radius(
+            window.is_maximized(),
+            window.is_fullscreen(),
+            window.has_css_class("tiled"),
+        ) == 0.0
 }
 
 fn radius(maximized: bool, fullscreen: bool, tiled: bool) -> f32 {
@@ -128,8 +133,18 @@ pub fn content(body: &impl IsA<gtk4::Widget>) -> Content {
     content
 }
 
-/// Apply only to the main CSD window, never to dialogs or transient windows.
+/// Apply only to the main window, never to dialogs or transient windows.
+#[cfg(test)]
 pub fn install(window: &impl IsA<gtk4::Window>, header: &gtk4::HeaderBar) {
+    install_with_frame(window, header, false);
+}
+
+/// Apply to the main window. When `native_frame` is true, CSD rounding and shadows are skipped.
+pub fn install_with_frame(
+    window: &impl IsA<gtk4::Window>,
+    header: &gtk4::HeaderBar,
+    native_frame: bool,
+) {
     let window = window.as_ref();
     // The class also makes installation idempotent for this window.
     if window.has_css_class("korterm-main-window") {
@@ -147,6 +162,11 @@ pub fn install(window: &impl IsA<gtk4::Window>, header: &gtk4::HeaderBar) {
         );
     }
     window.add_css_class("korterm-main-window");
+    if native_frame {
+        window.add_css_class("korterm-native-frame");
+    } else {
+        window.remove_css_class("korterm-native-frame");
+    }
     header.add_css_class("korterm-main-header");
     crate::chrome_theme::mark_window(window);
     update(window);
@@ -183,6 +203,20 @@ mod tests {
         assert_eq!(radius(false, true, false), 0.0);
         assert_eq!(radius(true, true, false), 0.0);
         assert_eq!(radius(false, false, true), 0.0);
+    }
+
+    #[test]
+    fn csd_rules_are_scoped_away_from_native_frame() {
+        for selector in [
+            "window.korterm-main-window:not(.korterm-native-frame) {",
+            "window.korterm-main-window:not(.korterm-native-frame).csd {",
+            "window.korterm-main-window:not(.korterm-native-frame).csd.korterm-square {",
+            "window.korterm-main-window:not(.korterm-native-frame) decoration {",
+            "window.korterm-main-window:not(.korterm-native-frame) headerbar.korterm-main-header {",
+            "window.korterm-main-window.korterm-native-frame headerbar.korterm-main-header {",
+        ] {
+            assert!(STYLE.contains(selector), "missing selector: {selector}");
+        }
     }
 
     struct Process(Child);

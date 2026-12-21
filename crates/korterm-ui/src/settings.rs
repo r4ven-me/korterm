@@ -360,6 +360,9 @@ pub struct Settings {
     /// theme of the desktop, or the colour scheme of the terminal.
     #[serde(rename = "interface-colors")]
     pub interface_colors: InterfaceColors,
+    /// Use the desktop's native window frame and titlebar instead of client-side decorations.
+    #[serde(rename = "native-window-frame")]
+    pub native_window_frame: bool,
     #[serde(rename = "cursor-style")]
     pub cursor_style: CursorStyle,
     #[serde(rename = "cursor-style-blink")]
@@ -595,6 +598,7 @@ impl Default for Settings {
             split_divider_width: crate::layout::DIVIDER,
             copy_on_select: CopyOnSelect::Off,
             interface_colors: InterfaceColors::Terminal,
+            native_window_frame: false,
             cursor_style: CursorStyle::Block,
             cursor_style_blink: true,
             cursor_blink_interval: DEFAULT_CURSOR_BLINK_MS,
@@ -1929,6 +1933,17 @@ profiles:
         );
         assert!(Settings::parse("interface-scale: 74\n").is_err());
         assert!(Settings::parse("interface-scale: 201\n").is_err());
+    }
+
+    #[test]
+    fn native_window_frame_defaults_false_and_round_trips() {
+        let defaults = Settings::parse("{}").unwrap();
+        assert!(!defaults.native_window_frame);
+        let settings = Settings::parse("native-window-frame: true\n").unwrap();
+        assert!(settings.native_window_frame);
+        let serialized = serde_yaml_ng::to_string(&settings).unwrap();
+        assert!(serialized.contains("native-window-frame: true"));
+        assert_eq!(Settings::parse(&serialized).unwrap(), settings);
     }
 
     #[test]

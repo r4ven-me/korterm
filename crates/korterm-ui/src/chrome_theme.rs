@@ -83,6 +83,8 @@ struct State {
     /// The terminal theme the installed modules were last coloured from.
     applied_terminal: Theme,
     mode: InterfaceColors,
+    /// Whether new windows and dialogs use the desktop's native window frame instead of CSD.
+    native_frame: bool,
     /// What the modules are coloured from now.
     effective: Theme,
     modules: Vec<Registered>,
@@ -94,6 +96,7 @@ thread_local! {
         terminal: Theme::kornord_dark(),
         applied_terminal: Theme::kornord_dark(),
         mode: InterfaceColors::Terminal,
+        native_frame: false,
         effective: Theme::kornord_dark(),
         modules: Vec::new(),
         watching: false,
@@ -494,6 +497,16 @@ fn contrast_color(base: Rgb, surfaces: &[Rgb], ratio: f32) -> Rgb {
         .into_iter()
         .max_by(|&a, &b| weakest(a).total_cmp(&weakest(b)))
         .unwrap_or(base)
+}
+
+/// Sets whether newly created windows and dialogs use the desktop's native window frame.
+pub fn set_native_frame(enabled: bool) {
+    STATE.with(|state| state.borrow_mut().native_frame = enabled);
+}
+
+/// Returns whether newly created windows and dialogs should use the desktop's native window frame.
+pub fn native_frame() -> bool {
+    STATE.with(|state| state.borrow().native_frame)
 }
 
 /// The theme the interface is coloured from now. Code blocks take their colours from it.

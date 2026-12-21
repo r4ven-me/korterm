@@ -234,7 +234,7 @@ pub trait OutputTap: Send {
     fn start(&mut self, screen: Screen);
     /// Bytes read from the PTY, exactly as the program wrote them.
     fn output(&mut self, bytes: &[u8]);
-    /// The terminal was resized. Also called when the size has not changed.
+    /// The terminal was resized. Called when the PTY window size changes.
     fn resize(&mut self, size: TermSize);
 }
 
@@ -514,6 +514,8 @@ pub struct SessionOptions {
     pub working_directory: Option<std::path::PathBuf>,
     pub env: HashMap<String, String>,
     pub size: Option<TermSize>,
+    /// Initial cell size in pixels for TIOCGWINSZ before the first resize.
+    pub cell_size: Option<(u16, u16)>,
     /// Lines kept above the screen. `None` uses alacritty's default.
     pub scrollback_lines: Option<usize>,
     /// Characters that end a word for double-click selection. `None` keeps alacritty's default.
@@ -545,6 +547,8 @@ pub struct Session {
     write_markers: WriteMarkers,
     /// Process id of the shell, read before the PTY moves into the event loop.
     child_pid: u32,
+    /// Last PTY window size applied at spawn or via `resize`, to suppress redundant TIOCSWINSZ.
+    last_window_size: Mutex<WindowSize>,
     identity: u64,
     capture: capture::SharedCapture,
 }
@@ -652,6 +656,17 @@ impl Session {
 
     pub fn spawn(options: SessionOptions) -> io::Result<Self> {
         let size = options.size.unwrap_or(TermSize::new(80, 24));
+        let cell = options.cell_size.unwrap_or((1, 1));
+        let window_size = WindowSize {
+            num_lines: size.lines.clamp(1, usize::from(u16::MAX)) as u16,
+            num_cols: size.columns.clamp(1, usize::from(u16::MAX)) as u16,
+            cell_width: cell.0.max(1),
+            cell_height: cell.1.max(1),
+        };
+        let clamped_size = TermSize::new(
+            usize::from(window_size.num_cols),
+            usize::from(window_size.num_lines),
+        );
         let events = Arc::new(Mutex::new(EventQueue::default()));
         let pty_tx = Arc::new(OnceLock::new());
         let write_markers = Arc::new(Mutex::new(VecDeque::new()));
@@ -678,7 +693,7 @@ impl Session {
                 .unwrap_or_else(|| TermConfig::default().semantic_escape_chars),
             ..TermConfig::default()
         };
-        let term = Term::new(term_config, &size, listener.clone());
+        let term = Term::new(term_config, &clamped_size, listener.clone());
         let term = Arc::new(FairMutex::new(term));
 
         let pty_options = PtyOptions {
@@ -690,12 +705,6 @@ impl Session {
             env: options.env,
             #[cfg(target_os = "windows")]
             escape_args: false,
-        };
-        let window_size = WindowSize {
-            num_lines: size.lines as u16,
-            num_cols: size.columns as u16,
-            cell_width: 1,
-            cell_height: 1,
         };
         let pty = tty::new(&pty_options, window_size, 0)?;
         let child_pid = pty.child().id();
@@ -731,6 +740,7 @@ impl Session {
             input_generation,
             write_markers,
             child_pid,
+            last_window_size: Mutex::new(window_size),
             identity: capture::next_identity(),
             capture,
         })
@@ -951,13 +961,29 @@ impl Session {
         let Some(tx) = &self.loop_tx else {
             return;
         };
-        self.term.lock().resize(size);
-        let _ = tx.send(Msg::Resize(WindowSize {
-            num_lines: size.lines as u16,
-            num_cols: size.columns as u16,
-            cell_width: cell.0,
-            cell_height: cell.1,
-        }));
+        let next = WindowSize {
+            num_lines: size.lines.clamp(1, usize::from(u16::MAX)) as u16,
+            num_cols: size.columns.clamp(1, usize::from(u16::MAX)) as u16,
+            cell_width: cell.0.max(1),
+            cell_height: cell.1.max(1),
+        };
+        let mut last = self
+            .last_window_size
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.num_lines == next.num_lines
+            && last.num_cols == next.num_cols
+            && last.cell_width == next.cell_width
+            && last.cell_height == next.cell_height
+        {
+            return;
+        }
+        *last = next;
+        self.term.lock().resize(TermSize::new(
+            usize::from(next.num_cols),
+            usize::from(next.num_lines),
+        ));
+        let _ = tx.send(Msg::Resize(next));
     }
 
     /// Starts a selection at a viewport cell. `ty` picks character, word or line granularity.
@@ -1941,6 +1967,33 @@ mod tests {
             .unwrap()
             .sizes
             .contains(&TermSize::new(100, 30))));
+    }
+
+    #[test]
+    fn spawn_honors_initial_size_and_cell_size_and_deduplicates_resize() {
+        let mut options = sh("sleep 5");
+        options.size = Some(TermSize::new(112, 34));
+        options.cell_size = Some((9, 18));
+        let session = Session::spawn(options).expect("spawn");
+        session.with_term(|term| {
+            assert_eq!(term.columns(), 112);
+            assert_eq!(term.screen_lines(), 34);
+        });
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        session.set_output_tap(Some(Box::new(TestTap(Arc::clone(&seen)))));
+        session.resize(TermSize::new(112, 34), (9, 18));
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            seen.lock().unwrap().sizes.is_empty(),
+            "identical size and cell must not emit a redundant resize"
+        );
+        session.resize(TermSize::new(112, 34), (10, 18));
+        assert!(eventually(|| seen
+            .lock()
+            .unwrap()
+            .sizes
+            .contains(&TermSize::new(112, 34))));
+        session.kill();
     }
 
     /// Waits until `check` holds, for up to two seconds.

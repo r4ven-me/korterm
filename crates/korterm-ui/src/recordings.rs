@@ -84,18 +84,31 @@ pub fn open(ui: &Rc<Ui>) {
         .vexpand(true)
         .build();
 
-    let header = gtk4::HeaderBar::new();
-    header.set_show_title_buttons(true);
+    let native_frame = crate::chrome_theme::native_frame();
     let refresh = crate::tabler_icons::named_button("korterm-tabler-refresh-symbolic");
+    refresh.set_size_request(28, 28);
     let refresh_tip = text("Refresh", "Обновить");
     crate::chrome::set_tooltip(&refresh, refresh_tip);
     refresh.update_property(&[gtk4::accessible::Property::Label(refresh_tip)]);
-    header.pack_start(&refresh);
-    window.set_titlebar(Some(&header));
+    if !native_frame {
+        let header = gtk4::HeaderBar::new();
+        header.set_show_title_buttons(true);
+        header.pack_start(&refresh);
+        window.set_titlebar(Some(&header));
+    }
     crate::modal::style_window(&window, true);
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     column.add_css_class("recordings-window");
+    if native_frame {
+        let toolbar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        toolbar.set_margin_top(8);
+        toolbar.set_margin_start(12);
+        toolbar.set_margin_end(12);
+        refresh.set_halign(gtk4::Align::Start);
+        toolbar.append(&refresh);
+        column.append(&toolbar);
+    }
     let explanation = gtk4::Label::new(Some(text(
         "Timed read-only playback. Space: pause/resume; R: restart (with terminal focused). One recording password in the system keyring is shared by encrypted recording and playback; replacing it may require manual entry for older archives.",
         "Воспроизведение по времени только для чтения. Пробел: пауза/продолжение; R: перезапуск (когда терминал в фокусе). Один пароль в системном хранилище ключей используется и для шифрования новых записей, и для воспроизведения; после его замены для старых архивов может потребоваться ручной ввод.",
