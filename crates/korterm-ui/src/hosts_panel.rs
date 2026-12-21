@@ -868,6 +868,10 @@ impl HostsPanel {
         }
     }
 
+    pub(crate) fn flush_geometry(&self) {
+        save_pending_width(&self.inner);
+    }
+
     pub fn hide(&self) {
         if self.widget.is_mapped() {
             self.inner
@@ -974,17 +978,21 @@ fn schedule_width_save(inner: &Rc<Inner>) {
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        let (Some(width), Some(paths)) = (inner.width_save_pending.take(), paths(&inner)) else {
-            return;
-        };
-        let saved = store::update_meta(&paths, |meta| {
-            meta.panel_width = Some(width);
-            Ok(())
-        });
-        if let Err(err) = saved {
-            eprintln!("korterm: cannot save the panel width: {err}");
-        }
+        save_pending_width(&inner);
     });
+}
+
+fn save_pending_width(inner: &Rc<Inner>) {
+    let (Some(width), Some(paths)) = (inner.width_save_pending.take(), paths(inner)) else {
+        return;
+    };
+    let saved = store::update_meta(&paths, |meta| {
+        meta.panel_width = Some(width);
+        Ok(())
+    });
+    if let Err(err) = saved {
+        eprintln!("korterm: cannot save the panel width: {err}");
+    }
 }
 
 fn paths(inner: &Rc<Inner>) -> Option<Paths> {
@@ -3047,6 +3055,10 @@ mod tests {
         panel.toggle();
         wait_until(&|| panel.widget.is_mapped() && panel.widget.width() > 0);
         assert_eq!(paned.position(), 420);
+        paned.set_position(450);
+        schedule_width_save(&panel.inner);
+        panel.flush_geometry();
+        assert_eq!(Meta::load(&paths.meta).unwrap().meta.panel_width, Some(450));
         window.destroy();
     }
 

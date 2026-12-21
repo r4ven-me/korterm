@@ -729,6 +729,7 @@ struct Inner {
     width_restore_pending: Cell<bool>,
     /// Keep the last width in this window even if reloading profiles replaces the saved value.
     panel_width_in_window: Cell<Option<i32>>,
+    width_save_pending: Cell<Option<i32>>,
     /// A locally resized composer keeps its height across profile refreshes in this window.
     resized_input_height: Cell<Option<i32>>,
     /// Assistant tool calls and tool results of the request in flight. Never stored in history.
@@ -1191,6 +1192,7 @@ impl AiPanel {
             profiles_saving: RefCell::new(None),
             width_restore_pending: Cell::new(false),
             panel_width_in_window: Cell::new(None),
+            width_save_pending: Cell::new(None),
             resized_input_height: Cell::new(None),
             agent_messages: RefCell::new(Vec::new()),
             agent_provider: RefCell::new(None),
@@ -1587,6 +1589,13 @@ impl AiPanel {
             config_dir.as_ref().map(|dir| profiles::default_path(dir));
         *self.inner.history_path.borrow_mut() =
             config_dir.map(|dir| dir.join("ai-history.json.zst"));
+        if let Some(width) = self
+            .inner
+            .width_path()
+            .and_then(|path| load_panel_width(&path))
+        {
+            self.inner.remember_width(width);
+        }
         self.inner.reload_profiles();
         self.inner.reload_history();
         self.inner.watch_content_limits();
@@ -1619,6 +1628,13 @@ impl AiPanel {
             });
         }
         self.inner.sync_context_label();
+    }
+
+    pub(crate) fn flush_geometry(&self) {
+        if let Some(source) = self.inner.profiles_saving.borrow_mut().take() {
+            source.remove();
+            self.inner.save_geometry();
+        }
     }
 
     pub fn hide(&self) {
@@ -1744,6 +1760,19 @@ impl AiPanel {
         // The caret goes to the end, ready for the user's own words.
         buffer.place_cursor(&buffer.end_iter());
     }
+}
+
+fn load_panel_width(path: &std::path::Path) -> Option<i32> {
+    use std::io::Read;
+    let mut value = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(32)
+        .read_to_string(&mut value)
+        .ok()?;
+    let width: i32 = value.trim().parse().ok()?;
+    let range = korterm_ai::profiles::PANEL_WIDTH_RANGE;
+    Some(width.clamp(*range.start(), *range.end()))
 }
 
 /// A button handler that does nothing once the panel is gone.
@@ -2256,6 +2285,7 @@ impl Inner {
         if let Some(source) = self.profiles_saving.borrow_mut().take() {
             source.remove();
         }
+        self.save_panel_width();
         // Profile selection does not change chat identity, transcript, attachments or draft.
         self.profiles.borrow_mut().active = id;
         self.set_status(&format!("{} {name}", text("Profile:", "Профиль:")));
@@ -2382,6 +2412,7 @@ impl Inner {
     /// Remembers `width` in `ai.yaml`, debounced: a drag saves once, at its end.
     fn schedule_width_save(&self, width: i32) {
         self.remember_width(width);
+        self.width_save_pending.set(Some(width));
         self.schedule_profiles_save();
     }
 
@@ -2410,16 +2441,36 @@ impl Inner {
             // The source has fired and no longer exists in GLib. Forget its id before the next
             // resize tries to cancel the debounce; removing an already-finished SourceId panics.
             inner.profiles_saving.borrow_mut().take();
-            let Some(path) = inner.profiles_path.borrow().clone() else {
-                return;
-            };
-            // Only geometry is debounced. Other windows may have changed profiles/settings.
-            let result = inner.profiles.borrow().save_geometry(&path);
-            if let Err(err) = result {
-                eprintln!("korterm: cannot save the AI profiles: {err}");
-            }
+            inner.save_geometry();
         });
         *self.profiles_saving.borrow_mut() = Some(source);
+    }
+
+    fn width_path(&self) -> Option<std::path::PathBuf> {
+        self.profiles_path
+            .borrow()
+            .as_ref()
+            .map(|path| path.with_file_name("assistant-panel-width"))
+    }
+
+    fn save_panel_width(&self) {
+        if let (Some(width), Some(path)) = (self.width_save_pending.take(), self.width_path()) {
+            if let Err(err) = korterm_core::files::write_private(&path, &format!("{width}\n")) {
+                eprintln!("korterm: cannot save the assistant panel width: {err}");
+            }
+        }
+    }
+
+    fn save_geometry(&self) {
+        self.save_panel_width();
+        if let Some(path) = self.profiles_path.borrow().as_ref() {
+            // Do not create a profiles file as a side effect of saving geometry.
+            match self.profiles.borrow().save_geometry(path) {
+                Ok(()) => (),
+                Err(profiles::Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => (),
+                Err(err) => eprintln!("korterm: cannot save the AI profiles: {err}"),
+            }
+        }
     }
 
     /// Waits for the first allocation, even if the window initially stays in the tray.
@@ -7334,6 +7385,25 @@ mod tests {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run only on the test VM"]
+    fn gtk_assistant_width_flush_works_without_ai_profiles() {
+        gtk4::init().expect("GTK display");
+        let panel = AiPanel::new();
+        let dir = tempfile::tempdir().unwrap();
+        let profiles_path = dir.path().join("ai.yaml");
+        *panel.inner.profiles_path.borrow_mut() = Some(profiles_path.clone());
+        let width_path = panel.inner.width_path().unwrap();
+        panel.flush_geometry();
+        assert!(!width_path.exists());
+        panel.inner.schedule_width_save(537);
+        assert!(!width_path.exists());
+        panel.flush_geometry();
+        assert_eq!(load_panel_width(&width_path), Some(537));
+        assert!(!profiles_path.exists());
+        assert!(panel.inner.profiles_saving.borrow().is_none());
     }
 
     #[test]

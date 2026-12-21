@@ -1167,6 +1167,7 @@ pub fn run(
 
     let exit = app.run();
     for ui in windows.borrow().iter() {
+        ui.flush_panel_geometry();
         record::stop_all(&mut ui.terminal.borrow_mut());
     }
     windows.borrow_mut().clear();
@@ -2709,8 +2710,14 @@ impl Ui {
         }
     }
 
+    fn flush_panel_geometry(&self) {
+        self.ai.flush_geometry();
+        self.hosts.flush_geometry();
+    }
+
     fn handle_window_close(&self) -> glib::Propagation {
         if self.quitting.get() {
+            self.flush_panel_geometry();
             return glib::Propagation::Proceed;
         }
         if self.tray_available() {
@@ -2737,6 +2744,7 @@ impl Ui {
             );
             return glib::Propagation::Stop;
         }
+        self.flush_panel_geometry();
         session_restore::save_windows_without(self);
         glib::Propagation::Proceed
     }
