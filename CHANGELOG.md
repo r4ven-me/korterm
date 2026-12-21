@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add an optional per-profile colored tray badge and show the profile name in the tray tooltip and menu.
+
+- Restore the KorTerm icon in the desktop window list for windows launched with `--profile` on Wayland.
+
 - Anchor the quick-command list to the bar or the bottom-left of the terminal column when the bar is hidden. By default, F2 now opens the command list and F3 toggles SSH hosts; custom shortcuts still take precedence.
 - Restore resized assistant and SSH panel widths after restarting KorTerm, including when quitting immediately after resizing.
 

@@ -37,6 +37,7 @@ mod tab_title;
 mod tabler_icons;
 mod themes;
 mod tray;
+mod wayland;
 mod window_shape;
 mod x11;
 
@@ -1041,12 +1042,13 @@ pub fn run(
 
     if settings.tray_icon {
         let style = settings.tray_icon_style;
+        let badge = settings.tray_badge_color;
         let tray_manager = Rc::downgrade(&tray_manager);
         app.connect_startup(move |_| {
             let Some(tray_manager) = tray_manager.upgrade() else {
                 return;
             };
-            if let Err(err) = tray_manager.configure(true, style) {
+            if let Err(err) = tray_manager.configure(true, style, badge) {
                 eprintln!("korterm: system tray is unavailable: {err}");
             }
         });
@@ -1486,6 +1488,11 @@ fn open_window(
         .default_width(960)
         .default_height(600)
         .build();
+    if app.application_id().is_some_and(|id| id != APP_ID) {
+        // GTK maps the Wayland toplevel with the profile's GApplication ID. Use the installed
+        // desktop entry's ID for the compositor without changing D-Bus command routing.
+        window.connect_map(wayland::set_desktop_app_id);
+    }
     let confirm_root = confirm_overlay::wrap_window_content(&window, &outer);
     window.set_child(Some(&window_shape::content(&confirm_root)));
     window.set_titlebar(Some(&chrome.header));
@@ -4078,7 +4085,11 @@ impl Ui {
 
         // Change the actual tray runtime only after all other fallible preparation succeeded.
         self.tray_manager
-            .configure(settings.tray_icon, settings.tray_icon_style)
+            .configure(
+                settings.tray_icon,
+                settings.tray_icon_style,
+                settings.tray_badge_color,
+            )
             .map_err(|err| {
                 format!(
                     "{}: {err}",

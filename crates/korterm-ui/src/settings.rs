@@ -136,6 +136,32 @@ pub enum TrayIconStyle {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrayBadgeColor {
+    None,
+    Blue,
+    Green,
+    Yellow,
+    Orange,
+    Red,
+    Purple,
+}
+
+impl TrayBadgeColor {
+    pub(crate) fn rgb(self) -> Option<[u8; 3]> {
+        match self {
+            Self::None => None,
+            Self::Blue => Some([136, 192, 208]),
+            Self::Green => Some([163, 190, 140]),
+            Self::Yellow => Some([235, 203, 139]),
+            Self::Orange => Some([208, 135, 112]),
+            Self::Red => Some([191, 97, 106]),
+            Self::Purple => Some([180, 142, 173]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowGrid {
     pub columns: u16,
@@ -219,6 +245,8 @@ pub struct Settings {
     pub tray_icon: bool,
     #[serde(rename = "tray-icon-style")]
     pub tray_icon_style: TrayIconStyle,
+    #[serde(rename = "tray-badge-color")]
+    pub tray_badge_color: TrayBadgeColor,
     /// Whether KorTerm starts with the desktop session.
     #[serde(rename = "autostart")]
     pub autostart: bool,
@@ -529,6 +557,7 @@ impl Default for Settings {
             legacy_profiles: Vec::new(),
             tray_icon: false,
             tray_icon_style: TrayIconStyle::Color,
+            tray_badge_color: TrayBadgeColor::None,
             autostart: false,
             autostart_hidden: false,
             confirm_close: true,
@@ -1792,6 +1821,31 @@ profiles:
         let settings = Settings::parse("hide-single-tab-bar: false\n").unwrap();
         let saved = serde_yaml_ng::to_string(&settings).unwrap();
         assert!(!Settings::parse(&saved).unwrap().hide_single_tab_bar);
+    }
+
+    #[test]
+    fn tray_badge_defaults_to_none_and_round_trips() {
+        assert_eq!(
+            Settings::parse("tray-icon: true\n")
+                .unwrap()
+                .tray_badge_color,
+            TrayBadgeColor::None
+        );
+        for (name, color) in [
+            ("none", TrayBadgeColor::None),
+            ("blue", TrayBadgeColor::Blue),
+            ("green", TrayBadgeColor::Green),
+            ("yellow", TrayBadgeColor::Yellow),
+            ("orange", TrayBadgeColor::Orange),
+            ("red", TrayBadgeColor::Red),
+            ("purple", TrayBadgeColor::Purple),
+        ] {
+            let settings = Settings::parse(&format!("tray-badge-color: {name}\n")).unwrap();
+            assert_eq!(settings.tray_badge_color, color);
+            let saved = serde_yaml_ng::to_string(&settings).unwrap();
+            assert_eq!(Settings::parse(&saved).unwrap().tray_badge_color, color);
+        }
+        assert!(Settings::parse("tray-badge-color: invalid\n").is_err());
     }
 
     #[test]

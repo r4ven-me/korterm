@@ -11,7 +11,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 
 use crate::i18n::text;
-use crate::settings::TrayIconStyle;
+use crate::settings::{TrayBadgeColor, TrayIconStyle};
 
 const COLOR_ICON_NAME: &str = "me.r4ven.KorTerm-tray";
 
@@ -68,9 +68,117 @@ fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
     })
 }
 
+fn tray_pixmaps(style: TrayIconStyle, badge: TrayBadgeColor) -> Result<Vec<ksni::Icon>, String> {
+    let mut icons = if style == TrayIconStyle::Color && badge != TrayBadgeColor::None {
+        let sources: [(i32, &'static [u8]); 6] = [
+            (16, include_bytes!("../../../data/icons/tray-16x16.png")),
+            (22, include_bytes!("../../../data/icons/tray-22x22.png")),
+            (24, include_bytes!("../../../data/icons/tray-24x24.png")),
+            (32, include_bytes!("../../../data/icons/tray-32x32.png")),
+            (48, include_bytes!("../../../data/icons/tray-48x48.png")),
+            (64, include_bytes!("../../../data/icons/tray-64x64.png")),
+        ];
+        sources
+            .into_iter()
+            .map(|(size, bytes)| icon_at_size(bytes, size))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        monochrome_pixmaps(style)?
+    };
+    if let Some(rgb) = badge.rgb() {
+        for icon in &mut icons {
+            paint_badge(icon, rgb);
+        }
+    }
+    Ok(icons)
+}
+
+fn paint_badge(icon: &mut ksni::Icon, rgb: [u8; 3]) {
+    let size = icon.width.min(icon.height) as f64;
+    let radius = size * 0.22;
+    let center_x = icon.width as f64 - radius - size * 0.025;
+    let center_y = icon.height as f64 - radius - size * 0.025;
+    let border = (size * 0.055).max(1.0);
+    for y in 0..icon.height {
+        for x in 0..icon.width {
+            let distance =
+                ((x as f64 + 0.5 - center_x).powi(2) + (y as f64 + 0.5 - center_y).powi(2)).sqrt();
+            let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+            if coverage == 0.0 {
+                continue;
+            }
+            // A dark outline separates the badge from both the icon and a light panel.
+            let fill = (radius - border + 0.5 - distance).clamp(0.0, 1.0);
+            let offset = ((y * icon.width + x) * 4) as usize;
+            let pixel = &mut icon.data[offset..offset + 4];
+            let old_alpha = pixel[0] as f64 / 255.0;
+            let alpha = coverage + old_alpha * (1.0 - coverage);
+            for channel in 0..3 {
+                let color = 32.0 * (1.0 - fill) + rgb[channel] as f64 * fill;
+                pixel[channel + 1] = ((color * coverage
+                    + pixel[channel + 1] as f64 * old_alpha * (1.0 - coverage))
+                    / alpha)
+                    .round() as u8;
+            }
+            pixel[0] = (alpha * 255.0).round() as u8;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badges_preserve_size_and_change_only_the_bottom_right() {
+        for style in [
+            TrayIconStyle::Color,
+            TrayIconStyle::Light,
+            TrayIconStyle::Dark,
+        ] {
+            let icons = tray_pixmaps(style, TrayBadgeColor::Blue).unwrap();
+            assert_eq!(icons.len(), 6);
+            for icon in icons {
+                assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+                assert!(icon
+                    .data
+                    .chunks_exact(4)
+                    .any(|pixel| pixel == [255, 136, 192, 208]));
+            }
+        }
+        let mut icon = ksni::Icon {
+            width: 16,
+            height: 16,
+            data: vec![0; 16 * 16 * 4],
+        };
+        paint_badge(&mut icon, [136, 192, 208]);
+        assert!(icon.data[..8 * 16 * 4].iter().all(|byte| *byte == 0));
+        assert!(tray_pixmaps(TrayIconStyle::Color, TrayBadgeColor::None)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn profile_name_is_present_in_menu_and_tooltip() {
+        use ksni::Tray;
+        let (commands, _) = std::sync::mpsc::sync_channel(1);
+        let mut tray = TrayItem {
+            id: "test".into(),
+            pixmaps: vec![],
+            commands,
+            online: Arc::new(AtomicBool::new(false)),
+            title: Arc::new(Mutex::new(format_tray_title("Work"))),
+            offline_at_spawn: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(tray.tool_tip().title, "KorTerm — Work");
+        let ksni::MenuItem::Standard(header) = tray.menu().remove(0) else {
+            panic!("missing profile header")
+        };
+        assert_eq!(header.label, "KorTerm — Work");
+        assert!(!header.enabled);
+        tray.title = Arc::new(Mutex::new(format_tray_title("Default")));
+        assert_eq!(tray.tool_tip().title, "KorTerm — Default");
+    }
 
     #[test]
     fn monochrome_icons_are_argb_sized_and_complete() {
@@ -136,6 +244,15 @@ impl ksni::Tray for TrayItem {
         }
     }
 
+    fn tool_tip(&self) -> ksni::ToolTip {
+        ksni::ToolTip {
+            title: self.title(),
+            icon_name: self.icon_name(),
+            icon_pixmap: self.icon_pixmap(),
+            ..Default::default()
+        }
+    }
+
     fn icon_pixmap(&self) -> Vec<ksni::Icon> {
         self.pixmaps.clone()
     }
@@ -146,6 +263,13 @@ impl ksni::Tray for TrayItem {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         vec![
+            StandardItem {
+                label: self.title().replace('_', "__"),
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+            ksni::MenuItem::Separator,
             item(text("Show", "Показать"), "window-new", Command::Show).into(),
             item(text("Hide", "Скрыть"), "window-minimize", Command::Hide).into(),
             ksni::MenuItem::Separator,
@@ -186,6 +310,7 @@ fn item(label: &str, icon_name: &str, command: Command) -> StandardItem<TrayItem
 struct Runtime {
     handle: Handle<TrayItem>,
     style: TrayIconStyle,
+    badge: TrayBadgeColor,
     online: Arc<AtomicBool>,
 }
 
@@ -219,6 +344,7 @@ impl Runtime {
         Ok(Self {
             handle,
             style,
+            badge: TrayBadgeColor::None,
             online,
         })
     }
@@ -252,7 +378,7 @@ fn format_tray_id(app_id: &str) -> String {
 }
 
 fn format_tray_title(profile_name: &str) -> String {
-    if profile_name.is_empty() || profile_name == crate::profiles::DEFAULT_PROFILE {
+    if profile_name.is_empty() {
         "KorTerm".to_string()
     } else {
         format!("KorTerm — {profile_name}")
@@ -280,21 +406,27 @@ impl Manager {
         }
     }
 
-    pub(crate) fn configure(&self, enabled: bool, style: TrayIconStyle) -> Result<(), String> {
+    pub(crate) fn configure(
+        &self,
+        enabled: bool,
+        style: TrayIconStyle,
+        badge: TrayBadgeColor,
+    ) -> Result<(), String> {
         if enabled {
             if let Some(runtime) = self.runtime.borrow_mut().as_mut() {
-                if runtime.style != style {
-                    let pixmaps = monochrome_pixmaps(style)?;
+                if runtime.style != style || runtime.badge != badge {
+                    let pixmaps = tray_pixmaps(style, badge)?;
                     runtime
                         .handle
                         .update(|item| item.pixmaps = pixmaps)
                         .ok_or_else(|| "system tray service stopped".to_string())?;
                     runtime.style = style;
+                    runtime.badge = badge;
                 }
                 return Ok(());
             }
-            let pixmaps = monochrome_pixmaps(style)?;
-            let runtime = Runtime::start(
+            let pixmaps = tray_pixmaps(style, badge)?;
+            let mut runtime = Runtime::start(
                 self.id.clone(),
                 self.commands.clone(),
                 Arc::clone(&self.online),
@@ -303,6 +435,7 @@ impl Manager {
                 pixmaps,
             )
             .map_err(|err| err.to_string())?;
+            runtime.badge = badge;
             self.runtime.replace(Some(runtime));
         } else {
             self.runtime.borrow_mut().take();

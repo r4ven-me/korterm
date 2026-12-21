@@ -10,7 +10,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use korterm_render::{Palette, Theme};
 
 use crate::i18n::text;
-use crate::settings::{LanguagePreference, Settings, TrayIconStyle, WindowGrid};
+use crate::settings::{LanguagePreference, Settings, TrayBadgeColor, TrayIconStyle, WindowGrid};
 use crate::Ui;
 
 /// Applies a change to the working settings.
@@ -500,6 +500,46 @@ fn system_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Grid {
         line,
         text("Tray icon style", "Стиль значка в трее"),
         &tray_style,
+    );
+    line += 1;
+
+    let badge_colors = [
+        TrayBadgeColor::None,
+        TrayBadgeColor::Blue,
+        TrayBadgeColor::Green,
+        TrayBadgeColor::Yellow,
+        TrayBadgeColor::Orange,
+        TrayBadgeColor::Red,
+        TrayBadgeColor::Purple,
+    ];
+    let tray_badge = choice(
+        &[
+            text("None", "Нет"),
+            text("Blue", "Голубая"),
+            text("Green", "Зелёная"),
+            text("Yellow", "Жёлтая"),
+            text("Orange", "Оранжевая"),
+            text("Red", "Красная"),
+            text("Purple", "Фиолетовая"),
+        ],
+        badge_colors
+            .iter()
+            .position(|color| *color == settings.tray_badge_color)
+            .unwrap_or(0) as u32,
+        {
+            let edit = Rc::clone(edit);
+            move |index| {
+                if let Some(&color) = badge_colors.get(index as usize) {
+                    edit(&move |s| s.tray_badge_color = color);
+                }
+            }
+        },
+    );
+    row(
+        &grid,
+        line,
+        text("Profile badge in tray", "Метка профиля в трее"),
+        &tray_badge,
     );
     line += 1;
 
