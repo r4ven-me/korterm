@@ -140,10 +140,7 @@ mod tests {
             assert_eq!(icons.len(), 6);
             for icon in icons {
                 assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
-                assert!(icon
-                    .data
-                    .chunks_exact(4)
-                    .any(|pixel| pixel == [255, 136, 192, 208]));
+                assert!(icon.data.as_chunks::<4>().0.contains(&[255, 136, 192, 208]));
             }
         }
         let mut icon = ksni::Icon {
