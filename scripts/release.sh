@@ -760,8 +760,14 @@ cmd_publish_pkgs() {
         return 0
     fi
 
+    [[ -n "$forgejo_token" ]] || log_error "FORGEJO_TOKEN must be set in the environment to publish package repositories"
+
     log_info "Publishing packages to pkgs.r4ven.me via ${PKGS_DIR} (${PKGS_REPO} ${TAG})"
-    make -C "$PKGS_DIR" release "SRC=${RELEASE_DIR}" "REPO=${PKGS_REPO}" "TAG=${TAG}"
+    # Override legacy .local.mk token commands without putting credentials in argv.
+    # The public Forgejo token stays private to this process and is never forwarded.
+    KORTERM_PKGS_FORGEJO_TOKEN="$forgejo_token" \
+        make -C "$PKGS_DIR" release "SRC=${RELEASE_DIR}" "REPO=${PKGS_REPO}" "TAG=${TAG}" \
+        'FORGEJO_TOKEN_CMD=printenv KORTERM_PKGS_FORGEJO_TOKEN'
 }
 
 main() {
