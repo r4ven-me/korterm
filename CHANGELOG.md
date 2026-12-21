@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the assistant and SSH side panels at their last width when reopening them. Retain the assistant composer height across profile refreshes, and save SSH panel width changes even if the panel is hidden immediately.
+
 ## 0.9.14
 
 - Keep the assistant panel at its current width when adding a terminal selection to an open chat.

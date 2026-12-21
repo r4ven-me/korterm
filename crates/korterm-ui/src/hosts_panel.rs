@@ -484,7 +484,8 @@ struct Inner {
     width_applied: Cell<bool>,
     /// Set while the code, not the user, moves the handle.
     width_applying: Cell<bool>,
-    width_save_pending: Cell<bool>,
+    width_save_pending: Cell<Option<u32>>,
+    width_before_hide: Cell<Option<i32>>,
 }
 
 #[derive(Clone)]
@@ -743,7 +744,8 @@ impl HostsPanel {
             paned: RefCell::new(None),
             width_applied: Cell::new(false),
             width_applying: Cell::new(false),
-            width_save_pending: Cell::new(false),
+            width_save_pending: Cell::new(None),
+            width_before_hide: Cell::new(None),
         });
 
         install_autoscroll(&inner);
@@ -867,13 +869,24 @@ impl HostsPanel {
     }
 
     pub fn hide(&self) {
+        if self.widget.is_mapped() {
+            self.inner
+                .width_before_hide
+                .set(paned(&self.inner).map(|p| p.position()).filter(|&w| w > 0));
+        }
         self.widget.set_visible(false);
     }
 
     pub fn toggle(&self) {
-        let show = !self.widget.is_visible();
-        self.widget.set_visible(show);
-        if show {
+        if self.widget.get_visible() {
+            self.hide();
+        } else {
+            if let (Some(paned), Some(width)) =
+                (paned(&self.inner), self.inner.width_before_hide.get())
+            {
+                paned.set_position(width);
+            }
+            self.widget.set_visible(true);
             self.inner.search.grab_focus();
             // Asked here, not at start-up: the window is on screen by now.
             if let Some(paths) = paths(&self.inner) {
@@ -946,7 +959,14 @@ fn apply_width(inner: &Rc<Inner>, width: Option<u32>) {
 
 /// Saves the panel's width once the user has stopped dragging.
 fn schedule_width_save(inner: &Rc<Inner>) {
-    if inner.width_save_pending.replace(true) {
+    if !inner.widget.is_mapped() {
+        return;
+    }
+    let Some(paned) = paned(inner).filter(|p| p.position() > 0) else {
+        return;
+    };
+    let width = paned.position().clamp(MIN_WIDTH, PANEL_WIDTH_MAX as i32) as u32;
+    if inner.width_save_pending.replace(Some(width)).is_some() {
         return;
     }
     let weak = Rc::downgrade(inner);
@@ -954,15 +974,9 @@ fn schedule_width_save(inner: &Rc<Inner>) {
         let Some(inner) = weak.upgrade() else {
             return;
         };
-        inner.width_save_pending.set(false);
-        // A hidden panel has no width worth keeping.
-        let (Some(paned), Some(paths)) = (paned(&inner), paths(&inner)) else {
+        let (Some(width), Some(paths)) = (inner.width_save_pending.take(), paths(&inner)) else {
             return;
         };
-        if !inner.widget.is_visible() {
-            return;
-        }
-        let width = paned.position().clamp(MIN_WIDTH, PANEL_WIDTH_MAX as i32) as u32;
         let saved = store::update_meta(&paths, |meta| {
             meta.panel_width = Some(width);
             Ok(())
@@ -2992,6 +3006,49 @@ fn set_all_collapsed(inner: &Rc<Inner>, collapsed: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a GTK display; run only on the test VM"]
+    fn gtk_hosts_width_survives_hide_before_save() {
+        gtk4::init().expect("GTK display");
+        let panel = HostsPanel::new();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path(), dir.path());
+        let paned = gtk4::Paned::new(gtk4::Orientation::Horizontal);
+        paned.set_start_child(Some(&panel.widget));
+        paned.set_end_child(Some(&gtk4::Label::new(Some("Terminal"))));
+        paned.set_resize_start_child(false);
+        paned.set_resize_end_child(true);
+        *panel.inner.paned.borrow_mut() = Some(paned.downgrade());
+        panel.inner.state.borrow_mut().paths = Some(paths.clone());
+        let window = gtk4::Window::builder()
+            .default_width(1100)
+            .default_height(640)
+            .child(&paned)
+            .build();
+        let wait_until = |ready: &dyn Fn() -> bool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !ready() {
+                assert!(std::time::Instant::now() < deadline, "GTK layout timed out");
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        panel.toggle();
+        window.present();
+        wait_until(&|| panel.widget.is_mapped() && panel.widget.width() > 0);
+        paned.set_position(420);
+        schedule_width_save(&panel.inner);
+        panel.hide();
+        wait_until(&|| panel.inner.width_save_pending.get().is_none());
+        assert_eq!(Meta::load(&paths.meta).unwrap().meta.panel_width, Some(420));
+
+        paned.set_position(300);
+        panel.toggle();
+        wait_until(&|| panel.widget.is_mapped() && panel.widget.width() > 0);
+        assert_eq!(paned.position(), 420);
+        window.destroy();
+    }
 
     #[test]
     #[ignore = "requires GTK; run alone under xvfb-run"]
