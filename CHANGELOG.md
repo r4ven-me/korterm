@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.16
+
 ## 0.9.15
 
 - Add an optional per-profile colored tray badge and show the profile name in the tray tooltip and menu.
