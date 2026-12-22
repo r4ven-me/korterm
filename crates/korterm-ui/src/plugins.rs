@@ -32,6 +32,8 @@ pub struct Plugin {
     pub set: fn(&mut Settings, bool),
     /// The plugin's own settings, if it has any; its gear is dimmed when it has none.
     pub configure: Option<Configure>,
+    /// Whether the plugin content manages its own scrolling (e.g. per-tab `ScrolledWindow`s).
+    pub own_scroll: bool,
 }
 
 pub const PLUGINS: &[Plugin] = &[
@@ -46,6 +48,7 @@ pub const PLUGINS: &[Plugin] = &[
         enabled: |s| s.ssh_manager,
         set: |s, on| s.ssh_manager = on,
         configure: Some(configure_ssh),
+        own_scroll: false,
     },
     Plugin {
         title: "Quick commands",
@@ -57,6 +60,7 @@ pub const PLUGINS: &[Plugin] = &[
         enabled: |s| s.quick_commands,
         set: |s, on| s.quick_commands = on,
         configure: Some(configure_quick),
+        own_scroll: false,
     },
     Plugin {
         title: "Session recording",
@@ -68,6 +72,7 @@ pub const PLUGINS: &[Plugin] = &[
         enabled: |s| s.session_recording,
         set: |s, on| s.session_recording = on,
         configure: Some(configure_record),
+        own_scroll: false,
     },
     Plugin {
         title: "AI assistant",
@@ -82,6 +87,7 @@ pub const PLUGINS: &[Plugin] = &[
         enabled: |s| s.ai_assistant,
         set: |s, on| s.ai_assistant = on,
         configure: Some(crate::ai_settings::configure),
+        own_scroll: true,
     },
 ];
 
@@ -132,6 +138,7 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
                 let state = Rc::clone(state);
                 let edit = Rc::clone(edit);
                 let title = plugin_title;
+                let own_scroll = plugin.own_scroll;
                 gear.connect_clicked(move |button| {
                     let Some(parent) = button.root().and_downcast::<gtk4::Window>() else {
                         return;
@@ -140,7 +147,13 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
                         return;
                     }
                     let scale = state.borrow().interface_scale;
-                    plugin_dialog_for_scale(&parent, title, &configure(&state, &edit), scale);
+                    plugin_dialog_for_scale(
+                        &parent,
+                        title,
+                        &configure(&state, &edit),
+                        scale,
+                        own_scroll,
+                    );
                 });
                 gear.upcast()
             }
@@ -253,7 +266,20 @@ pub(crate) fn scaled_dialog_size(
 /// A non-modal window with a plugin's settings; Escape and Close shut it.
 #[cfg(test)]
 fn plugin_dialog(parent: &gtk4::Window, title: &str, content: &gtk4::Widget) -> gtk4::Window {
-    plugin_dialog_for_scale(parent, title, content, 100)
+    fn has_notebook(widget: &gtk4::Widget) -> bool {
+        if widget.is::<gtk4::Notebook>() {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(current) = child {
+            if has_notebook(&current) {
+                return true;
+            }
+            child = current.next_sibling();
+        }
+        false
+    }
+    plugin_dialog_for_scale(parent, title, content, 100, has_notebook(content))
 }
 
 fn plugin_dialog_for_scale(
@@ -261,6 +287,7 @@ fn plugin_dialog_for_scale(
     title: &str,
     content: &gtk4::Widget,
     scale_percent: u32,
+    own_scroll: bool,
 ) -> gtk4::Window {
     if let Some(existing) = find_plugin_dialog(parent, title) {
         existing.present();
@@ -294,14 +321,20 @@ fn plugin_dialog_for_scale(
     window.connect_destroy(remove_plugin_dialog);
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    let scroll = gtk4::ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Automatic)
-        .vscrollbar_policy(gtk4::PolicyType::Automatic)
-        .hexpand(true)
-        .vexpand(true)
-        .child(content)
-        .build();
-    column.append(&scroll);
+    if own_scroll {
+        content.set_hexpand(true);
+        content.set_vexpand(true);
+        column.append(content);
+    } else {
+        let scroll = gtk4::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk4::PolicyType::Automatic)
+            .vscrollbar_policy(gtk4::PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(content)
+            .build();
+        column.append(&scroll);
+    }
     let close = gtk4::Button::with_label(text("Close", "Закрыть"));
     close.add_css_class("close-action");
     close.set_halign(gtk4::Align::End);
@@ -1809,17 +1842,26 @@ mod tests {
         }
         let tabs = find_notebook(&content).expect("AI settings Notebook");
         tabs.set_current_page(Some(4));
+        let scroll = tabs
+            .nth_page(Some(4))
+            .unwrap()
+            .downcast::<gtk4::ScrolledWindow>()
+            .expect("agent page must own a ScrolledWindow");
+        let viewport = scroll
+            .child()
+            .unwrap()
+            .downcast::<gtk4::Viewport>()
+            .unwrap();
         assert!(
-            tabs.nth_page(Some(4)).unwrap().is::<gtk4::Box>(),
-            "agent page must share the plugin dialog's scroll instead of nesting another scroller"
+            viewport.child().unwrap().is::<gtk4::Box>(),
+            "agent page must not nest another vertical scroller inside its tab ScrolledWindow"
         );
         pump(400);
         let column = window.child().unwrap().downcast::<gtk4::Box>().unwrap();
-        let scroll = column
-            .first_child()
-            .unwrap()
-            .downcast::<gtk4::ScrolledWindow>()
-            .unwrap();
+        assert!(
+            !column.first_child().unwrap().is::<gtk4::ScrolledWindow>(),
+            "AI settings dialog must not wrap its Notebook in an outer ScrolledWindow"
+        );
         scroll.vadjustment().set_value(0.0);
         pump(100);
         println!("AGENT_WHEEL_FIXTURE_READY");
@@ -1879,11 +1921,10 @@ mod tests {
             window.height()
         );
         let column = window.child().unwrap().downcast::<gtk4::Box>().unwrap();
-        let scroll = column
-            .first_child()
-            .unwrap()
-            .downcast::<gtk4::ScrolledWindow>()
-            .unwrap();
+        assert!(
+            !column.first_child().unwrap().is::<gtk4::ScrolledWindow>(),
+            "AI settings dialog must use per-tab scrolling"
+        );
         let close = column.last_child().unwrap();
         assert!(close.is_mapped());
         assert!(
@@ -1905,9 +1946,15 @@ mod tests {
         }
         let tabs = find_notebook(&content).expect("AI settings Notebook");
         assert_eq!(tabs.n_pages(), 5);
+        let mut uppers = Vec::new();
         for page in 0..5 {
             tabs.set_current_page(Some(page));
             pump();
+            let scroll = tabs
+                .nth_page(Some(page))
+                .unwrap()
+                .downcast::<gtk4::ScrolledWindow>()
+                .unwrap();
             let horizontal = scroll.hadjustment();
             assert!(
                 horizontal.upper() <= horizontal.page_size() + 1.0,
@@ -1915,17 +1962,36 @@ mod tests {
                 horizontal.upper(),
                 horizontal.page_size()
             );
+            uppers.push(scroll.vadjustment().upper());
+        }
+        for short_page in [0usize, 1, 3] {
+            assert!(
+                uppers[short_page] < uppers[4],
+                "short AI page {short_page} ({}) should not inherit Agent scroll height ({})",
+                uppers[short_page],
+                uppers[4]
+            );
         }
         tabs.set_current_page(Some(2));
         pump();
-        let prompts = tabs.nth_page(Some(2)).unwrap();
+        let scroll = tabs
+            .nth_page(Some(2))
+            .unwrap()
+            .downcast::<gtk4::ScrolledWindow>()
+            .unwrap();
+        let viewport = scroll
+            .child()
+            .unwrap()
+            .downcast::<gtk4::Viewport>()
+            .unwrap();
+        let prompts = viewport.child().unwrap();
         let cards = prompts.last_child().unwrap();
         let mut card = cards.first_child();
         let mut editors = 0;
         while let Some(widget) = card {
             if widget.has_css_class("ai-prompt-card") {
                 editors += 1;
-                let bounds = widget.compute_bounds(&content).unwrap();
+                let bounds = widget.compute_bounds(&prompts).unwrap();
                 scroll.vadjustment().set_value(bounds.y() as f64);
                 pump();
                 let visible = widget.compute_bounds(&scroll).unwrap();
@@ -1958,7 +2024,7 @@ mod tests {
         let state = Rc::new(RefCell::new(Settings::default()));
         let edit: Edit = Rc::new(|_| {});
         let content = configure_quick(&state, &edit);
-        let window = plugin_dialog_for_scale(&parent, "Quick commands", &content, 150);
+        let window = plugin_dialog_for_scale(&parent, "Quick commands", &content, 150, false);
         let pump = |ms: u64| {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
             while std::time::Instant::now() < until {

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Unify all built-in dark and light color themes around Kornord Dark contrast roles: keep light themes genuinely light (including Solarized Light's prompt plate), improve prompt/zsh readability across all eight built-in schemes, and enable minimum contrast on all light themes.
+- Preserve dark-to-light polarity in extended 256-color palette adaptation on light themes so light text on colored prompt badges stays readable.
+- Flush GL commands and schedule redraws after theme changes so the terminal canvas updates immediately without moving the pointer over it.
+- Give each tab in the AI assistant settings dialog its own scrollable viewport so shorter tabs no longer scroll into empty space, and style `MenuButton` controls in owned-color modals so desktop GTK colors do not leak into light themes.
+- Improve SSH panel hover feedback in Solarized and light themes using theme-recolored alpha highlights and stronger borders/rings, and fix invisible text on quick-commands dropdown buttons when a dark desktop GTK theme is active over a light KorTerm scheme.
+- Fix a Wayland crash (`GtkIMContextWayland`) when switching color schemes or rebuilding Preferences and AI assistant settings pages by refreshing only the theme colors block on theme changes and clearing focus / disabling sensitivity while removing child widgets.
+
 ## 0.9.18
 
 - Clean up public build targets in Makefile and update documentation.

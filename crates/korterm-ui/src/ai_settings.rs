@@ -160,6 +160,8 @@ pub fn configure(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
     let save = profile_save_callback(&profiles, path);
 
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.set_hexpand(true);
+    column.set_vexpand(true);
     column.append(&crate::plugins::startup_panel_bar(
         state.borrow().ai_assistant_panel_visible,
         edit,
@@ -204,6 +206,8 @@ fn profile_editor(
     save: Rc<dyn Fn()>,
 ) -> gtk4::Widget {
     let container = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    container.set_hexpand(true);
+    container.set_vexpand(true);
     let selected = Rc::new(Cell::new(
         profiles
             .borrow()
@@ -213,6 +217,8 @@ fn profile_editor(
             .unwrap_or(0),
     ));
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    body.set_hexpand(true);
+    body.set_vexpand(true);
     container.append(&body);
     let rebuild_slot: RebuildSlot = Rc::new(RefCell::new(None));
     let rebuild: Rc<dyn Fn()> = {
@@ -236,6 +242,8 @@ fn profile_editor(
             if restore_focus {
                 root.as_ref().unwrap().set_focus(None::<&gtk4::Widget>);
             }
+            let was_sensitive = body.is_sensitive();
+            body.set_sensitive(false);
             while let Some(child) = body.first_child() {
                 body.remove(&child);
             }
@@ -245,6 +253,7 @@ fn profile_editor(
             };
             let next = form(&profiles, &selected, &save, &state, &edit, &again);
             body.append(&next);
+            body.set_sensitive(was_sensitive);
             if restore_focus {
                 next.child_focus(gtk4::DirectionType::TabForward);
             }
@@ -1154,33 +1163,48 @@ fn form(
 
     let notebook = gtk4::Notebook::new();
     notebook.set_scrollable(true);
+    notebook.set_hexpand(true);
+    notebook.set_vexpand(true);
     notebook.append_page(
-        &column,
+        &scrolled_tab(&column),
         Some(&gtk4::Label::new(Some(text("Connection", "Подключение")))),
     );
     notebook.append_page(
-        &privacy,
+        &scrolled_tab(&privacy),
         Some(&gtk4::Label::new(Some(text(
             "Privacy & shortcut",
             "Приватность и клавиши",
         )))),
     );
     notebook.append_page(
-        &prompt_library(),
+        &scrolled_tab(&prompt_library()),
         Some(&gtk4::Label::new(Some(text(
             "Selection prompts",
             "Промпты выделения",
         )))),
     );
     notebook.append_page(
-        &assistant_preferences(profiles, save),
+        &scrolled_tab(&assistant_preferences(profiles, save)),
         Some(&gtk4::Label::new(Some(text("Assistant", "Ассистент")))),
     );
     notebook.append_page(
-        &agent_preferences(profiles, save),
+        &scrolled_tab(&agent_preferences(profiles, save)),
         Some(&gtk4::Label::new(Some(text("Agent", "Агент")))),
     );
     notebook.upcast()
+}
+
+fn scrolled_tab(child: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
+    let widget = child.as_ref();
+    widget.set_margin_bottom(12);
+    let scroller = gtk4::ScrolledWindow::new();
+    scroller.set_child(Some(widget));
+    scroller.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
+    scroller.set_propagate_natural_height(false);
+    scroller.set_min_content_height(240);
+    scroller.set_hexpand(true);
+    scroller.set_vexpand(true);
+    scroller
 }
 
 /// A multi-line list editor: one item per line, saved when the field loses focus.
@@ -1725,8 +1749,8 @@ fn agent_preferences(profiles: &Rc<RefCell<Profiles>>, save: &Rc<dyn Fn()>) -> g
         &duration,
     );
     column.append(&limits);
-    // The plugin dialog owns scrolling. A second vertical scroller traps wheel
-    // input before the outer viewport reaches the final controls.
+    // Each tab owns one ScrolledWindow in `form()`. Avoid nesting a second vertical
+    // scroller here so wheel input reaches the final controls cleanly.
     column.upcast()
 }
 
@@ -1875,6 +1899,15 @@ fn prompt_library() -> gtk4::Widget {
             let Some(body) = body.upgrade() else {
                 return;
             };
+            let root = body.root();
+            let restore_focus = root
+                .as_ref()
+                .is_some_and(|root| root.focus().is_some_and(|focus| focus.is_ancestor(&body)));
+            if restore_focus {
+                root.as_ref().unwrap().set_focus(None::<&gtk4::Widget>);
+            }
+            let was_sensitive = body.is_sensitive();
+            body.set_sensitive(false);
             while let Some(child) = body.first_child() {
                 body.remove(&child);
             }
@@ -2037,6 +2070,10 @@ fn prompt_library() -> gtk4::Widget {
                 invoke_rebuild(&rebuild_slot);
             });
             body.append(&add);
+            body.set_sensitive(was_sensitive);
+            if restore_focus {
+                body.child_focus(gtk4::DirectionType::TabForward);
+            }
         })
     };
     *rebuild_slot.borrow_mut() = Some(Rc::clone(&rebuild));
@@ -2338,6 +2375,20 @@ mod tests {
         assert!(filters.iter().all(|w| !w.is_sensitive()));
     }
 
+    fn tab_content(tabs: &gtk4::Notebook, page: u32) -> gtk4::Widget {
+        let scroll = tabs
+            .nth_page(Some(page))
+            .unwrap()
+            .downcast::<gtk4::ScrolledWindow>()
+            .unwrap();
+        let viewport = scroll
+            .child()
+            .unwrap()
+            .downcast::<gtk4::Viewport>()
+            .unwrap();
+        viewport.child().unwrap()
+    }
+
     #[test]
     #[ignore = "requires a GTK display"]
     fn gtk_settings_tabs_keep_distinct_rows_and_bounded_editors() {
@@ -2370,7 +2421,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
             }
             if page == 1 {
-                let privacy = tabs.nth_page(Some(page)).unwrap();
+                let privacy = tab_content(&tabs, page);
                 let grid = privacy
                     .first_child()
                     .unwrap()
@@ -2471,9 +2522,13 @@ mod tests {
                 .unwrap()
                 .downcast::<gtk4::Notebook>()
                 .unwrap();
-            let grid = tabs
+            let page_scroll = tabs
                 .nth_page(Some(0))
                 .unwrap()
+                .downcast::<gtk4::ScrolledWindow>()
+                .unwrap();
+            let connection = tab_content(&tabs, 0);
+            let grid = connection
                 .first_child()
                 .unwrap()
                 .downcast::<gtk4::Grid>()
@@ -2484,6 +2539,7 @@ mod tests {
                 .downcast::<gtk4::DropDown>()
                 .unwrap();
             assert!(picker.grab_focus());
+            page_scroll.vadjustment().set_value(0.0);
             scroll.vadjustment().set_value(0.0);
             pump();
             picker.set_selected(index);
@@ -2491,8 +2547,9 @@ mod tests {
             let focus = GtkWindowExt::focus(&window).expect("focus restored");
             assert!(focus.is_ancestor(&editor));
             assert!(
-                scroll.vadjustment().value() < 1.0,
-                "profile switch scrolled to {}",
+                page_scroll.vadjustment().value() < 1.0 && scroll.vadjustment().value() < 1.0,
+                "profile switch scrolled to page={} outer={}",
+                page_scroll.vadjustment().value(),
                 scroll.vadjustment().value()
             );
         }
@@ -2526,7 +2583,7 @@ mod tests {
         let weak_body = body.downgrade();
         let context = glib::MainContext::default();
         let tracked = |tabs: &gtk4::Notebook| {
-            let prompts = tabs.nth_page(Some(2)).unwrap();
+            let prompts = tab_content(tabs, 2);
             let cards = prompts.last_child().unwrap();
             let card = cards.first_child().expect("default prompt card");
             let title = card.first_child().unwrap();
@@ -2537,7 +2594,7 @@ mod tests {
                 .unwrap();
             let editor = scroll.child().unwrap();
             let tools = card.last_child().unwrap();
-            let connection = tabs.nth_page(Some(0)).unwrap();
+            let connection = tab_content(tabs, 0);
             let grid = connection
                 .first_child()
                 .unwrap()
@@ -2568,7 +2625,7 @@ mod tests {
                     .downcast::<gtk4::Notebook>()
                     .unwrap();
                 let old = tracked(&tabs);
-                let connection = tabs.nth_page(Some(0)).unwrap();
+                let connection = tab_content(&tabs, 0);
                 let grid = connection
                     .first_child()
                     .unwrap()
@@ -2675,7 +2732,7 @@ mod tests {
             );
             let widget = form(&profiles, &selected, &save, &state, &edit, &rebuild);
             let tabs = widget.downcast::<gtk4::Notebook>().unwrap();
-            let connection = tabs.nth_page(Some(0)).unwrap();
+            let connection = tab_content(&tabs, 0);
             let grid = connection
                 .first_child()
                 .unwrap()

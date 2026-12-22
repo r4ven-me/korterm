@@ -526,6 +526,39 @@ window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > 
 window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected,
 window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row:selected:hover { background-color: #4c566a; }
 window.korterm-modal-window.korterm-own-colors dropdown popover listview.view > row label { color: inherit; }
+window.korterm-modal-window.korterm-own-colors menubutton > button:not(.flat):not(.suggested-action):not(.destructive-action) {
+    background-image: none;
+    background-color: #3b4252;
+    border: 1px solid #5b6780;
+    border-radius: 8px;
+    box-shadow: none;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors menubutton > button:not(.flat):not(.suggested-action):not(.destructive-action):hover,
+window.korterm-modal-window.korterm-own-colors menubutton > button:not(.flat):not(.suggested-action):not(.destructive-action):active,
+window.korterm-modal-window.korterm-own-colors menubutton > button:not(.flat):not(.suggested-action):not(.destructive-action):checked {
+    background-image: none;
+    background-color: #4c566a;
+    border-color: #81a1c1;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors menubutton > button label,
+window.korterm-modal-window.korterm-own-colors menubutton > button image,
+window.korterm-modal-window.korterm-own-colors menubutton > button arrow {
+    color: inherit;
+}
+window.korterm-modal-window.korterm-own-colors menubutton popover > contents,
+window.korterm-modal-window.korterm-own-colors menubutton popover > arrow {
+    background-image: none;
+    background-color: #3b4252;
+    border: 1px solid #4c566a;
+    border-radius: 10px;
+    color: #fdfdfd;
+}
+window.korterm-modal-window.korterm-own-colors menubutton popover label,
+window.korterm-modal-window.korterm-own-colors menubutton popover label:backdrop {
+    color: inherit;
+}
 window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar,
 window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar trough { background: transparent; border: none; }
 window.korterm-modal-window.korterm-own-colors scrolledwindow scrollbar slider { background-image: none; background-color: #4c566a; border: none; }

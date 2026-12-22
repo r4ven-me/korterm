@@ -368,6 +368,15 @@ impl GlRenderer {
         }
     }
 
+    /// Submits queued GL draw commands so GSK's shared context sees the updated FBO texture
+    /// immediately on the current frame.
+    pub fn flush(&self) {
+        // SAFETY: called at the end of a frame while the owning GLArea context is current.
+        unsafe {
+            self.gl.flush();
+        }
+    }
+
     /// Number of vertices submitted by the last `draw`. Useful for debugging.
     pub fn last_vertex_count(&self) -> i32 {
         self.vertex_count

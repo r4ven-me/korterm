@@ -58,7 +58,9 @@ const STYLE: &str = r#"
     box-shadow: none;
 }
 .quick-bar .quick-list-button image,
-.quick-bar .quick-command image {
+.quick-bar .quick-command image,
+.quick-bar .quick-list-button label,
+.quick-bar .quick-command label {
     color: inherit;
 }
 /* A command of a group's popover: one chip style, with the same surface, outline and radius as
@@ -110,18 +112,30 @@ const STYLE: &str = r#"
 .quick-drop-into {
     box-shadow: inset 0 0 0 2px #88c0d0;
 }
-/* A MenuButton has an inner toggle button; keep only the outer quick-command surface. */
-.quick-bar .quick-group > button {
+/* A MenuButton has an inner toggle button; keep only the outer quick-command surface and
+   prevent dark desktop GTK themes from bleeding text or button fills into light schemes. */
+.quick-bar .quick-group > button,
+.quick-bar .quick-group > button:hover,
+.quick-bar .quick-group > button:active,
+.quick-bar .quick-group > button:checked,
+.quick-bar .quick-group > button:backdrop {
     min-height: 28px;
     padding-top: 0;
     padding-bottom: 0;
     background: transparent;
+    background-image: none;
     border: none;
     box-shadow: none;
     border-radius: inherit;
+    color: inherit;
+}
+.quick-bar .quick-group > button label,
+.quick-bar .quick-group > button image,
+.quick-bar .quick-group > button arrow {
+    color: inherit;
 }
 .quick-bar .quick-command.quick-group {
-    color: #eceff4;
+    color: #fdfdfd;
     font-weight: 600;
 }
 /* Override the normal group surface only while its center accepts a command. */
@@ -245,10 +259,15 @@ popover.quick-all-popover button:hover {
 .quick-bar .quick-error { color: #fbfcdf; }
 .quick-bar .quick-list-button,
 .quick-bar .quick-command { background-color: #434c5e; color: #fdfdfd; }
+.quick-bar .quick-list-button:backdrop,
+.quick-bar .quick-command:backdrop,
+.quick-bar .quick-command.quick-group:backdrop { color: #fdfdfd; }
 .quick-bar .quick-list-button:hover,
-.quick-bar .quick-command:hover { background-color: #4c566a; }
+.quick-bar .quick-command:hover,
+.quick-bar .quick-command.quick-group:hover { background-color: #4c566a; color: #fdfdfd; }
 .quick-bar .quick-list-button:checked,
-.quick-bar .quick-command:checked { background-color: #556076; color: #fbfdff; }
+.quick-bar .quick-command:checked,
+.quick-bar .quick-command.quick-group:checked { background-color: #556076; color: #fbfdff; }
 .quick-bar .quick-command.quick-group.quick-drop-into { background-color: #526b7a; color: #fbfce1; }
 "#;
 
@@ -3664,6 +3683,19 @@ mod tests {
         assert!(STYLE.contains(
             ".quick-bar popover:not(.quick-preview-popup):not(.header-action-preview) > arrow {"
         ));
+    }
+
+    #[test]
+    fn quick_group_buttons_inherit_theme_contrast_and_block_desktop_bleed() {
+        assert!(STYLE.contains(".quick-bar .quick-group > button:backdrop"));
+        assert!(STYLE.contains(".quick-bar .quick-group > button arrow"));
+        let start = STYLE
+            .find(".quick-bar .quick-command.quick-group {")
+            .unwrap();
+        let end = start + STYLE[start..].find('}').unwrap();
+        let group_rule = &STYLE[start..end];
+        assert!(group_rule.contains("color: #fdfdfd;"));
+        assert!(!group_rule.contains("#eceff4"));
     }
 
     #[test]

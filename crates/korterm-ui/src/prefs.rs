@@ -288,6 +288,16 @@ pub fn open(ui: &Ui) {
                 )
             };
             *state.borrow_mut() = current;
+            if let Some(root) = notebook.root() {
+                if root
+                    .focus()
+                    .is_some_and(|focus| focus.is_ancestor(&notebook))
+                {
+                    root.set_focus(None::<&gtk4::Widget>);
+                }
+            }
+            let was_sensitive = notebook.is_sensitive();
+            notebook.set_sensitive(false);
             while notebook.n_pages() > 0 {
                 notebook.remove_page(Some(0));
             }
@@ -332,6 +342,7 @@ pub fn open(ui: &Ui) {
             if let Some(page) = current_page {
                 notebook.set_current_page(Some(page));
             }
+            notebook.set_sensitive(was_sensitive);
         }
     });
     rebuild();
@@ -697,24 +708,81 @@ fn color_scheme_page(
     let container = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     let grid = grid();
 
+    let colours_slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    let fill_colours: Rc<dyn Fn(&str)> = {
+        let ui = ui.clone();
+        let edit = Rc::clone(edit);
+        let colors_expanded = Rc::clone(colors_expanded);
+        let footer_status = footer_status.downgrade();
+        let failed = Rc::clone(failed);
+        let rebuild = Rc::clone(rebuild);
+        let colours_slot = colours_slot.downgrade();
+        Rc::new(move |theme_name: &str| {
+            let Some(colours_slot) = colours_slot.upgrade() else {
+                return;
+            };
+            let Some(footer_status) = footer_status.upgrade() else {
+                return;
+            };
+            if let Some(root) = colours_slot.root() {
+                if root
+                    .focus()
+                    .is_some_and(|focus| focus.is_ancestor(&colours_slot))
+                {
+                    root.set_focus(None::<&gtk4::Widget>);
+                }
+            }
+            let was_sensitive = colours_slot.is_sensitive();
+            colours_slot.set_sensitive(false);
+            while let Some(child) = colours_slot.first_child() {
+                colours_slot.remove(&child);
+            }
+            let block = colours_block(
+                &ui,
+                &edit,
+                theme_name,
+                &colors_expanded,
+                &footer_status,
+                &failed,
+                &rebuild,
+            );
+            block.set_margin_start(12);
+            block.set_margin_end(12);
+            colours_slot.append(&block);
+            colours_slot.set_sensitive(was_sensitive);
+        })
+    };
+
     let theme_refs: Vec<&str> = theme_names.iter().map(String::as_str).collect();
     let theme_index =
         korterm_render::theme_name_index(theme_names.iter().map(String::as_str), &settings.theme)
             .unwrap_or(0) as u32;
-    let theme_dropdown = choice(&theme_refs, theme_index, {
+    let theme_dropdown = gtk4::DropDown::from_strings(&theme_refs);
+    theme_dropdown.set_selected(theme_index);
+    theme_dropdown.connect_selected_notify({
         let edit = Rc::clone(edit);
         let state = Rc::clone(state);
         let names = theme_names.to_vec();
-        let rebuild = Rc::clone(rebuild);
-        move |index| {
-            let Some(chosen) = names.get(index as usize).cloned() else {
+        let fill_colours = Rc::clone(&fill_colours);
+        move |dropdown| {
+            let Some(chosen) = names.get(dropdown.selected() as usize).cloned() else {
                 return;
             };
             if chosen == state.borrow().theme {
                 return;
             }
-            edit(&move |s: &mut Settings| s.theme = chosen.clone());
-            schedule_rebuild(&rebuild);
+            let selected_name = chosen.clone();
+            edit(&move |s: &mut Settings| s.theme = selected_name.clone());
+            let active_theme = state.borrow().theme.clone();
+            if active_theme != chosen {
+                if let Some(previous) = korterm_render::theme_name_index(
+                    names.iter().map(String::as_str),
+                    &active_theme,
+                ) {
+                    dropdown.set_selected(previous as u32);
+                }
+            }
+            fill_colours(&active_theme);
         }
     });
     theme_dropdown.set_hexpand(true);
@@ -747,18 +815,8 @@ fn color_scheme_page(
     );
 
     container.append(&grid);
-    let block = colours_block(
-        ui,
-        edit,
-        &settings.theme,
-        colors_expanded,
-        footer_status,
-        failed,
-        rebuild,
-    );
-    block.set_margin_start(12);
-    block.set_margin_end(12);
-    container.append(&block);
+    fill_colours(&settings.theme);
+    container.append(&colours_slot);
     container
 }
 

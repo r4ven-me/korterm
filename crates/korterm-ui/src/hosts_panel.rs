@@ -99,7 +99,7 @@ paned.terminal-column > separator.wide:hover {
     color: #d8dee9;
 }
 .hosts-panel .hosts-top button.flat:hover {
-    background-color: rgba(236, 239, 244, 0.12);
+    background-color: alpha(#eceff4, 0.16);
 }
 /* The menu button's own button, not the flat class on the wrapper. */
 .hosts-panel .hosts-top menubutton > button {
@@ -108,7 +108,7 @@ paned.terminal-column > separator.wide:hover {
     box-shadow: none;
 }
 .hosts-panel .hosts-top menubutton > button:hover {
-    background-color: rgba(236, 239, 244, 0.12);
+    background-color: alpha(#eceff4, 0.16);
 }
 /* Context menus use an explicit Nord surface: popovers opened from the coloured panel must not
    inherit the dark label colour of a light group header. `contents` is not always a direct child
@@ -129,7 +129,7 @@ paned.terminal-column > separator.wide:hover {
     opacity: 1;
 }
 .korterm-context-menu button.flat:hover {
-    background-color: rgba(236, 239, 244, 0.12);
+    background-color: alpha(#eceff4, 0.16);
 }
 .korterm-context-menu button.flat:focus-visible {
     outline: 2px solid #88c0d0;
@@ -194,7 +194,8 @@ paned.terminal-column > separator.wide:hover {
     margin-left: 18px;
 }
 .hosts-panel .host-card:hover {
-    background-color: #434c5e;
+    background-color: #4c566a;
+    border-color: #88c0d0;
 }
 .hosts-panel .host-card.selected {
     border-color: #88c0d0;
@@ -209,7 +210,7 @@ paned.terminal-column > separator.wide:hover {
 }
 .hosts-panel .host-name {
     font-weight: 600;
-    color: #eceff4;
+    color: #fdfdfd;
 }
 .hosts-panel .host-key {
     color: #ebcb8b;
@@ -217,9 +218,13 @@ paned.terminal-column > separator.wide:hover {
 }
 .hosts-panel .host-addr {
     font-size: 0.85em;
-    color: #d8dee9;
-    opacity: 0.75;
+    color: #fbfce0;
+    opacity: 1;
     margin-top: 1px;
+}
+.hosts-panel .host-card.grouped:hover .host-addr,
+.hosts-panel .host-card.grouped.selected .host-addr {
+    color: #fdfdfd;
 }
 .hosts-panel .hosts-hint {
     color: #d8dee9;
@@ -235,7 +240,7 @@ paned.terminal-column > separator.wide:hover {
 .hosts-panel { background-color: #3b4252; }
 .hosts-panel .group-head.plain { background-color: transparent; opacity: 1; }
 .hosts-panel .host-card:not(.grouped) { background-color: #434c5e; color: #fdfdfd; }
-.hosts-panel .host-card:not(.grouped):hover { background-color: #4c566a; }
+.hosts-panel .host-card:not(.grouped):hover { background-color: #556076; border-color: #88c0d0; color: #fdfdfd; }
 .hosts-panel .host-card:not(.grouped).selected { background-color: #556076; color: #fbfdff; }
 .hosts-panel .hosts-hint { color: #fbfce0; opacity: 1; }
 .hosts-panel .hosts-error { color: #fbfcdf; }
@@ -300,9 +305,10 @@ fn colors_css(meta: &Meta) -> String {
         let [hr, hg, hb] = header_background([r, g, b]);
         css.push_str(&format!(
             ".hosts-panel .host-card.grp-{i} {{ background-image: linear-gradient(rgba({r}, {g}, {b}, 0.22), rgba({r}, {g}, {b}, 0.22)); border-color: rgba({r}, {g}, {b}, 0.70); }}\n\
-             .hosts-panel .host-card.grp-{i}:hover {{ background-image: linear-gradient(rgba({r}, {g}, {b}, 0.34), rgba({r}, {g}, {b}, 0.34)); }}\n\
-             .hosts-panel .host-card.grp-{i}.selected {{ background-image: linear-gradient(rgba({r}, {g}, {b}, 0.48), rgba({r}, {g}, {b}, 0.48)); border-color: rgb({r}, {g}, {b}); }}\n\
+             .hosts-panel .host-card.grp-{i}:hover {{ background-image: linear-gradient(rgba({r}, {g}, {b}, 0.36), rgba({r}, {g}, {b}, 0.36)); border-color: rgb({r}, {g}, {b}); box-shadow: inset 0 0 0 1px rgba({r}, {g}, {b}, 0.55); }}\n\
+             .hosts-panel .host-card.grp-{i}.selected {{ background-image: linear-gradient(rgba({r}, {g}, {b}, 0.48), rgba({r}, {g}, {b}, 0.48)); border-color: rgb({r}, {g}, {b}); box-shadow: inset 0 0 0 1px rgb({r}, {g}, {b}); }}\n\
              .hosts-panel .group-head.grp-{i} {{ background-color: rgb({hr}, {hg}, {hb}); }}\n\
+             .hosts-panel .group-head.grp-{i}:hover {{ box-shadow: inset 0 0 0 2px rgba(46, 52, 64, 0.38); }}\n\
              .hosts-panel .group-head.grp-{i} > .group-title,\n\
              .hosts-panel .group-head.grp-{i} > .group-count,\n\
              .hosts-panel .group-head.grp-{i} > .group-chevron,\n\
@@ -3672,6 +3678,11 @@ mod tests {
         assert!(!css.contains(".group-head.grp-1 { background-color: rgb(0, 0, 0); }"));
         assert_eq!(css.matches("color: #2e3440; }").count(), 2);
         assert!(css.contains("linear-gradient(rgba(0, 0, 0, 0.22), rgba(0, 0, 0, 0.22))"));
+        assert!(css.contains(".host-card.grp-0:hover {"));
+        assert!(css.contains("box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.55);"));
+        assert!(css.contains(
+            ".group-head.grp-0:hover { box-shadow: inset 0 0 0 2px rgba(46, 52, 64, 0.38); }"
+        ));
     }
 
     #[test]
@@ -3712,6 +3723,7 @@ mod tests {
     #[test]
     fn panel_keeps_builtin_nord_surfaces_without_the_own_colors_class() {
         assert!(!STYLE.contains("window.korterm-own-colors"));
+        assert!(!STYLE.contains("rgba(236, 239, 244,"));
         assert!(STYLE.contains(".hosts-panel { background-color: #3b4252; }"));
         assert!(
             STYLE.contains(".hosts-panel .host-card:not(.grouped) { background-color: #434c5e;")

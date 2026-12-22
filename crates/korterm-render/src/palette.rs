@@ -153,8 +153,34 @@ impl Palette {
 
     /// Warps the xterm cube continuously through the theme's bright ANSI corners.
     /// Intermediate shades remain distinct instead of snapping to ANSI slots.
+    /// On light themes, preserve dark-to-light polarity so xterm whites stay light
+    /// on colored prompt badges and the grayscale ramp runs from dark ink to background.
     pub fn adapt_extended_colors(&mut self) {
-        let anchors = [0, 12, 10, 14, 9, 13, 11, 15].map(|i| self.indexed[i]);
+        let light_theme = luminance(self.background) > luminance(self.foreground);
+        let dark_anchor = if light_theme {
+            if luminance(self.indexed[0]) <= luminance(self.indexed[15]) {
+                self.indexed[0]
+            } else {
+                self.indexed[15]
+            }
+        } else {
+            self.indexed[0]
+        };
+        let light_anchor = if light_theme {
+            self.background
+        } else {
+            self.indexed[15]
+        };
+        let anchors = [
+            dark_anchor,
+            self.indexed[12],
+            self.indexed[10],
+            self.indexed[14],
+            self.indexed[9],
+            self.indexed[13],
+            self.indexed[11],
+            light_anchor,
+        ];
         for color in &mut self.indexed[16..] {
             let weights = [color.r, color.g, color.b].map(|v| f32::from(v) / 255.0);
             let channel = |get: fn(Rgb) -> u8| {
@@ -353,24 +379,37 @@ mod tests {
         for theme in Theme::builtin() {
             let mut p = Palette::from_theme(&theme);
             p.adapt_extended_colors();
-            // The gray ramp runs from ANSI black to ANSI bright white, so on a light theme, whose
-            // black is the light colour, it runs from light to dark. Either way it is steady.
-            let rising = p.indexed[255].r >= p.indexed[232].r;
+            // The gray ramp always rises monotonically from dark ink to light background/white.
             for pair in p.indexed[232..].windows(2) {
-                let (from, to) = if rising {
-                    (pair[0], pair[1])
-                } else {
-                    (pair[1], pair[0])
-                };
+                let (from, to) = (pair[0], pair[1]);
                 assert!(to.r >= from.r, "{}", theme.name);
                 assert!(to.g >= from.g, "{}", theme.name);
                 assert!(to.b >= from.b, "{}", theme.name);
-                assert_ne!(pair[0], pair[1]);
+                assert_ne!(from, to);
             }
             let distinct: std::collections::HashSet<_> =
                 p.indexed[16..].iter().map(|c| (c.r, c.g, c.b)).collect();
             assert!(distinct.len() > 200, "{} collapses shades", theme.name);
             assert_ne!(p.indexed[20], p.indexed[21]);
+        }
+    }
+
+    #[test]
+    fn adapted_light_extended_whites_stay_readable_on_accent_badges() {
+        for theme in [
+            Theme::kornord_light(),
+            Theme::solarized_light(),
+            Theme::dracula_light(),
+            Theme::gruvbox_light(),
+        ] {
+            let mut p = Palette::from_theme(&theme);
+            p.adapt_extended_colors();
+            let ratio = contrast_ratio(p.indexed[254], p.indexed[4]);
+            assert!(
+                ratio >= 4.5,
+                "{}: extended 254 on ansi[4] contrast {ratio:.2}",
+                theme.name
+            );
         }
     }
 
@@ -442,16 +481,33 @@ mod tests {
     }
 
     #[test]
-    fn only_kornord_light_asks_for_contrast() {
-        assert_eq!(
-            Palette::from_theme(&Theme::kornord_light()).minimum_contrast,
-            4.0
-        );
-        assert_eq!(
-            Palette::from_theme(&Theme::kornord_dark()).minimum_contrast,
-            1.0
-        );
-        assert_eq!(Palette::from_theme(&Theme::dracula()).minimum_contrast, 1.0);
+    fn all_light_themes_ask_for_contrast() {
+        for theme in [
+            Theme::kornord_light(),
+            Theme::solarized_light(),
+            Theme::dracula_light(),
+            Theme::gruvbox_light(),
+        ] {
+            assert_eq!(
+                Palette::from_theme(&theme).minimum_contrast,
+                4.0,
+                "{}",
+                theme.name
+            );
+        }
+        for theme in [
+            Theme::kornord_dark(),
+            Theme::solarized_dark(),
+            Theme::dracula(),
+            Theme::gruvbox_dark(),
+        ] {
+            assert_eq!(
+                Palette::from_theme(&theme).minimum_contrast,
+                1.0,
+                "{}",
+                theme.name
+            );
+        }
     }
 
     #[test]
@@ -478,6 +534,27 @@ mod tests {
         let (hue_b, sat_b, _) = to_hsl(fixed);
         assert!((hue_a - hue_b).abs() < 0.1);
         assert!((sat_a - sat_b).abs() < 0.1);
+    }
+
+    #[test]
+    fn adapted_conventional_light_theme_keeps_dark_anchor() {
+        let mut theme = Theme::kornord_light();
+        theme.background = rgb(0xff, 0xff, 0xff);
+        theme.foreground = rgb(0x1f, 0x1f, 0x1f);
+        theme.ansi[0] = rgb(0x1f, 0x1f, 0x1f);
+        theme.ansi[15] = rgb(0xf4, 0xf4, 0xf4);
+        let mut palette = Palette::from_theme(&theme);
+        palette.adapt_extended_colors();
+        assert!(
+            luminance(palette.indexed[232]) < 0.2,
+            "dark end of grayscale ramp collapsed: {:?}",
+            palette.indexed[232]
+        );
+        assert!(
+            luminance(palette.indexed[255]) > 0.7,
+            "light end of grayscale ramp collapsed: {:?}",
+            palette.indexed[255]
+        );
     }
 
     #[test]

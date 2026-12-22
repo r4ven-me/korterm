@@ -113,10 +113,11 @@ impl Theme {
 
     /// Kornord Light: the light counterpart of Kornord Dark. The background and foreground are
     /// the base and text colours of the Kornord-light GTK theme; the ANSI colours are the Nord
-    /// hues, made dark enough to read on the light background. As in Gruvbox Light and Dracula
-    /// Light, ANSI black is a blue-gray a little darker than the background (so a prompt segment
-    /// drawn on "black" shows as a plate) and bright white is the darkest colour: the colours
-    /// swap roles, so text that a program draws in "white" stays readable.
+    /// hues, made dark enough to read on the light background. As in all built-in light themes,
+    /// ANSI black is a light tinted plate slightly darker than the background (so a prompt
+    /// segment drawn on "black" stays light and clearly separated) and bright white is the
+    /// darkest colour: the colours swap roles, so text that a program draws in "white" stays
+    /// readable.
     pub fn kornord_light() -> Self {
         Self {
             name: KORNORD_LIGHT_NAME.to_string(),
@@ -131,91 +132,121 @@ impl Theme {
             background: rgb(0xe5e9f0),
             cursor: rgb(0x3b4252),
             ansi: [
-                rgb(0xd8dee9),
-                rgb(0x9e4049),
-                rgb(0x2f6b3f),
-                rgb(0x7b5915),
-                rgb(0x446184),
-                rgb(0x7b5273),
-                rgb(0x2f6777),
+                rgb(0xcbd3e0),
+                rgb(0x993b44),
+                rgb(0x2a6539),
+                rgb(0x735211),
+                rgb(0x3f5b7d),
+                rgb(0x734b6b),
+                rgb(0x2a6170),
                 rgb(0x4c566a),
                 rgb(0x5b6780),
-                rgb(0xac4650),
-                rgb(0x367044),
-                rgb(0x866117),
-                rgb(0x4a6990),
-                rgb(0x86597d),
-                rgb(0x326f80),
+                rgb(0xa6414b),
+                rgb(0x316c40),
+                rgb(0x7e5a13),
+                rgb(0x466489),
+                rgb(0x7f5376),
+                rgb(0x2e6a7a),
                 rgb(0x2e3440),
             ],
         }
     }
 
-    /// Solarized Light (https://ethanschoonover.com/solarized/): the ANSI colours are those of
-    /// Solarized Dark.
+    /// Solarized Light: inspired by Solarized (https://ethanschoonover.com/solarized/), with a
+    /// light prompt plate, high-contrast foreground and ANSI accents tuned for readability on
+    /// the warm cream background.
     pub fn solarized_light() -> Self {
         Self {
             name: "Solarized Light".to_string(),
-            foreground: rgb(0x657b83),
+            accents: Accents {
+                minimum_contrast: Some(4.0),
+                ..Accents::default()
+            },
+            foreground: rgb(0x52676e),
             background: rgb(0xfdf6e3),
-            cursor: rgb(0x586e75),
-            ..Self::solarized_dark()
-        }
-    }
-
-    /// Dracula Light, the Alucard palette of https://draculatheme.com/spec.
-    pub fn dracula_light() -> Self {
-        Self {
-            name: "Dracula Light".to_string(),
-            accents: Accents::default(),
-            foreground: rgb(0x1f1f1f),
-            background: rgb(0xfffbeb),
-            cursor: rgb(0x1f1f1f),
+            cursor: rgb(0x52676e),
             ansi: [
-                rgb(0xfffbeb),
-                rgb(0xcb3a2a),
-                rgb(0x14710a),
-                rgb(0x846e15),
-                rgb(0x644ac9),
-                rgb(0xa3144d),
-                rgb(0x036a96),
-                rgb(0x1f1f1f),
-                rgb(0x6c664b),
-                rgb(0xd74c3d),
-                rgb(0x198d0c),
-                rgb(0x9e841a),
-                rgb(0x7862d0),
-                rgb(0xbf185a),
-                rgb(0x047fb4),
-                rgb(0x2c2b31),
+                rgb(0xe4dcc4),
+                rgb(0xb82926),
+                rgb(0x4f6800),
+                rgb(0x785900),
+                rgb(0x19649c),
+                rgb(0xa62563),
+                rgb(0x156b64),
+                rgb(0x4c6269),
+                rgb(0x5c7177),
+                rgb(0xc6342f),
+                rgb(0x587200),
+                rgb(0x866400),
+                rgb(0x2072b0),
+                rgb(0xb52e6e),
+                rgb(0x1b7a72),
+                rgb(0x073642),
             ],
         }
     }
 
-    /// Gruvbox Light (https://github.com/morhetz/gruvbox), medium contrast.
+    /// Dracula Light: inspired by the Alucard palette of https://draculatheme.com/spec, with a
+    /// visible light prompt plate, softer slate white/gap tone, and >= 4.5:1 ANSI contrast.
+    pub fn dracula_light() -> Self {
+        Self {
+            name: "Dracula Light".to_string(),
+            accents: Accents {
+                minimum_contrast: Some(4.0),
+                ..Accents::default()
+            },
+            foreground: rgb(0x1f1f1f),
+            background: rgb(0xfffbeb),
+            cursor: rgb(0x1f1f1f),
+            ansi: [
+                rgb(0xe8e1c8),
+                rgb(0xb83123),
+                rgb(0x146d0a),
+                rgb(0x766111),
+                rgb(0x5a41bd),
+                rgb(0x991248),
+                rgb(0x03658f),
+                rgb(0x524e63),
+                rgb(0x756f57),
+                rgb(0xc63a2a),
+                rgb(0x187c0d),
+                rgb(0x846d14),
+                rgb(0x664cc9),
+                rgb(0xa81750),
+                rgb(0x04719f),
+                rgb(0x1f1f1f),
+            ],
+        }
+    }
+
+    /// Gruvbox Light: inspired by https://github.com/morhetz/gruvbox, with a distinct warm light
+    /// prompt plate and ANSI hues darkened for clear readability on the cream background.
     pub fn gruvbox_light() -> Self {
         Self {
             name: "Gruvbox Light".to_string(),
-            accents: Accents::default(),
+            accents: Accents {
+                minimum_contrast: Some(4.0),
+                ..Accents::default()
+            },
             foreground: rgb(0x3c3836),
             background: rgb(0xfbf1c7),
             cursor: rgb(0x3c3836),
             ansi: [
-                rgb(0xfbf1c7),
-                rgb(0xcc241d),
-                rgb(0x98971a),
-                rgb(0xd79921),
-                rgb(0x458588),
-                rgb(0xb16286),
-                rgb(0x689d6a),
-                rgb(0x7c6f64),
-                rgb(0x928374),
-                rgb(0x9d0006),
-                rgb(0x79740e),
-                rgb(0xb57614),
-                rgb(0x076678),
-                rgb(0x8f3f71),
-                rgb(0x427b58),
+                rgb(0xe2d5a7),
+                rgb(0xa61d17),
+                rgb(0x5b600b),
+                rgb(0x7e4e07),
+                rgb(0x1a646c),
+                rgb(0x8c3c6d),
+                rgb(0x2a6441),
+                rgb(0x5e544c),
+                rgb(0x786c5e),
+                rgb(0xb5241d),
+                rgb(0x666c0d),
+                rgb(0x8f5909),
+                rgb(0x23737c),
+                rgb(0x9b4579),
+                rgb(0x35744e),
                 rgb(0x3c3836),
             ],
         }
@@ -225,25 +256,25 @@ impl Theme {
         Self {
             name: "Solarized Dark".to_string(),
             accents: Accents::default(),
-            foreground: rgb(0x839496),
+            foreground: rgb(0x93a1a1),
             background: rgb(0x002b36),
             cursor: rgb(0x93a1a1),
             ansi: [
-                rgb(0x073642),
-                rgb(0xdc322f),
-                rgb(0x859900),
-                rgb(0xb58900),
-                rgb(0x268bd2),
-                rgb(0xd33682),
-                rgb(0x2aa198),
+                rgb(0x0d3e4b),
+                rgb(0xe54b47),
+                rgb(0x98b016),
+                rgb(0xd8a620),
+                rgb(0x2e8dd2),
+                rgb(0xe05096),
+                rgb(0x32b0a6),
                 rgb(0xeee8d5),
-                rgb(0x002b36),
-                rgb(0xcb4b16),
                 rgb(0x586e75),
-                rgb(0x657b83),
-                rgb(0x839496),
-                rgb(0x6c71c4),
-                rgb(0x93a1a1),
+                rgb(0xf0655c),
+                rgb(0xadc42c),
+                rgb(0xe8bc3d),
+                rgb(0x4da6e6),
+                rgb(0xed70ad),
+                rgb(0x4bc7bc),
                 rgb(0xfdf6e3),
             ],
         }
@@ -257,11 +288,11 @@ impl Theme {
             background: rgb(0x282a36),
             cursor: rgb(0xf8f8f2),
             ansi: [
-                rgb(0x21222c),
+                rgb(0x3a3d4f),
                 rgb(0xff5555),
                 rgb(0x50fa7b),
                 rgb(0xf1fa8c),
-                rgb(0xbd93f9),
+                rgb(0x9b80ec),
                 rgb(0xff79c6),
                 rgb(0x8be9fd),
                 rgb(0xf8f8f2),
@@ -269,7 +300,7 @@ impl Theme {
                 rgb(0xff6e6e),
                 rgb(0x69ff94),
                 rgb(0xffffa5),
-                rgb(0xd6acff),
+                rgb(0xbd93f9),
                 rgb(0xff92df),
                 rgb(0xa4ffff),
                 rgb(0xffffff),
@@ -285,14 +316,14 @@ impl Theme {
             background: rgb(0x282828),
             cursor: rgb(0xebdbb2),
             ansi: [
-                rgb(0x282828),
-                rgb(0xcc241d),
-                rgb(0x98971a),
-                rgb(0xd79921),
-                rgb(0x458588),
-                rgb(0xb16286),
-                rgb(0x689d6a),
-                rgb(0xa89984),
+                rgb(0x3c3836),
+                rgb(0xe6453a),
+                rgb(0xb0b82e),
+                rgb(0xe8b22c),
+                rgb(0x508e91),
+                rgb(0xc97494),
+                rgb(0x7eb37e),
+                rgb(0xd5c4a1),
                 rgb(0x928374),
                 rgb(0xfb4934),
                 rgb(0xb8bb26),
@@ -572,11 +603,11 @@ mod tests {
                 "{}",
                 theme.name
             );
-            // Solarized Light publishes a foreground of about 4.1:1; the others reach 4.5:1.
             assert!(
-                contrast(theme.foreground, theme.background) >= 4.0,
-                "{}",
-                theme.name
+                contrast(theme.foreground, theme.background) >= 4.5,
+                "{}: {:.2}",
+                theme.name,
+                contrast(theme.foreground, theme.background)
             );
         }
     }
@@ -585,7 +616,7 @@ mod tests {
     fn kornord_light_colours_read_on_its_background() {
         let theme = Theme::kornord_light();
         // The six hues, "white", bright black, the bright hues and bright white. Black is the
-        // background colour on this theme.
+        // light prompt plate on this theme.
         for index in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] {
             let ratio = contrast(theme.ansi[index], theme.background);
             assert!(ratio >= 4.5, "ansi {index}: {ratio:.2}");
@@ -593,18 +624,83 @@ mod tests {
     }
 
     #[test]
-    fn official_light_themes_keep_their_published_colours() {
-        // These palettes are published as they are, and some of their colours are paler than
-        // 4.5:1 on the background (Gruvbox's green and yellow, for one). They stay as published;
-        // this only guards against an unreadable value, such as a typing mistake.
-        for theme in [
-            Theme::solarized_light(),
-            Theme::dracula_light(),
-            Theme::gruvbox_light(),
-        ] {
-            for index in [1, 2, 3, 4, 5, 6] {
+    fn all_light_themes_keep_light_prompt_plates_and_readable_ansi() {
+        for theme in light_themes() {
+            assert!(
+                luminance(theme.ansi[0]) > 0.5,
+                "{}: ansi[0] should stay light",
+                theme.name
+            );
+            let plate = contrast(theme.ansi[0], theme.background);
+            assert!(
+                (1.20..=1.35).contains(&plate),
+                "{}: ansi[0] vs bg = {plate:.2}",
+                theme.name
+            );
+            for index in 1..=15 {
                 let ratio = contrast(theme.ansi[index], theme.background);
-                assert!(ratio >= 2.0, "{} ansi {index}: {ratio:.2}", theme.name);
+                assert!(
+                    ratio >= 4.5,
+                    "{} ansi {index} vs bg: {ratio:.2}",
+                    theme.name
+                );
+            }
+            for index in 1..=6 {
+                let ratio = contrast(theme.ansi[index], theme.ansi[0]);
+                assert!(
+                    ratio >= 4.5,
+                    "{} ansi {index} vs ansi[0]: {ratio:.2}",
+                    theme.name
+                );
+            }
+            let time_ratio = contrast(theme.ansi[0], theme.ansi[7]);
+            assert!(
+                time_ratio >= 4.5,
+                "{} ansi[0] vs ansi[7]: {time_ratio:.2}",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn all_dark_themes_keep_raised_prompt_plates_and_readable_elements() {
+        let dark_themes = [
+            Theme::kornord_dark(),
+            Theme::solarized_dark(),
+            Theme::dracula(),
+            Theme::gruvbox_dark(),
+        ];
+        for theme in dark_themes {
+            assert!(
+                luminance(theme.ansi[0]) > luminance(theme.background),
+                "{}: ansi[0] should sit above background",
+                theme.name
+            );
+            let plate = contrast(theme.ansi[0], theme.background);
+            assert!(
+                (1.20..=1.40).contains(&plate),
+                "{}: ansi[0] vs bg = {plate:.2}",
+                theme.name
+            );
+            let context_ratio = contrast(theme.ansi[3], theme.ansi[0]);
+            assert!(
+                context_ratio >= 5.0,
+                "{} ansi[3] vs ansi[0]: {context_ratio:.2}",
+                theme.name
+            );
+            let time_ratio = contrast(theme.ansi[0], theme.ansi[7]);
+            assert!(
+                time_ratio >= 6.5,
+                "{} ansi[0] vs ansi[7]: {time_ratio:.2}",
+                theme.name
+            );
+            if theme.name != KORNORD_DARK_NAME {
+                let muted_ratio = contrast(theme.ansi[8], theme.background);
+                assert!(
+                    muted_ratio >= 2.5,
+                    "{} ansi[8] vs bg: {muted_ratio:.2}",
+                    theme.name
+                );
             }
         }
     }

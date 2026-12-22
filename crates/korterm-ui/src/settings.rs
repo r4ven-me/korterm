@@ -205,7 +205,7 @@ pub struct Settings {
     pub adapt_extended_colors: bool,
     /// The lowest contrast ratio (1 to 21) of text against its background; darker or lighter
     /// text is moved until it has this much. Unset takes the value of the theme (4 for
-    /// Kornord Light, 1 for the others); 1 turns the adjustment off.
+    /// light themes, 1 for dark themes); 1 turns the adjustment off.
     #[serde(rename = "minimum-contrast", skip_serializing_if = "Option::is_none")]
     pub minimum_contrast: Option<f32>,
     /// Program and its arguments for new shells. Unset means `$SHELL`.

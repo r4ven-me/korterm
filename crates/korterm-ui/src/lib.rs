@@ -2096,6 +2096,9 @@ fn open_window(
                         &*column_style.borrow(),
                     );
                     *column_style.borrow_mut() = replacement;
+                    if area.is_mapped() {
+                        area.queue_render();
+                    }
                 });
             }
             glib::Propagation::Stop
@@ -4145,6 +4148,28 @@ impl Ui {
         outcome
     }
 
+    /// Schedules a terminal redraw now and once more after pending theme CSS replacement,
+    /// dropdown popdown, and preferences rebuild settle on the main loop.
+    fn queue_terminal_redraw(&self) {
+        self.area.queue_render();
+        self.area.queue_draw();
+        self.window.queue_draw();
+        let area = self.area.downgrade();
+        let window = self.window.downgrade();
+        glib::idle_add_local_once(move || {
+            if let Some(area) = area.upgrade() {
+                if area.is_mapped() {
+                    area.queue_render();
+                }
+            }
+            if let Some(window) = window.upgrade() {
+                if window.is_mapped() {
+                    window.queue_draw();
+                }
+            }
+        });
+    }
+
     /// Applies a changed settings value to the running window and remembers it. Returns the
     /// reason when the settings cannot be applied, and then changes nothing.
     fn apply_settings(&self, settings: Settings) -> Result<(), String> {
@@ -4248,7 +4273,7 @@ impl Ui {
         self.show_recording(self.terminal.borrow().settings.session_recording);
         self.retry_recording();
         self.refresh();
-        self.area.queue_render();
+        self.queue_terminal_redraw();
         Ok(())
     }
 
@@ -6737,6 +6762,7 @@ fn draw(t: &mut Terminal, viewport: [f32; 2]) {
             renderer.draw_region(&vertices, [0.0, 0.0, viewport[0], viewport[1]], viewport[1]);
         }
     }
+    renderer.flush();
 }
 
 /// Makes the glyph atlas for every font size in use, in every group.
