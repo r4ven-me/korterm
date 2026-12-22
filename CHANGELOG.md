@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.18
+
 - Clean up public build targets in Makefile and update documentation.
 
 ## 0.9.17
