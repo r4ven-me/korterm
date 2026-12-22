@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.19
+
 - Unify all built-in dark and light color themes around Kornord Dark contrast roles: keep light themes genuinely light (including Solarized Light's prompt plate), improve prompt/zsh readability across all eight built-in schemes, and enable minimum contrast on all light themes.
 - Preserve dark-to-light polarity in extended 256-color palette adaptation on light themes so light text on colored prompt badges stays readable.
 - Flush GL commands and schedule redraws after theme changes so the terminal canvas updates immediately without moving the pointer over it.
