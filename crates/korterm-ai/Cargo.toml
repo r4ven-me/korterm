@@ -1,0 +1,29 @@
+[package]
+name = "korterm-ai"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "AI assistant support for KorTerm: chat providers, profiles and prompts, no GTK"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+libc = "0.2"
+korterm-core = { path = "../korterm-core" }
+korterm-ssh = { path = "../korterm-ssh" }
+regex-lite = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml_ng = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-native-roots", "socks", "stream"] }
+tokio = { version = "1", features = ["rt", "time", "macros", "net"] }
+html2text = "0.16"
+hickory-resolver = "0.26"
+zeroize = "1"
+zstd = "0.14"
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

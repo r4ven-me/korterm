@@ -1,0 +1,13 @@
+[package]
+name = "korterm-ssh"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "SSH host list and connection commands for KorTerm"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+korterm-core = { path = "../korterm-core" }
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"

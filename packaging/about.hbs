@@ -1,0 +1,22 @@
+KorTerm bundles the Rust crates listed below. Each section gives a licence
+and the packages that use it, with the copyright notices of their authors.
+
+KorTerm itself is GPL-3.0-or-later; see /usr/share/doc/korterm/copyright.
+
+{{#each overview}}
+* {{{name}}}: {{count}} package(s)
+{{/each}}
+
+{{#each licenses}}
+================================================================================
+{{{name}}}
+================================================================================
+
+Used by:
+{{#each used_by}}
+  - {{crate.name}} {{crate.version}}{{#if crate.repository}} ({{crate.repository}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

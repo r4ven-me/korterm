@@ -1,0 +1,16 @@
+[package]
+name = "korterm-render"
+version.workspace = true
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "OpenGL renderer for KorTerm: glyph atlas and cell scene building"
+authors = ["Ivan Cherniy"]
+publish = false
+
+[dependencies]
+alacritty_terminal = "=0.26.0"
+fontdb = "0.24"
+freetype-rs = "0.38"
+glow = "0.18"
+libloading = "0.9"
+yeslogic-fontconfig-sys = "6"
