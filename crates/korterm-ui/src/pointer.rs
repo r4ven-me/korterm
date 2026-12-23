@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Instant;
 
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
@@ -28,8 +29,14 @@ struct ReportedMouse {
     cell: Option<(usize, usize)>,
 }
 
-/// Installs mouse handlers on `area` and the copy and select-all actions on `window`.
-pub fn install(area: &gtk4::GLArea, window: &gtk4::ApplicationWindow, terminal: Shared) {
+/// Installs mouse handlers on `area`, attaches the context menu to `menu_parent`, and registers
+/// the copy, paste, and select-all actions on `window`.
+pub fn install(
+    area: &gtk4::GLArea,
+    menu_parent: &impl IsA<gtk4::Widget>,
+    window: &gtk4::ApplicationWindow,
+    terminal: Shared,
+) {
     let window_handle = window.clone();
     let origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
     let started = Rc::new(Cell::new(false));
@@ -371,7 +378,7 @@ pub fn install(area: &gtk4::GLArea, window: &gtk4::ApplicationWindow, terminal: 
     }
     area.add_controller(click);
 
-    let menu = context_menu(area);
+    let menu = context_menu(menu_parent);
     {
         // While the menu is open the terminal's cursor stays steady.
         let terminal = Rc::clone(&terminal);
@@ -380,6 +387,8 @@ pub fn install(area: &gtk4::GLArea, window: &gtk4::ApplicationWindow, terminal: 
             {
                 let mut t = terminal.borrow_mut();
                 t.popup_open = false;
+                t.blink_on = true;
+                t.blink_started = Instant::now();
                 // Hover events were skipped while the menu was open; the next motion refreshes.
                 t.bar_hot = false;
             }
@@ -474,6 +483,9 @@ pub fn install(area: &gtk4::GLArea, window: &gtk4::ApplicationWindow, terminal: 
     {
         let terminal = Rc::clone(&terminal);
         let mouse_press = Rc::clone(&mouse_press);
+        let area = area.downgrade();
+        let menu = menu.downgrade();
+        let menu_parent = menu_parent.upcast_ref::<gtk4::Widget>().downgrade();
         let window = window.clone();
         right.connect_pressed(move |gesture, _, x, y| {
             // The pane under the pointer takes the focus, so the menu acts on it.
@@ -514,14 +526,30 @@ pub fn install(area: &gtk4::GLArea, window: &gtk4::ApplicationWindow, terminal: 
                         button: mouse::Button::Right,
                         cell: Some((row, col)),
                     }));
+                    if focus_changed {
+                        if let Some(area) = area.upgrade() {
+                            area.queue_render();
+                        }
+                    }
                     return;
                 }
             }
+            let (Some(area), Some(menu), Some(menu_parent)) =
+                (area.upgrade(), menu.upgrade(), menu_parent.upgrade())
+            else {
+                return;
+            };
             // Filled on each press, so the profile list and the current profile are up to date.
             fill_context_menu(&menu, &window, &terminal);
-            terminal.borrow_mut().popup_open = true;
-            let rect = gdk::Rectangle::new(x as i32, y as i32, 1, 1);
+            {
+                let mut t = terminal.borrow_mut();
+                t.popup_open = true;
+                t.blink_on = true;
+                t.blink_started = Instant::now();
+            }
+            let rect = popover_rect(&area, &menu_parent, x, y);
             menu.set_pointing_to(Some(&rect));
+            area.queue_render();
             menu.popup();
         });
     }
@@ -820,12 +848,33 @@ fn cell_at(t: &Terminal, x: f64, y: f64) -> Option<(usize, usize, Side)> {
     Some((row, col, side))
 }
 
-fn context_menu(area: &gtk4::GLArea) -> gtk4::Popover {
+fn context_menu(parent: &impl IsA<gtk4::Widget>) -> gtk4::Popover {
     let menu = gtk4::Popover::new();
-    menu.set_parent(area);
+    menu.set_parent(parent);
     menu.set_has_arrow(false);
     menu.set_autohide(true);
+    let weak = menu.downgrade();
+    parent.connect_destroy(move |_| {
+        if let Some(menu) = weak.upgrade() {
+            if menu.parent().is_some() {
+                menu.unparent();
+            }
+        }
+    });
     menu
+}
+
+fn popover_rect(
+    area: &gtk4::GLArea,
+    parent: &impl IsA<gtk4::Widget>,
+    x: f64,
+    y: f64,
+) -> gdk::Rectangle {
+    let (px, py) = area
+        .compute_point(parent, &gtk4::graphene::Point::new(x as f32, y as f32))
+        .map(|point| (f64::from(point.x()), f64::from(point.y())))
+        .unwrap_or((x, y));
+    gdk::Rectangle::new(px.round() as i32, py.round() as i32, 1, 1)
 }
 
 /// One actionable entry of the terminal context menu.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix terminal text and cursor flickering while hovering over context menus and popovers by keeping `GtkGLArea` auto-render enabled and parenting the terminal context menu to the terminal column instead of the `GLArea`.
+
 ## 0.9.19
 
 - Unify all built-in dark and light color themes around Kornord Dark contrast roles: keep light themes genuinely light (including Solarized Light's prompt plate), improve prompt/zsh readability across all eight built-in schemes, and enable minimum contrast on all light themes.

@@ -1344,7 +1344,10 @@ fn open_window(
     area.set_hexpand(true);
     area.set_vexpand(true);
     area.set_focusable(true);
-    area.set_auto_render(false);
+    // GTK4 rotates GtkGLArea's recycled texture pool on every snapshot before checking
+    // `needs_render || auto_render`; leaving auto_render disabled makes snapshot-only
+    // repaints (e.g. popover hover) display stale textures from earlier frames.
+    area.set_auto_render(true);
     area.set_use_es(false);
     area.set_required_version(3, 3);
     area.set_cursor(pointer_cursor().as_ref());
@@ -2028,6 +2031,12 @@ fn open_window(
             }
             let mut t = terminal.borrow_mut();
             let scale = (area.scale_factor() as f32).max(1.0);
+            let viewport = [logical_w as f32 * scale, logical_h as f32 * scale];
+            // GTK also emits `resize` with the same dimensions when popovers open or close;
+            // `refresh()` already fits the grid whenever it updates `t.viewport`.
+            if scale == t.scale && viewport == t.viewport {
+                return;
+            }
             if scale != t.scale {
                 t.scale = scale;
                 t.atlases.clear();
@@ -2035,7 +2044,7 @@ fn open_window(
                     renderer.forget_atlases();
                 }
             }
-            t.viewport = [logical_w as f32 * t.scale, logical_h as f32 * t.scale];
+            t.viewport = viewport;
             fit_grid(&mut t);
             drop(t);
             area.queue_render();
@@ -2580,7 +2589,7 @@ fn open_window(
         });
     }
 
-    pointer::install(&area, &window, Rc::clone(&terminal));
+    pointer::install(&area, &column, &window, Rc::clone(&terminal));
     {
         // Checked often and always running, so the blink can be switched on or off and its speed
         // changed while the window is open. The phase only changes after its full length.
