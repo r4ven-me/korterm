@@ -2485,9 +2485,10 @@ fn group_button(
     row.append(&icon);
     row.append(&label);
     row.append(&tabler_icons::named_image(
-        "korterm-tabler-chevron-down-symbolic",
+        "korterm-tabler-chevron-up-symbolic",
     ));
     let button = gtk4::MenuButton::new();
+    button.set_direction(gtk4::ArrowType::Up);
     button.set_child(Some(&row));
     button.add_css_class("quick-command");
     button.add_css_class("quick-group");
@@ -2562,6 +2563,7 @@ fn group_button(
         .build();
     popover.set_child(Some(&scroll));
     popover.set_has_arrow(true);
+    popover.set_position(gtk4::PositionType::Top);
     button.set_popover(Some(&popover));
 
     let right = gtk4::GestureClick::new();
@@ -3785,6 +3787,135 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GTK display"]
+    fn gtk_group_popover_opens_above_the_bar() {
+        fn wait_until(what: &str, mut ready: impl FnMut() -> bool, diag: impl Fn() -> String) {
+            let context = glib::MainContext::default();
+            let timeout = Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                while context.pending() {
+                    context.iteration(false);
+                }
+                if ready() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out after {timeout:?} waiting for {what}; {}",
+                    diag()
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let bar = QuickBar::new();
+        *bar.inner.commands.borrow_mut() = Commands {
+            items: vec![Item::Group(korterm_quick::Group {
+                name: "System".into(),
+                icon: None,
+                commands: vec![
+                    command("Disk usage", "df -h\n"),
+                    command("Memory & load", "free -h\n"),
+                ],
+            })],
+        };
+        rebuild(&bar.inner);
+        bar.set_enabled(true);
+
+        let window = gtk4::Window::new();
+        window.set_default_size(900, 600);
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let terminal = gtk4::Label::new(Some("Terminal"));
+        terminal.set_vexpand(true);
+        column.append(&terminal);
+        column.append(&bar.widget);
+        window.set_child(Some(&column));
+        window.present();
+
+        let group = bar
+            .inner
+            .buttons
+            .first_child()
+            .expect("group button")
+            .downcast::<gtk4::MenuButton>()
+            .expect("group menu button");
+        assert_eq!(group.direction(), gtk4::ArrowType::Up);
+        let popover = group.popover().expect("group popover");
+        assert_eq!(popover.position(), gtk4::PositionType::Top);
+
+        wait_until(
+            "group button realized and laid out",
+            || {
+                window.is_realized()
+                    && group.is_mapped()
+                    && group
+                        .compute_bounds(&window)
+                        .is_some_and(|bounds| bounds.height() > 0.0)
+            },
+            || {
+                format!(
+                    "window realized={} mapped={} size={}x{}, group mapped={}",
+                    window.is_realized(),
+                    window.is_mapped(),
+                    window.width(),
+                    window.height(),
+                    group.is_mapped()
+                )
+            },
+        );
+
+        group.popup();
+        wait_until(
+            "group popover mapped with content bounds",
+            || {
+                popover.is_mapped()
+                    && popover.child().is_some_and(|content| {
+                        content
+                            .compute_bounds(&popover)
+                            .is_some_and(|bounds| bounds.height() > 0.0)
+                    })
+            },
+            || {
+                format!(
+                    "popover visible={} mapped={} surface={}",
+                    popover.is_visible(),
+                    popover.is_mapped(),
+                    popover.surface().is_some()
+                )
+            },
+        );
+
+        let button_bounds = group.compute_bounds(&window).expect("button bounds");
+        let surface = popover.surface().expect("popover surface");
+        let popup = surface.downcast::<gdk::Popup>().expect("popup surface");
+        let content = popover.child().expect("popover child");
+        let content_bounds = content.compute_bounds(&popover).expect("content bounds");
+        let (_, win_shift_y) = window.surface_transform();
+        let (_, pop_shift_y) = popover.surface_transform();
+        let bottom = f64::from(popup.position_y())
+            + pop_shift_y
+            + f64::from(content_bounds.y() + content_bounds.height());
+        let button_top = win_shift_y + f64::from(button_bounds.y());
+        let button_bottom = button_top + f64::from(button_bounds.height());
+        assert_eq!(popup.rect_anchor(), gdk::Gravity::North);
+        assert_eq!(popup.surface_anchor(), gdk::Gravity::South);
+        assert!(
+            bottom <= button_top + 12.0,
+            "group popover bottom ({bottom}) should sit above button top ({button_top})"
+        );
+        assert!(
+            bottom < button_bottom,
+            "group popover must not open downwards below the bar"
+        );
+
+        group.popdown();
+        window.close();
+    }
+
+    #[test]
+    #[ignore = "needs a GTK display"]
     fn gtk_library_only_commands_are_hidden_from_bar_and_restorable_from_list() {
         gtk4::init().expect("GTK display");
         tabler_icons::init();
@@ -4507,6 +4638,22 @@ mod tests {
                 .downcast::<gtk4::Image>()
                 .unwrap();
             assert_eq!(image.icon_name().as_deref(), Some(expected));
+            assert_eq!(
+                row.last_child()
+                    .unwrap()
+                    .downcast::<gtk4::Image>()
+                    .unwrap()
+                    .icon_name()
+                    .as_deref(),
+                Some("korterm-tabler-chevron-up-symbolic")
+            );
+            assert!(gtk4::IconTheme::for_display(&WidgetExt::display(&button))
+                .has_icon("korterm-tabler-chevron-up-symbolic"));
+            assert_eq!(button.direction(), gtk4::ArrowType::Up);
+            assert_eq!(
+                button.popover().unwrap().position(),
+                gtk4::PositionType::Top
+            );
             // The group name is shown by the hover preview, not by a native tooltip.
             assert!(button.tooltip_text().is_none());
             let scroll = button

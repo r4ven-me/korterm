@@ -664,6 +664,7 @@ mod tests {
             "chevron-down",
             "chevron-left",
             "chevron-right",
+            "chevron-up",
             "circle-off",
             "clipboard",
             "columns-2",
