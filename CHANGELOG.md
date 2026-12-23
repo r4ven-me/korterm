@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.20
+
 - Fix terminal text and cursor flickering while hovering over context menus and popovers by keeping `GtkGLArea` auto-render enabled and parenting the terminal context menu to the terminal column instead of the `GLArea`.
 
 ## 0.9.19
