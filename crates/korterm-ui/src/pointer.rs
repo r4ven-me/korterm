@@ -4,7 +4,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::SelectionType;
 use gtk4::prelude::*;
@@ -637,7 +636,10 @@ pub(crate) fn mouse_cell_for_target(
         )
     });
     let col = (col_f.max(0.0) as usize).min(columns.saturating_sub(1));
-    let row = (row_f.max(0.0) as usize).min(lines.saturating_sub(1));
+    let skip_top = crate::pane_replay_skip_top(t, target.group, target.pane, rect);
+    let row = (row_f.max(0.0) as usize)
+        .saturating_add(skip_top)
+        .min(lines.saturating_sub(1));
     Some((row, col))
 }
 
@@ -839,7 +841,10 @@ fn cell_at(t: &Terminal, x: f64, y: f64) -> Option<(usize, usize, Side)> {
         )
     });
     let col = (col_f.max(0.0) as usize).min(columns.saturating_sub(1));
-    let row = (row_f.max(0.0) as usize).min(lines.saturating_sub(1));
+    let skip_top = crate::pane_replay_skip_top(t, t.focus, id, rect);
+    let row = (row_f.max(0.0) as usize)
+        .saturating_add(skip_top)
+        .min(lines.saturating_sub(1));
     let side = if col_f.fract() < 0.5 {
         Side::Left
     } else {
@@ -1151,9 +1156,15 @@ fn add_action(window: &gtk4::ApplicationWindow, name: &str, run: impl Fn() + 'st
 fn scroll_bar_to(t: &Terminal, id: usize, bar: &crate::Scrollbar, top: f32) {
     let target = bar.offset_for_top(top);
     if target != bar.offset {
-        if let Some(session) = t.tabs[t.active].pane(id) {
-            session.scroll(Scroll::Delta(target - bar.offset));
-        }
+        crate::scroll_pane(
+            t,
+            crate::PasteTarget {
+                group: t.focus,
+                tab: t.active,
+                pane: id,
+            },
+            target - bar.offset,
+        );
     }
 }
 

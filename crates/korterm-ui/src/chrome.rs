@@ -523,6 +523,15 @@ window.dialog.message .dialog-action-area button:checked label {
 .session-strip .session-tab-group.drop-after > button:last-child {
     box-shadow: inset -5px 0 #fcfdfd, inset -8px 0 alpha(#fcfdfd, 0.32);
 }
+.session-strip .session-tab-group.tab-playback > button {
+    box-shadow: inset 0 -3px #88c0d0;
+}
+.session-strip .session-tab-group.tab-playback.drop-before > button:first-child {
+    box-shadow: inset 5px 0 #fcfdfd, inset 8px 0 alpha(#fcfdfd, 0.32), inset 0 -3px #88c0d0;
+}
+.session-strip .session-tab-group.tab-playback.drop-after > button:last-child {
+    box-shadow: inset -5px 0 #fcfdfd, inset -8px 0 alpha(#fcfdfd, 0.32), inset 0 -3px #88c0d0;
+}
 .session-strip .stack-pending { outline: 1px dashed #81a1c1; }
 .session-strip .stack-ready { outline: 3px solid #a3be8c; background: alpha(#a3be8c, 0.25); }
 /* Keep the session switchers and new-session button compact without a box background. */
@@ -650,6 +659,8 @@ pub struct RowPlacement {
     /// A colour (`#rrggbb`) for the stripe along the bottom of each tab, for the tabs that have
     /// one; parallel to `titles`.
     pub accents: Vec<Option<String>>,
+    /// Whether each entry is a read-only recording playback tab; parallel to `titles`.
+    pub playback: Vec<bool>,
     pub active: usize,
     pub x: f64,
     pub y: f64,
@@ -1336,13 +1347,14 @@ fn rows_signature(placements: &[RowPlacement]) -> String {
             accents.join("\u{1}")
         ));
         out.push_str(&format!(
-            "{:?}|{:?}|{:?}|{}|{:?}|{:?}\n",
+            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}\n",
             placement.indices,
             placement.stacks,
             placement.level,
             placement.session,
             placement.boundaries,
-            placement.counts
+            placement.counts,
+            placement.playback
         ));
     }
     out
@@ -1572,6 +1584,8 @@ fn build_row(
 
         let count = placement.counts.get(visual).copied().unwrap_or(1);
         let (text, tooltip) = tab_label(visual, title, stack, count);
+        let is_playback =
+            stack.is_none() && placement.playback.get(visual).copied().unwrap_or(false);
         let label = gtk4::ToggleButton::with_label(&text);
         if stack.is_some() {
             let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -1583,6 +1597,15 @@ fn build_row(
             content.append(
                 &crate::tabler_icons::role_image(icon, crate::tabler_icons::Role::Compact)
                     .expect("bundled folder icon"),
+            );
+            content.append(&gtk4::Label::new(Some(&text)));
+            label.set_child(Some(&content));
+        } else if is_playback {
+            tab.add_css_class("tab-playback");
+            let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            content.append(
+                &crate::tabler_icons::role_image("player-play", crate::tabler_icons::Role::Compact)
+                    .expect("bundled play icon"),
             );
             content.append(&gtk4::Label::new(Some(&text)));
             label.set_child(Some(&content));
@@ -3974,6 +3997,7 @@ mod tests {
                         vec![None; 8]
                     },
                     accents: vec![None; 8],
+                    playback: vec![false; 8],
                     active: 0,
                     x: 0.0,
                     y: level_number as f64 * f64::from(lower_tab_row_offset(1.0)),
@@ -4824,6 +4848,7 @@ mod tests {
             focused: true,
             titles: vec!["a".into(), "b".into()],
             accents,
+            playback: vec![false; 2],
             active: 1,
             x,
             y: 4.0,

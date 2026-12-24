@@ -149,6 +149,13 @@ impl Search {
         *self = Self::default();
     }
 
+    pub fn current_line(&self, owner: Owner) -> Option<i32> {
+        (self.owner == Some(owner))
+            .then_some(self.current.as_ref())
+            .flatten()
+            .map(|found| found.start().line.0)
+    }
+
     fn jump(&mut self, session: &Session, found: Option<Match>) -> Outcome {
         let outcome = match &found {
             Some(found) => {

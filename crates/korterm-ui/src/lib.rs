@@ -204,6 +204,9 @@ struct Pane {
     /// SSH process that owned the reported title; local titles must not name a new SSH job.
     reported_ssh: Option<u32>,
     local_title: Option<String>,
+    /// Top row currently shown when a read-only replay grid is taller than the pane viewport.
+    /// `None` follows the active bottom of the recorded output automatically.
+    replay_view_top: Cell<Option<usize>>,
 }
 
 impl Pane {
@@ -218,6 +221,7 @@ impl Pane {
             reported_title: None,
             reported_ssh: None,
             local_title: None,
+            replay_view_top: Cell::new(None),
         }
     }
 
@@ -1360,6 +1364,30 @@ fn open_window(
     column.add_css_class("terminal-column");
     column.append(&find_bar.widget);
     column.append(&chrome.rows_layer);
+    let playback_owner: Rc<RefCell<Weak<Ui>>> = Rc::new(RefCell::new(Weak::new()));
+    let playback_bar = {
+        let pause_owner = Rc::clone(&playback_owner);
+        let replay_owner = Rc::clone(&playback_owner);
+        recordings::PlaybackBar::new(
+            move || {
+                if let Some(ui) = pause_owner.borrow().upgrade() {
+                    ui.toggle_active_playback_pause();
+                    if !ui.quitting.get() {
+                        ui.area.grab_focus();
+                    }
+                }
+            },
+            move || {
+                if let Some(ui) = replay_owner.borrow().upgrade() {
+                    ui.restart_active_playback();
+                    if !ui.quitting.get() {
+                        ui.area.grab_focus();
+                    }
+                }
+            },
+        )
+    };
+    column.append(&playback_bar.widget);
     // The quick commands bar runs under the terminal, not under the host panel.
     let quick = quick_bar::QuickBar::new();
     column.append(&quick.widget);
@@ -1629,6 +1657,7 @@ fn open_window(
         refresh_pending: Cell::new(false),
         find_bar: find_bar.clone(),
         ended_bar: ended_bar.clone(),
+        playback_bar: playback_bar.clone(),
         hosts: hosts.clone(),
         quick: quick.clone(),
         ai: ai.clone(),
@@ -1638,6 +1667,7 @@ fn open_window(
         windows: Rc::downgrade(windows),
     });
     windows.borrow_mut().push(Rc::clone(&ui));
+    *playback_owner.borrow_mut() = Rc::downgrade(&ui);
     RECORD_WINDOWS.with(|slot| *slot.borrow_mut() = Rc::downgrade(windows));
     ui.build_ended_bar();
     session_restore::attach_restore_controls(&ui);
@@ -2124,15 +2154,21 @@ fn open_window(
             };
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(previous.replace(now));
-            let t = ui.terminal.borrow();
-            for (_, _, tabs) in t.all_group_tabs() {
-                for tab in tabs {
-                    for pane in &tab.panes {
-                        if pane.session.is_replay() {
-                            let _ = pane.session.advance_replay(elapsed);
+            let active_replay = {
+                let t = ui.terminal.borrow();
+                for (_, _, tabs) in t.all_group_tabs() {
+                    for tab in tabs {
+                        for pane in &tab.panes {
+                            if pane.session.is_replay() {
+                                let _ = pane.session.advance_replay(elapsed);
+                            }
                         }
                     }
                 }
+                t.focused_pane().session.is_replay()
+            };
+            if active_replay {
+                ui.sync_playback_bar();
             }
             glib::ControlFlow::Continue
         });
@@ -2159,18 +2195,22 @@ fn open_window(
             if in_text_field && !shortcut::is_function_key(keyval) {
                 return glib::Propagation::Proceed;
             }
-            if area.has_focus() && !ui.quick.interaction_active() && state.is_empty() {
-                let t = terminal.borrow();
-                let session = t.session();
-                if let Some(status) = session.replay_status() {
-                    if keyval == gdk::Key::space {
-                        let _ = session.pause_replay(!status.paused);
-                        return glib::Propagation::Stop;
-                    }
-                    if keyval == gdk::Key::r || keyval == gdk::Key::R {
-                        let _ = session.restart_replay();
-                        area.queue_render();
-                        return glib::Propagation::Stop;
+            if area.has_focus() && !ui.quick.interaction_active() && !terminal.borrow().popup_open {
+                let status = terminal.borrow().session().replay_status();
+                if let Some(status) = status {
+                    let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
+                    match playback_key_action(keyval, latin, state) {
+                        Some(PlaybackKey::TogglePause) => {
+                            if !status.finished {
+                                ui.toggle_active_playback_pause();
+                            }
+                            return glib::Propagation::Stop;
+                        }
+                        Some(PlaybackKey::Restart) => {
+                            ui.restart_active_playback();
+                            return glib::Propagation::Stop;
+                        }
+                        None => {}
                     }
                 }
             }
@@ -2317,11 +2357,15 @@ fn open_window(
             if lines != 0 {
                 // The pane under the pointer scrolls, focused or not; focus does not move.
                 let t = terminal.borrow();
-                let session = t
+                let target = t
                     .pointer_at
-                    .and_then(|(x, y)| t.session_under(x, y))
-                    .unwrap_or_else(|| t.session());
-                session.scroll(Scroll::Delta(lines));
+                    .and_then(|(x, y)| t.pane_target_at(x, y))
+                    .unwrap_or(PasteTarget {
+                        group: t.focus,
+                        tab: t.active,
+                        pane: t.tabs[t.active].active_pane,
+                    });
+                scroll_pane(&t, target, lines);
                 area.queue_render();
             }
             glib::Propagation::Stop
@@ -2631,6 +2675,7 @@ fn open_window(
                     || !terminal.behavior.cursor_blink
                     || terminal.popup_open
                     || ui.quick.interaction_active()
+                    || terminal.focused_pane().session.is_replay()
                 {
                     terminal.blink_on = true;
                 } else if terminal.blink_started.elapsed() >= phase {
@@ -2682,6 +2727,8 @@ struct Ui {
     find_bar: find::Bar,
     /// Buttons over the terminal for a pane whose ssh ended (see `Pane::exited`).
     ended_bar: gtk4::Box,
+    /// Read-only controls bar shown while a recording playback pane is focused.
+    playback_bar: recordings::PlaybackBar,
     /// The SSH hosts side panel.
     hosts: hosts_panel::HostsPanel,
     /// The quick commands bar under the terminal.
@@ -2758,7 +2805,11 @@ impl Ui {
             let t = &mut *self.terminal.borrow_mut();
             let owner = owner_of(t);
             let session = t.tabs[t.active].active();
-            t.search.query(session, owner, &text, options)
+            let outcome = t.search.query(session, owner, &text, options);
+            if matches!(outcome, find::Outcome::Found) {
+                reveal_replay_search_match(t, owner);
+            }
+            outcome
         };
         self.find_bar.show(&outcome);
         self.area.queue_render();
@@ -2772,7 +2823,11 @@ impl Ui {
             let t = &mut *self.terminal.borrow_mut();
             let owner = owner_of(t);
             let session = t.tabs[t.active].active();
-            t.search.step(session, owner, forward)
+            let outcome = t.search.step(session, owner, forward);
+            if matches!(outcome, find::Outcome::Found) {
+                reveal_replay_search_match(t, owner);
+            }
+            outcome
         };
         self.find_bar.show(&outcome);
         self.area.queue_render();
@@ -3229,6 +3284,10 @@ impl Ui {
                                     )
                                 })
                                 .collect(),
+                            playback: entries
+                                .iter()
+                                .map(|(index, stack)| stack.is_none() && tabs[*index].playback)
+                                .collect(),
                             indices: entries.iter().map(|(index, _)| *index).collect(),
                             boundaries: entries
                                 .iter()
@@ -3302,6 +3361,7 @@ impl Ui {
         self.window.set_title(Some(&title));
         self.chrome.set_terminal_title(&title);
         self.sync_ended_bar();
+        self.sync_playback_bar();
         let actions = chrome::TabActions {
             rename_stack: {
                 let ui = self.this.clone();
@@ -3933,6 +3993,43 @@ impl Ui {
         }
     }
 
+    /// Shows and updates the playback controls bar while the focused pane is a recording replay.
+    fn sync_playback_bar(&self) {
+        let status = self
+            .terminal
+            .borrow()
+            .focused_pane()
+            .session
+            .replay_status();
+        self.playback_bar.sync(status);
+    }
+
+    fn toggle_active_playback_pause(&self) {
+        {
+            let t = self.terminal.borrow();
+            let session = &t.focused_pane().session;
+            if let Some(status) = session.replay_status() {
+                if !status.finished {
+                    let _ = session.pause_replay(!status.paused);
+                }
+            }
+        }
+        self.sync_playback_bar();
+    }
+
+    fn restart_active_playback(&self) {
+        {
+            let t = self.terminal.borrow();
+            let pane = t.focused_pane();
+            if pane.session.is_replay() {
+                pane.replay_view_top.set(None);
+                let _ = pane.session.restart_replay();
+            }
+        }
+        self.sync_playback_bar();
+        self.area.queue_render();
+    }
+
     /// Does what a shortcut asks for.
     fn perform(&self, action: shortcut::Action) {
         use shortcut::Action;
@@ -3980,12 +4077,43 @@ impl Ui {
                 };
                 set_font_points(&self.area, &mut t, points);
             }
-            Action::ScrollPageUp => {
-                self.terminal.borrow().session().scroll(Scroll::PageUp);
-                self.area.queue_render();
-            }
-            Action::ScrollPageDown => {
-                self.terminal.borrow().session().scroll(Scroll::PageDown);
+            Action::ScrollPageUp | Action::ScrollPageDown => {
+                let forward = matches!(action, Action::ScrollPageUp);
+                {
+                    let t = self.terminal.borrow();
+                    let target = PasteTarget {
+                        group: t.focus,
+                        tab: t.active,
+                        pane: t.tabs[t.active].active_pane,
+                    };
+                    let pane = t.focused_pane();
+                    let replay_step = pane
+                        .session
+                        .is_replay()
+                        .then(|| {
+                            let area = t.focus_panes();
+                            let (panes, _) = t.tabs[t.active]
+                                .layout
+                                .layout(area, t.behavior.divider_width);
+                            let rect = panes
+                                .into_iter()
+                                .find(|(id, _)| *id == pane.id)
+                                .map(|(_, rect)| rect)?;
+                            let rv = replay_viewport_for_pane(&t, pane, rect)?;
+                            (rv.overflow > 0)
+                                .then_some(rv.visible_lines.min(i32::MAX as usize) as i32)
+                        })
+                        .flatten();
+                    if let Some(step) = replay_step {
+                        scroll_pane(&t, target, if forward { step } else { -step });
+                    } else {
+                        pane.session.scroll(if forward {
+                            Scroll::PageUp
+                        } else {
+                            Scroll::PageDown
+                        });
+                    }
+                }
                 self.area.queue_render();
             }
             Action::NewWindow => self.new_window(),
@@ -4704,6 +4832,7 @@ impl Ui {
         self.chrome.mark_focus(group);
         self.refresh_window_title();
         self.sync_ended_bar();
+        self.sync_playback_bar();
         self.ai.focused_changed();
         self.area.queue_render();
     }
@@ -4714,6 +4843,7 @@ impl Ui {
         self.chrome.mark_focus(focus);
         self.refresh_window_title();
         self.sync_ended_bar();
+        self.sync_playback_bar();
         self.ai.focused_changed();
     }
 
@@ -6136,11 +6266,349 @@ pub(crate) fn scrollbar_of(t: &Terminal, id: usize) -> Option<Scrollbar> {
     scrollbar_in(t, t.focus, id)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReplayViewport {
+    screen_lines: usize,
+    visible_lines: usize,
+    history: usize,
+    display_offset: usize,
+    alt_screen: bool,
+    auto_skip_top: usize,
+    skip_top: usize,
+    overflow: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_replay_viewport(
+    screen_lines: usize,
+    visible_lines: usize,
+    history: usize,
+    display_offset: usize,
+    alt_screen: bool,
+    last_content_row: Option<usize>,
+    cursor_row: Option<usize>,
+    pinned_top: Option<usize>,
+) -> ReplayViewport {
+    let visible_lines = visible_lines.max(1);
+    let overflow = screen_lines.saturating_sub(visible_lines);
+    let auto_skip_top = if overflow == 0 {
+        0
+    } else if alt_screen {
+        cursor_row
+            .map_or(0, |row| row.saturating_sub(visible_lines - 1))
+            .min(overflow)
+    } else {
+        let active_row = match (last_content_row, cursor_row) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 0,
+        };
+        active_row.saturating_sub(visible_lines - 1).min(overflow)
+    };
+    let skip_top = if overflow == 0 || display_offset > 0 {
+        0
+    } else {
+        pinned_top.map_or(auto_skip_top, |pinned| pinned.min(overflow))
+    };
+    ReplayViewport {
+        screen_lines,
+        visible_lines,
+        history,
+        display_offset,
+        alt_screen,
+        auto_skip_top,
+        skip_top,
+        overflow,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlaybackKey {
+    TogglePause,
+    Restart,
+}
+
+fn playback_key_action(
+    keyval: gdk::Key,
+    latin: gdk::Key,
+    state: gdk::ModifierType,
+) -> Option<PlaybackKey> {
+    let cmd_mods = gdk::ModifierType::CONTROL_MASK
+        | gdk::ModifierType::ALT_MASK
+        | gdk::ModifierType::SUPER_MASK
+        | gdk::ModifierType::META_MASK;
+    if state.intersects(cmd_mods) {
+        return None;
+    }
+    if keyval == gdk::Key::space && !state.intersects(gdk::ModifierType::SHIFT_MASK) {
+        return Some(PlaybackKey::TogglePause);
+    }
+    if latin == gdk::Key::r || latin == gdk::Key::R {
+        return Some(PlaybackKey::Restart);
+    }
+    None
+}
+
+fn replay_live_auto_skip_top(session: &Session, visible_lines: usize) -> usize {
+    let visible_lines = visible_lines.max(1);
+    session.with_term(|term| {
+        let lines = term.screen_lines();
+        let overflow = lines.saturating_sub(visible_lines);
+        if overflow == 0 {
+            return 0;
+        }
+        let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+        let cursor = term.renderable_content().cursor;
+        let cursor_row = (cursor.shape != CursorShape::Hidden)
+            .then(|| {
+                let line = cursor.point.line.0;
+                (line >= 0 && (line as usize) < lines).then_some(line as usize)
+            })
+            .flatten();
+        let grid = term.grid();
+        let last_content_row = if alt_screen {
+            None
+        } else {
+            let mut last = None;
+            let cols = grid.columns();
+            for row in 0..lines {
+                let grid_line = alacritty_terminal::index::Line(row as i32);
+                if (0..cols).any(|col| {
+                    let c = grid[grid_line][alacritty_terminal::index::Column(col)].c;
+                    c != ' ' && !c.is_control()
+                }) {
+                    last = Some(row);
+                }
+            }
+            last
+        };
+        compute_replay_viewport(
+            lines,
+            visible_lines,
+            grid.history_size(),
+            0,
+            alt_screen,
+            last_content_row,
+            cursor_row,
+            None,
+        )
+        .auto_skip_top
+    })
+}
+
+fn replay_viewport_for_pane(
+    t: &Terminal,
+    pane: &Pane,
+    rect: layout::Rect,
+) -> Option<ReplayViewport> {
+    if !pane.session.is_replay() {
+        return None;
+    }
+    let metrics = metrics_at(t, pane.points)?;
+    let pad_both = (t.behavior.padding * t.scale).round() * 2.0;
+    let visible_lines = grid_size(metrics, rect.w - pad_both, rect.h - pad_both).1;
+    let (screen_lines, history, display_offset, alt_screen, last_content_row, cursor_row) =
+        pane.session.with_term(|term| {
+            let content = term.renderable_content();
+            let lines = term.screen_lines();
+            let history = term.grid().history_size();
+            let display_offset = content.display_offset;
+            let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
+            if lines <= visible_lines || display_offset > 0 {
+                return (lines, history, display_offset, alt_screen, None, None);
+            }
+            let cursor_row = (content.cursor.shape != CursorShape::Hidden)
+                .then(|| {
+                    let line = content.cursor.point.line.0 + display_offset as i32;
+                    (line >= 0 && (line as usize) < lines).then_some(line as usize)
+                })
+                .flatten();
+            let mut last_content_row = None;
+            if !alt_screen {
+                for indexed in content.display_iter {
+                    let line = indexed.point.line.0 + display_offset as i32;
+                    if line >= 0
+                        && (line as usize) < lines
+                        && indexed.cell.c != ' '
+                        && !indexed.cell.c.is_control()
+                    {
+                        let row = line as usize;
+                        last_content_row =
+                            Some(last_content_row.map_or(row, |prev: usize| prev.max(row)));
+                    }
+                }
+            }
+            (
+                lines,
+                history,
+                display_offset,
+                alt_screen,
+                last_content_row,
+                cursor_row,
+            )
+        });
+    let rv = compute_replay_viewport(
+        screen_lines,
+        visible_lines,
+        history,
+        display_offset,
+        alt_screen,
+        last_content_row,
+        cursor_row,
+        pane.replay_view_top.get(),
+    );
+    if rv.overflow == 0 {
+        pane.replay_view_top.set(None);
+    }
+    Some(rv)
+}
+
+pub(crate) fn pane_replay_skip_top(
+    t: &Terminal,
+    group: usize,
+    id: usize,
+    rect: layout::Rect,
+) -> usize {
+    let Some((tabs, active)) = t.tabs_of(group) else {
+        return 0;
+    };
+    tabs.get(active)
+        .and_then(|tab| tab.pane_entry(id))
+        .and_then(|pane| replay_viewport_for_pane(t, pane, rect))
+        .map_or(0, |rv| rv.skip_top)
+}
+
+pub(crate) fn scroll_pane(t: &Terminal, target: PasteTarget, delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    let Some(tab) = t
+        .tabs_ref(target.group)
+        .and_then(|tabs| tabs.get(target.tab))
+    else {
+        return;
+    };
+    let Some(pane) = tab.pane_entry(target.pane) else {
+        return;
+    };
+    if !pane.session.is_replay() {
+        pane.session.scroll(Scroll::Delta(delta));
+        return;
+    }
+    let Some(area) = t
+        .group_areas()
+        .into_iter()
+        .find(|area| area.id == target.group)
+        .map(|area| area.panes)
+    else {
+        pane.session.scroll(Scroll::Delta(delta));
+        return;
+    };
+    let (panes, _) = tab.layout.layout(area, t.behavior.divider_width);
+    let Some((_, rect)) = panes.into_iter().find(|(id, _)| *id == target.pane) else {
+        pane.session.scroll(Scroll::Delta(delta));
+        return;
+    };
+    let Some(rv) = replay_viewport_for_pane(t, pane, rect) else {
+        pane.session.scroll(Scroll::Delta(delta));
+        return;
+    };
+    if rv.overflow == 0 {
+        pane.session.scroll(Scroll::Delta(delta));
+        return;
+    }
+    scroll_replay_delta(&pane.session, &pane.replay_view_top, rv, delta);
+}
+
+fn scroll_replay_delta(
+    session: &Session,
+    pinned: &Cell<Option<usize>>,
+    rv: ReplayViewport,
+    delta: i32,
+) {
+    if delta > 0 {
+        let up = delta as usize;
+        if rv.display_offset == 0 {
+            let consumed = up.min(rv.skip_top);
+            let new_skip = rv.skip_top - consumed;
+            pinned.set(Some(new_skip));
+            let rest = up - consumed;
+            if rest > 0 {
+                session.scroll(Scroll::Delta(rest.min(i32::MAX as usize) as i32));
+            }
+        } else {
+            pinned.set(Some(0));
+            session.scroll(Scroll::Delta(delta));
+        }
+    } else {
+        let down = delta.unsigned_abs() as usize;
+        let from_history = down.min(rv.display_offset);
+        if from_history > 0 {
+            session.scroll(Scroll::Delta(-(from_history.min(i32::MAX as usize) as i32)));
+        }
+        let rest = down - from_history;
+        if rv.display_offset == from_history && rest > 0 {
+            let new_skip = rv.skip_top.saturating_add(rest).min(rv.overflow);
+            let auto_skip = if rv.display_offset == 0 {
+                rv.auto_skip_top
+            } else {
+                replay_live_auto_skip_top(session, rv.visible_lines)
+            };
+            if new_skip == auto_skip && (rv.display_offset > 0 || rv.skip_top < auto_skip) {
+                pinned.set(None);
+            } else {
+                pinned.set(Some(new_skip));
+            }
+        } else if rv.display_offset > from_history {
+            pinned.set(Some(0));
+        }
+    }
+}
+
+fn reveal_replay_search_match(t: &Terminal, owner: find::Owner) {
+    let Some(line) = t.search.current_line(owner) else {
+        return;
+    };
+    let Some(area) = t
+        .group_areas()
+        .into_iter()
+        .find(|area| area.id == t.focus)
+        .map(|area| area.panes)
+    else {
+        return;
+    };
+    let tab = &t.tabs[t.active];
+    let Some(pane) = tab.pane_entry(tab.active_pane) else {
+        return;
+    };
+    if !pane.session.is_replay() {
+        return;
+    }
+    let (panes, _) = tab.layout.layout(area, t.behavior.divider_width);
+    let Some((_, rect)) = panes.into_iter().find(|(id, _)| *id == pane.id) else {
+        return;
+    };
+    let Some(rv) = replay_viewport_for_pane(t, pane, rect) else {
+        return;
+    };
+    if rv.overflow == 0 {
+        return;
+    }
+    let visual_row = line + rv.display_offset as i32 - rv.skip_top as i32;
+    if visual_row < 0 {
+        scroll_replay_delta(&pane.session, &pane.replay_view_top, rv, -visual_row);
+    } else if visual_row >= rv.visible_lines as i32 {
+        let down = visual_row - (rv.visible_lines as i32 - 1);
+        scroll_replay_delta(&pane.session, &pane.replay_view_top, rv, -down);
+    }
+}
+
 /// The scrollbar of pane `id` of group `group`, or `None` when the pane has no scrollback.
 fn scrollbar_in(t: &Terminal, group: usize, id: usize) -> Option<Scrollbar> {
     let (tabs, active) = t.tabs_of(group)?;
     let tab = tabs.get(active)?;
-    let session = tab.pane(id)?;
+    let pane = tab.pane_entry(id)?;
     let area = t
         .group_areas()
         .into_iter()
@@ -6148,13 +6616,21 @@ fn scrollbar_in(t: &Terminal, group: usize, id: usize) -> Option<Scrollbar> {
         .panes;
     let (panes, _) = tab.layout.layout(area, t.behavior.divider_width);
     let rect = panes.into_iter().find(|(pane, _)| *pane == id)?.1;
-    let (history, offset, lines) = session.with_term(|term| {
+    let (history, offset, lines) = if let Some(rv) = replay_viewport_for_pane(t, pane, rect) {
         (
-            term.grid().history_size() as i32,
-            term.grid().display_offset() as i32,
-            term.screen_lines() as f32,
+            rv.history as i32 + rv.overflow as i32,
+            rv.display_offset as i32 + (rv.overflow - rv.skip_top) as i32,
+            rv.visible_lines as f32,
         )
-    });
+    } else {
+        pane.session.with_term(|term| {
+            (
+                term.grid().history_size() as i32,
+                term.grid().display_offset() as i32,
+                term.screen_lines() as f32,
+            )
+        })
+    };
     if history <= 0 {
         return None;
     }
@@ -6696,11 +7172,40 @@ fn draw(t: &mut Terminal, viewport: [f32; 2]) {
             let focused = group.id == focus && id == tab.active_pane;
             let marks = if focused { marks.as_ref() } else { None };
             let snap = snapshot(&pane.session, palette, focused, marks);
-            let cursor = if show_cursor { snap.cursor } else { None };
+            let (shown_cells, shown_lines, cursor) = if pane.session.is_replay() {
+                let pad_both = (t.behavior.padding * scale).round() * 2.0;
+                let visible_lines =
+                    grid_size(atlas.metrics(), rect.w - pad_both, rect.h - pad_both).1;
+                let rv = compute_replay_viewport(
+                    snap.lines,
+                    visible_lines,
+                    snap.history,
+                    snap.display_offset,
+                    snap.alt_screen,
+                    snap.last_content_row,
+                    snap.cursor_row,
+                    pane.replay_view_top.get(),
+                );
+                if rv.overflow == 0 {
+                    pane.replay_view_top.set(None);
+                }
+                let start = rv
+                    .skip_top
+                    .saturating_mul(snap.columns)
+                    .min(snap.cells.len());
+                let shown_lines = snap.lines.saturating_sub(rv.skip_top).min(rv.visible_lines);
+                (&snap.cells[start..], shown_lines, None)
+            } else {
+                (
+                    snap.cells.as_slice(),
+                    snap.lines,
+                    if show_cursor { snap.cursor } else { None },
+                )
+            };
             let frame = Frame {
                 columns: snap.columns,
-                lines: snap.lines,
-                cells: &snap.cells,
+                lines: shown_lines,
+                cells: shown_cells,
                 cursor,
                 cursor_kind: snap.cursor_kind,
                 cursor_color: to_f32(palette.cursor),
@@ -6947,6 +7452,11 @@ struct Snapshot {
     cursor: Option<(usize, usize)>,
     /// The shape the program asked for, or the `cursor-style` setting until it asks.
     cursor_kind: CursorKind,
+    history: usize,
+    display_offset: usize,
+    alt_screen: bool,
+    last_content_row: Option<usize>,
+    cursor_row: Option<usize>,
 }
 
 /// The shape of the cursor from the `cursor-style` setting.
@@ -6983,6 +7493,7 @@ fn snapshot(
             bg: to_f32(palette.background),
         };
         let mut cells = vec![blank; columns * lines];
+        let mut last_content_row = None;
         for indexed in content.display_iter {
             let line = indexed.point.line.0 + content.display_offset as i32;
             let col = indexed.point.column.0;
@@ -6990,6 +7501,10 @@ fn snapshot(
                 continue;
             }
             let cell = indexed.cell;
+            if cell.c != ' ' && !cell.c.is_control() {
+                let row = line as usize;
+                last_content_row = Some(last_content_row.map_or(row, |prev: usize| prev.max(row)));
+            }
             let selected = content
                 .selection
                 .as_ref()
@@ -7029,6 +7544,12 @@ fn snapshot(
                 marks,
             );
         }
+        let cursor_row = (content.cursor.shape != CursorShape::Hidden)
+            .then(|| {
+                let line = content.cursor.point.line.0 + content.display_offset as i32;
+                (line >= 0 && (line as usize) < lines).then_some(line as usize)
+            })
+            .flatten();
         // Only the focused pane shows a cursor.
         let cursor = (focused && content.cursor.shape != CursorShape::Hidden)
             .then(|| {
@@ -7044,6 +7565,11 @@ fn snapshot(
             cells,
             cursor,
             cursor_kind: cursor_kind_of(content.cursor.shape),
+            history: term.grid().history_size(),
+            display_offset: content.display_offset,
+            alt_screen: term.mode().contains(TermMode::ALT_SCREEN),
+            last_content_row,
+            cursor_row,
         }
     })
 }
@@ -8299,5 +8825,160 @@ mod tests {
         close_btn.emit_clicked();
         pump(40);
         assert!(ui.quitting.get());
+    }
+
+    #[test]
+    fn playback_keys_allow_lock_modifiers_and_ignore_command_mods() {
+        let empty = gdk::ModifierType::empty();
+        let num = gdk::ModifierType::from_bits_retain(1 << 4); // X11 Mod2 (NumLock)
+        let caps = gdk::ModifierType::LOCK_MASK;
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+
+        assert_eq!(
+            playback_key_action(gdk::Key::space, gdk::Key::space, empty),
+            Some(PlaybackKey::TogglePause)
+        );
+        assert_eq!(
+            playback_key_action(gdk::Key::space, gdk::Key::space, num | caps),
+            Some(PlaybackKey::TogglePause)
+        );
+        assert_eq!(
+            playback_key_action(gdk::Key::space, gdk::Key::space, shift),
+            None
+        );
+        assert_eq!(
+            playback_key_action(gdk::Key::r, gdk::Key::r, empty),
+            Some(PlaybackKey::Restart)
+        );
+        assert_eq!(
+            playback_key_action(gdk::Key::R, gdk::Key::R, num | caps | shift),
+            Some(PlaybackKey::Restart)
+        );
+        // Non-Latin layout letter (e.g. Cyrillic) mapped via latin_keyval.
+        assert_eq!(
+            playback_key_action(gdk::Key::Cyrillic_ka, gdk::Key::r, num),
+            Some(PlaybackKey::Restart)
+        );
+        assert_eq!(playback_key_action(gdk::Key::r, gdk::Key::r, ctrl), None);
+    }
+
+    #[test]
+    fn compute_replay_viewport_tracks_overflow_and_alt_screen() {
+        // No overflow keeps skip_top at zero.
+        let rv = compute_replay_viewport(24, 24, 10, 0, false, Some(23), Some(23), None);
+        assert_eq!(rv.overflow, 0);
+        assert_eq!(rv.skip_top, 0);
+
+        // Zero visible_lines clamps safely to 1.
+        let rv = compute_replay_viewport(10, 0, 0, 0, false, Some(4), Some(4), None);
+        assert_eq!(rv.visible_lines, 1);
+        assert_eq!(rv.overflow, 9);
+        assert_eq!(rv.skip_top, 4);
+
+        // Empty screen with no content or cursor starts at top.
+        let rv = compute_replay_viewport(30, 24, 0, 0, false, None, None, None);
+        assert_eq!(rv.auto_skip_top, 0);
+        assert_eq!(rv.skip_top, 0);
+
+        // Pinned top above overflow is clamped.
+        let rv = compute_replay_viewport(30, 24, 0, 0, false, Some(29), Some(29), Some(99));
+        assert_eq!(rv.skip_top, 6);
+
+        // Recorded 30 rows played inside 24 visible rows follows the active bottom.
+        let rv = compute_replay_viewport(30, 24, 5, 0, false, Some(27), Some(28), None);
+        assert_eq!(rv.overflow, 6);
+        assert_eq!(rv.auto_skip_top, 5);
+        assert_eq!(rv.skip_top, 5);
+
+        // Scrolling into history resets skip_top to zero.
+        let rv = compute_replay_viewport(30, 24, 5, 2, false, Some(27), Some(28), Some(3));
+        assert_eq!(rv.skip_top, 0);
+
+        // Alt-screen follows the cursor row only, not lower blank/status chrome unless cursor is there.
+        let rv = compute_replay_viewport(30, 24, 0, 0, true, Some(29), Some(10), None);
+        assert_eq!(rv.auto_skip_top, 0);
+        assert_eq!(rv.skip_top, 0);
+        let rv = compute_replay_viewport(30, 24, 0, 0, true, Some(29), Some(27), None);
+        assert_eq!(rv.auto_skip_top, 4);
+        assert_eq!(rv.skip_top, 4);
+    }
+
+    #[test]
+    fn scroll_replay_delta_bridges_grid_overflow_and_history() {
+        let options = SessionOptions {
+            size: Some(TermSize::new(20, 6)),
+            ..SessionOptions::default()
+        };
+        let lines = (0..10)
+            .map(|i| format!("line {i}\r\n"))
+            .collect::<String>()
+            .into_bytes();
+        let session = Session::replay(options, lines).expect("replay session");
+        let history = session.with_term(|t| t.grid().history_size());
+        assert!(history >= 2);
+        let pinned = Cell::new(None);
+
+        // 6 screen lines viewed in 4 visible rows -> overflow = 2.
+        let rv = compute_replay_viewport(6, 4, history, 0, false, Some(5), Some(5), pinned.get());
+        assert_eq!(rv.skip_top, 2);
+
+        // Scroll up 1 stays inside overflow without moving history display_offset.
+        scroll_replay_delta(&session, &pinned, rv, 1);
+        assert_eq!(pinned.get(), Some(1));
+        assert_eq!(session.with_term(|t| t.grid().display_offset()), 0);
+
+        // Scroll up 3 consumes remaining 1 overflow row and moves 2 rows into history.
+        let rv = compute_replay_viewport(6, 4, history, 0, false, Some(5), Some(5), pinned.get());
+        scroll_replay_delta(&session, &pinned, rv, 3);
+        assert_eq!(pinned.get(), Some(0));
+        assert_eq!(session.with_term(|t| t.grid().display_offset()), 2);
+
+        // Exiting history with rest=1 advances skip_top by 1 without snapping to live bottom,
+        // even when scrolled auto_skip_top is bogus (0).
+        let rv = compute_replay_viewport(6, 4, history, 2, false, None, None, pinned.get());
+        assert_eq!(rv.auto_skip_top, 0);
+        scroll_replay_delta(&session, &pinned, rv, -3);
+        assert_eq!(session.with_term(|t| t.grid().display_offset()), 0);
+        assert_eq!(pinned.get(), Some(1));
+
+        // Scrolling down 1 more lands on live auto_skip_top (2) and resumes auto-follow.
+        let live_auto = replay_live_auto_skip_top(&session, 4);
+        assert_eq!(live_auto, 2);
+        let rv = compute_replay_viewport(6, 4, history, 0, false, Some(5), Some(5), pinned.get());
+        scroll_replay_delta(&session, &pinned, rv, -1);
+        assert_eq!(pinned.get(), None);
+
+        // Main screen with auto_skip_top < overflow: scrolling down stays pinned (does not bounce).
+        let rv = compute_replay_viewport(6, 4, 0, 0, false, Some(1), Some(1), None);
+        assert_eq!(rv.auto_skip_top, 0);
+        scroll_replay_delta(&session, &pinned, rv, -1);
+        assert_eq!(pinned.get(), Some(1));
+
+        // Alt-screen with auto_skip_top < overflow: scrolling to overflow stays pinned.
+        let alt_session = Session::replay(
+            SessionOptions {
+                size: Some(TermSize::new(20, 6)),
+                ..SessionOptions::default()
+            },
+            b"\x1b[?1049h\x1b[1;1Htop".to_vec(),
+        )
+        .expect("alt replay session");
+        let alt_pinned = Cell::new(None);
+        let rv = compute_replay_viewport(6, 4, 0, 0, true, None, Some(0), None);
+        assert_eq!(rv.auto_skip_top, 0);
+        scroll_replay_delta(&alt_session, &alt_pinned, rv, -2);
+        assert_eq!(alt_pinned.get(), Some(2));
+
+        // Search reveal math when display_offset > 0 leaves match below visible_lines:
+        // line 5 at display_offset=2, skip_top=0 -> visual_row = 7 >= 4 -> scroll down 4.
+        let rv = compute_replay_viewport(6, 4, history, 2, false, None, None, Some(0));
+        session.scroll(Scroll::Delta(2));
+        let visual_row = 5_i32 + rv.display_offset as i32 - rv.skip_top as i32;
+        assert_eq!(visual_row, 7);
+        let down = visual_row - (rv.visible_lines as i32 - 1);
+        scroll_replay_delta(&session, &pinned, rv, -down);
+        assert_eq!(session.with_term(|t| t.grid().display_offset()), 0);
+        assert_eq!(pinned.get(), None);
     }
 }

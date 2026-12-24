@@ -4384,6 +4384,7 @@ mod tests {
                 focused: true,
                 titles: vec!["Tab".into()],
                 accents: vec![None],
+                playback: vec![false],
                 active: 0,
                 x: 0.0,
                 y: 0.0,

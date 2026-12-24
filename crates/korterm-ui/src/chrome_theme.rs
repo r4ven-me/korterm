@@ -69,6 +69,7 @@ const GTK_ACTIVE_TAB_BG_TOKEN: &str = "#fbfcdd";
 const GTK_ACTIVE_TAB_BORDER_TOKEN: &str = "#fbfcdc";
 const GTK_ACTIVE_TAB_HOVER_BG_TOKEN: &str = "#fbfcdb";
 const GTK_ACTIVE_TAB_HOVER_BORDER_TOKEN: &str = "#fbfcda";
+const MODAL_WARNING_TEXT_TOKEN: &str = "#fbfcd9";
 
 struct Registered {
     css: &'static str,
@@ -399,6 +400,9 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
         }
         MODAL_ERROR_TEXT_TOKEN => {
             return contrast_color(theme.ansi[1], &panel_surfaces, 4.5);
+        }
+        MODAL_WARNING_TEXT_TOKEN => {
+            return contrast_color(theme.ansi[3], &panel_surfaces, 4.5);
         }
         MODAL_DESTRUCTIVE_HOVER_TEXT_TOKEN => {
             let base = theme.from_nord_neutral(parse_rgb("#2e3440"));

@@ -672,6 +672,7 @@ mod tests {
             "device-desktop",
             "dots-vertical",
             "edit",
+            "eye",
             "file-text",
             "folder",
             "folder-open",

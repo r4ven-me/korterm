@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add aligned column headers, explicit status labels (`recording…`, `exit 0`, `exit N`, `stopped`), and status/flags tooltips to the Session recordings browser.
+- Fix playback output extending below the pane when a recording is taller than the current viewport (such as when opening the tab strip and playback bar), hide the blinking input cursor on read-only playback tabs, mark playback tabs with a play icon and accent stripe, and add a playback controls bar with Pause/Resume (`Space`) and Replay (`R`).
+
 ## 0.9.21
 
 - Open quick-command group popovers above the bar instead of below it.
