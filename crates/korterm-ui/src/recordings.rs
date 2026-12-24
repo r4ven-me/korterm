@@ -16,7 +16,7 @@ use gtk4::glib::object::ObjectExt;
 use gtk4::glib::WeakRef;
 use gtk4::prelude::*;
 use gtk4::{gdk, pango};
-use korterm_core::{ReplayStatus, TermSize};
+use korterm_core::TermSize;
 use korterm_record::Session;
 
 use crate::i18n::{is_russian, text};
@@ -60,87 +60,6 @@ window.korterm-modal-window .recordings label.recording-failed,
     min-height: 28px;
     padding: 4px 10px;
     margin: 0;
-}
-"#;
-
-const PLAYBACK_BAR_STYLE: &str = r#"
-.playback-bar {
-    background-color: #3b4252;
-    color: #fdfdfd;
-    border: 1px solid #4c566a;
-    border-radius: 10px;
-    padding: 4px 10px;
-    margin: 2px 6px 4px 6px;
-}
-paned.hosts-shown .playback-bar {
-    margin-left: 2px;
-}
-paned.ai-shown .playback-bar {
-    margin-right: 2px;
-}
-.playback-bar .playback-badge {
-    background-color: #343b49;
-    border: 1px solid #4c566a;
-    border-radius: 7px;
-    padding: 2px 8px;
-}
-.playback-bar .playback-badge-icon {
-    color: #fbfdf6;
-}
-.playback-bar .playback-badge-label {
-    color: #fdfdfd;
-    font-weight: 600;
-    font-size: 0.9em;
-}
-.playback-bar .playback-status {
-    color: #fbfdf3;
-    font-size: 0.9em;
-}
-.playback-bar button,
-.playback-bar button:backdrop {
-    background-image: none;
-    border-image: none;
-    box-shadow: none;
-    background-color: #434c5e;
-    color: #fdfdfd;
-    border: 1px solid #4c566a;
-    border-radius: 7px;
-    min-height: 28px;
-    min-width: 26px;
-    padding: 2px 10px;
-}
-.playback-bar button label,
-.playback-bar button image {
-    color: inherit;
-}
-.playback-bar button:hover {
-    background-color: #4c566a;
-    border-color: #88c0d0;
-    color: #fdfdfd;
-}
-.playback-bar button:active {
-    background-color: #2e3440;
-    border-color: #88c0d0;
-    color: #fdfdfd;
-}
-.playback-bar button:disabled {
-    opacity: 0.45;
-}
-.playback-bar button.playback-replay-primary,
-.playback-bar button.playback-replay-primary:backdrop {
-    background-color: #88c0d0;
-    border-color: #88c0d0;
-    color: #fbfdf7;
-}
-.playback-bar button.playback-replay-primary:hover {
-    background-color: #8fbcbb;
-    border-color: #8fbcbb;
-    color: #fbfdf1;
-}
-.playback-bar button.playback-replay-primary:active {
-    background-color: #81a1c1;
-    border-color: #81a1c1;
-    color: #fbfce9;
 }
 "#;
 
@@ -207,172 +126,6 @@ fn build_header_row(groups: &ColumnGroups) -> gtk4::Box {
     header
 }
 
-pub(crate) fn format_playback_duration(duration: Duration) -> String {
-    let total = duration.as_secs();
-    let hours = total / 3600;
-    let minutes = (total % 3600) / 60;
-    let seconds = total % 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{minutes:02}:{seconds:02}")
-    }
-}
-
-pub(crate) fn playback_status_label(status: ReplayStatus) -> String {
-    let state = if status.finished {
-        text("Finished", "Завершено")
-    } else if status.paused {
-        text("Paused", "Пауза")
-    } else {
-        text("Playing", "Воспроизведение")
-    };
-    format!(
-        "{state} · {} / {}",
-        format_playback_duration(status.position),
-        format_playback_duration(status.duration)
-    )
-}
-
-type PlaybackBarKey = (bool, bool, u64, u64);
-
-#[derive(Clone)]
-pub(crate) struct PlaybackBar {
-    pub widget: gtk4::Box,
-    status: gtk4::Label,
-    pause: gtk4::Button,
-    replay: gtk4::Button,
-    last_state: Rc<std::cell::Cell<Option<PlaybackBarKey>>>,
-}
-
-impl PlaybackBar {
-    pub(crate) fn new(
-        on_toggle_pause: impl Fn() + 'static,
-        on_replay: impl Fn() + 'static,
-    ) -> Self {
-        crate::chrome_theme::register_terminal(PLAYBACK_BAR_STYLE);
-        let widget = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        widget.add_css_class("playback-bar");
-        widget.set_visible(false);
-
-        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        row.set_hexpand(true);
-
-        let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-        badge.add_css_class("playback-badge");
-        badge.set_valign(gtk4::Align::Center);
-        let badge_icon = crate::tabler_icons::role_image("eye", crate::tabler_icons::Role::Compact)
-            .expect("bundled eye icon");
-        badge_icon.add_css_class("playback-badge-icon");
-        let badge_label = gtk4::Label::new(Some(text(
-            "Read-only playback",
-            "Воспроизведение · только чтение",
-        )));
-        badge_label.add_css_class("playback-badge-label");
-        badge_label.set_ellipsize(pango::EllipsizeMode::End);
-        badge.append(&badge_icon);
-        badge.append(&badge_label);
-        row.append(&badge);
-
-        let status = gtk4::Label::new(None);
-        status.add_css_class("playback-status");
-        status.set_xalign(0.0);
-        status.set_ellipsize(pango::EllipsizeMode::End);
-        row.append(&status);
-
-        let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-        spacer.set_hexpand(true);
-        row.append(&spacer);
-
-        let pause = gtk4::Button::with_label(text("Pause", "Пауза"));
-        pause.set_focusable(false);
-        pause.set_focus_on_click(false);
-        pause.set_size_request(26, 28);
-        crate::chrome::set_tooltip(
-            &pause,
-            text(
-                "Pause or resume playback (Space)",
-                "Пауза или продолжение воспроизведения (Пробел)",
-            ),
-        );
-        pause.connect_clicked(move |_| on_toggle_pause());
-        row.append(&pause);
-
-        let replay = gtk4::Button::new();
-        replay.set_focusable(false);
-        replay.set_focus_on_click(false);
-        replay.set_size_request(26, 28);
-        let replay_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
-        replay_row.append(
-            &crate::tabler_icons::role_image("refresh", crate::tabler_icons::Role::Compact)
-                .expect("bundled refresh icon"),
-        );
-        replay_row.append(&gtk4::Label::new(Some(text("Replay", "Проиграть ещё раз"))));
-        replay.set_child(Some(&replay_row));
-        crate::chrome::set_tooltip(
-            &replay,
-            text(
-                "Replay recording from the start (R)",
-                "Проиграть запись с самого начала (R)",
-            ),
-        );
-        replay.connect_clicked(move |_| on_replay());
-        row.append(&replay);
-
-        let scroll = gtk4::ScrolledWindow::builder()
-            .child(&row)
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .propagate_natural_width(false)
-            .hexpand(true)
-            .build();
-        widget.append(&scroll);
-
-        Self {
-            widget,
-            status,
-            pause,
-            replay,
-            last_state: Rc::new(std::cell::Cell::new(None)),
-        }
-    }
-
-    pub(crate) fn sync(&self, status: Option<ReplayStatus>) {
-        let Some(st) = status else {
-            if self.widget.is_visible() {
-                self.widget.set_visible(false);
-            }
-            self.last_state.set(None);
-            return;
-        };
-        if !self.widget.is_visible() {
-            self.widget.set_visible(true);
-        }
-        let key = (
-            st.paused,
-            st.finished,
-            st.position.as_secs(),
-            st.duration.as_secs(),
-        );
-        if self.last_state.replace(Some(key)) == Some(key) {
-            return;
-        }
-        self.status.set_text(&playback_status_label(st));
-        self.pause.set_label(if st.paused {
-            text("Resume", "Продолжить")
-        } else {
-            text("Pause", "Пауза")
-        });
-        self.pause.set_sensitive(!st.finished);
-        if st.finished {
-            self.replay.add_css_class("playback-replay-primary");
-        } else {
-            self.replay.remove_css_class("playback-replay-primary");
-        }
-    }
-}
-
 fn install_style() {
     crate::chrome_theme::register(STYLE);
 }
@@ -390,8 +143,6 @@ pub fn open(ui: &Rc<Ui>) {
         .application(&ui.app)
         .transient_for(&ui.window)
         .title(text("Session recordings", "Записи сеансов"))
-        .default_width(780)
-        .default_height(420)
         .build()
         .upcast();
 
@@ -406,6 +157,7 @@ pub fn open(ui: &Rc<Ui>) {
     let scroll = gtk4::ScrolledWindow::builder()
         .child(&table)
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .overlay_scrolling(false)
         .vexpand(true)
         .build();
 
@@ -507,6 +259,11 @@ pub fn open(ui: &Rc<Ui>) {
     window.set_child(Some(&column));
 
     rebuild(&list, &window, &groups, ui);
+    let (screen_width, screen_height) =
+        crate::plugins::monitor_work_bounds(Some(ui.window.upcast_ref()));
+    let (width, height) =
+        browser_initial_size(&column, &table, &scroll, screen_width, screen_height);
+    window.set_default_size(width, height);
     {
         let list = list.downgrade();
         let window = window.downgrade();
@@ -528,6 +285,27 @@ pub fn open(ui: &Rc<Ui>) {
     window.connect_destroy(cleanup_browser);
     OPEN.with(|weak| weak.set(Some(&window)));
     window.present();
+}
+
+fn browser_initial_size(
+    column: &gtk4::Box,
+    table: &gtk4::Box,
+    scroll: &gtk4::ScrolledWindow,
+    screen_width: i32,
+    screen_height: i32,
+) -> (i32, i32) {
+    let (_, table_width, _, _) = table.measure(gtk4::Orientation::Horizontal, -1);
+    let (_, scrollbar_width, _, _) = scroll
+        .vscrollbar()
+        .measure(gtk4::Orientation::Horizontal, -1);
+    let width = (table_width + scrollbar_width)
+        .max(780)
+        .min((screen_width - 48).max(1));
+    // Include all rows in the natural height estimate without imposing it as a minimum.
+    scroll.set_propagate_natural_height(true);
+    let (_, height, _, _) = column.measure(gtk4::Orientation::Vertical, width);
+    scroll.set_propagate_natural_height(false);
+    (width, height.max(420).min((screen_height - 96).max(1)))
 }
 
 /// Reads the index again and shows what it holds, newest first. `parent` is where an error, the
@@ -1441,40 +1219,33 @@ mod tests {
     }
 
     #[test]
-    fn playback_duration_and_status_label_format_cleanly() {
-        assert_eq!(format_playback_duration(Duration::from_secs(0)), "00:00");
-        assert_eq!(format_playback_duration(Duration::from_secs(75)), "01:15");
+    #[ignore = "requires GTK display"]
+    fn gtk_recordings_browser_size_fits_content_up_to_monitor_bounds() {
+        gtk4::init().unwrap();
+        let table = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        table.set_size_request(860, 500);
+        let scroll = gtk4::ScrolledWindow::builder()
+            .child(&table)
+            .overlay_scrolling(false)
+            .build();
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let heading = gtk4::Label::new(None);
+        heading.set_size_request(-1, 60);
+        column.append(&heading);
+        column.append(&scroll);
+
+        let (width, height) = browser_initial_size(&column, &table, &scroll, 1280, 900);
+        assert!(width >= 860);
+        assert!(height >= 560);
         assert_eq!(
-            format_playback_duration(Duration::from_secs(3661)),
-            "1:01:01"
+            browser_initial_size(&column, &table, &scroll, 800, 600),
+            (752, 504)
         );
-        let status = ReplayStatus {
-            position: Duration::from_secs(4),
-            duration: Duration::from_secs(10),
-            paused: false,
-            finished: false,
-            next_event: 1,
-        };
-        assert_eq!(playback_status_label(status), "Playing · 00:04 / 00:10");
-        assert_eq!(
-            playback_status_label(ReplayStatus {
-                paused: true,
-                ..status
-            }),
-            "Paused · 00:04 / 00:10"
-        );
-        assert_eq!(
-            playback_status_label(ReplayStatus {
-                position: Duration::from_secs(10),
-                finished: true,
-                ..status
-            }),
-            "Finished · 00:10 / 00:10"
-        );
+        assert!(!scroll.propagates_natural_height());
     }
 
     #[test]
-    fn playback_and_recordings_styles_use_contrast_tokens() {
+    fn recordings_styles_use_contrast_tokens() {
         fn prop(css: &str, selector: &str, key: &str) -> String {
             let start = css.find(selector).unwrap_or_else(|| panic!("{selector}"));
             let open = start + css[start..].find('{').unwrap();
@@ -1514,29 +1285,8 @@ mod tests {
         }
 
         assert!(STYLE.contains("padding: 0;"));
-        assert!(
-            PLAYBACK_BAR_STYLE.contains("paned.hosts-shown .playback-bar {\n    margin-left: 2px;")
-        );
-        assert!(
-            PLAYBACK_BAR_STYLE.contains("paned.ai-shown .playback-bar {\n    margin-right: 2px;")
-        );
-        let hover_pos = PLAYBACK_BAR_STYLE
-            .find(".playback-bar button.playback-replay-primary:hover")
-            .unwrap();
-        let active_pos = PLAYBACK_BAR_STYLE
-            .find(".playback-bar button.playback-replay-primary:active")
-            .unwrap();
-        assert!(active_pos > hover_pos);
-
         for theme in korterm_render::Theme::builtin() {
             let rec_css = crate::chrome_theme::recolor(STYLE, &theme);
-            let bar_css = crate::chrome_theme::recolor(PLAYBACK_BAR_STYLE, &theme);
-            let bar_bg = prop(&bar_css, ".playback-bar {", "background-color");
-            let badge_bg = prop(
-                &bar_css,
-                ".playback-bar .playback-badge {",
-                "background-color",
-            );
             let panel_surfaces = ["#2e3440", "#343b49", "#3b4252", "#434c5e"]
                 .map(|hex| crate::chrome_theme::recolor(hex, &theme));
             for (sel, min) in [
@@ -1553,36 +1303,6 @@ mod tests {
                         ratio(&fg, bg)
                     );
                 }
-            }
-            for (fg_sel, bg_val, min) in [
-                (".playback-bar .playback-badge-label {", &badge_bg, 4.5),
-                (".playback-bar .playback-badge-icon {", &badge_bg, 3.0),
-                (".playback-bar .playback-status {", &bar_bg, 4.5),
-            ] {
-                let fg = prop(&bar_css, fg_sel, "color");
-                assert!(
-                    ratio(&fg, bg_val) >= min,
-                    "{} {fg_sel}: {fg} on {bg_val} = {:.2}",
-                    theme.name,
-                    ratio(&fg, bg_val)
-                );
-            }
-            for sel in [
-                ".playback-bar button,\n.playback-bar button:backdrop {",
-                ".playback-bar button:hover {",
-                ".playback-bar button:active {",
-                ".playback-bar button.playback-replay-primary,\n.playback-bar button.playback-replay-primary:backdrop {",
-                ".playback-bar button.playback-replay-primary:hover {",
-                ".playback-bar button.playback-replay-primary:active {",
-            ] {
-                let fg = prop(&bar_css, sel, "color");
-                let bg = prop(&bar_css, sel, "background-color");
-                assert!(
-                    ratio(&fg, &bg) >= 4.5,
-                    "{} {sel}: {fg} on {bg} = {:.2}",
-                    theme.name,
-                    ratio(&fg, &bg)
-                );
             }
         }
     }

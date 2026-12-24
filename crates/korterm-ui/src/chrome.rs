@@ -315,6 +315,29 @@ window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active:hov
     background-color: #434c5e;
     color: #fbfdff;
 }
+.session-strip .session-tab-group > button.playback-action {
+    border-radius: 0;
+    color: #fbfdfe;
+}
+.session-strip .session-tab-group.tab-active > button.playback-action {
+    color: #fbfdff;
+}
+.session-strip .session-tab-group > button.playback-action image {
+    color: inherit;
+}
+.session-strip .session-tab-group > button.playback-action:not(:disabled) {
+    background-color: alpha(#81a1c1, 0.12);
+    opacity: 1;
+}
+.session-strip .session-tab-group > button.playback-action:not(:disabled) image {
+    opacity: 1;
+}
+.session-strip .session-tab-group > button.playback-action:hover:not(:disabled) {
+    background-color: alpha(#81a1c1, 0.26);
+}
+.session-strip .session-tab-group > button.playback-action:active:not(:disabled) {
+    background-color: alpha(#81a1c1, 0.36);
+}
 .session-strip .session-tab-group > button.tab-close {
     border-radius: 0 7px 7px 0;
     color: #fbfdfb;
@@ -659,8 +682,8 @@ pub struct RowPlacement {
     /// A colour (`#rrggbb`) for the stripe along the bottom of each tab, for the tabs that have
     /// one; parallel to `titles`.
     pub accents: Vec<Option<String>>,
-    /// Whether each entry is a read-only recording playback tab; parallel to `titles`.
-    pub playback: Vec<bool>,
+    /// Stable IDs of read-only recording playback tabs; parallel to `titles`.
+    pub playback: Vec<Option<u64>>,
     pub active: usize,
     pub x: f64,
     pub y: f64,
@@ -729,6 +752,7 @@ pub struct TabActions {
     pub detach: Rc<dyn Fn(usize, usize)>,
     pub select: Rc<dyn Fn(usize, usize)>,
     pub close: Rc<dyn Fn(usize, usize)>,
+    pub(crate) playback: Rc<dyn Fn(usize, u64, crate::PlaybackKey)>,
     pub double_click_empty_new_tab: bool,
     pub middle_click_tab_close: bool,
     /// Group, tab index and the new name; an empty name restores the automatic title.
@@ -770,6 +794,7 @@ struct RowWidgets {
     boundaries: Vec<(usize, usize)>,
     stacks: Vec<Option<u64>>,
     active: usize,
+    playback: Vec<PlaybackControls>,
 }
 type RowList = Rc<RefCell<Vec<RowWidgets>>>;
 
@@ -1291,7 +1316,7 @@ impl Chrome {
             self.actives
                 .borrow_mut()
                 .push((placement.group, placement.active));
-            let row = build_row(
+            let (row, playback) = build_row(
                 &placement,
                 expanded.contains(&(placement.session, placement.group)),
                 &actions,
@@ -1323,7 +1348,19 @@ impl Chrome {
                 boundaries: placement.boundaries,
                 stacks: placement.stacks,
                 active: placement.active,
+                playback,
             });
+        }
+    }
+
+    pub(crate) fn sync_playback_controls(
+        &self,
+        status: impl Fn(usize, u64) -> Option<korterm_core::ReplayStatus>,
+    ) {
+        for row in self.rows.borrow().iter() {
+            for controls in &row.playback {
+                controls.sync(status(row.key.1, controls.id));
+            }
         }
     }
 }
@@ -1528,6 +1565,120 @@ fn connect_tab_selection(
     });
 }
 
+#[derive(Clone)]
+struct PlaybackControls {
+    id: u64,
+    pause: gtk4::Button,
+    replay: gtk4::Button,
+    state: Cell<Option<(bool, bool)>>,
+    progress: Cell<Option<(bool, bool, u64, u64)>>,
+}
+
+impl PlaybackControls {
+    fn new(group: usize, id: u64, actions: &TabActions) -> Self {
+        let button = |icon, action| {
+            let button =
+                crate::tabler_icons::named_role_button(icon, crate::tabler_icons::Role::Action);
+            button.add_css_class("flat");
+            button.add_css_class("strip-icon");
+            button.add_css_class("playback-action");
+            button.set_size_request(28, tab_height().ceil() as i32);
+            button.set_focus_on_click(false);
+            let playback = Rc::clone(&actions.playback);
+            button.connect_clicked(move |_| playback(group, id, action));
+            button
+        };
+        let controls = Self {
+            id,
+            pause: button(
+                "media-playback-pause-symbolic",
+                crate::PlaybackKey::TogglePause,
+            ),
+            replay: button(
+                "korterm-tabler-refresh-symbolic",
+                crate::PlaybackKey::Restart,
+            ),
+            state: Cell::new(None),
+            progress: Cell::new(None),
+        };
+        controls.pause.set_sensitive(false);
+        controls.replay.set_sensitive(false);
+        let hint = crate::i18n::text(
+            "Replay recording from the start",
+            "Проиграть запись с начала",
+        );
+        set_tooltip(&controls.replay, hint);
+        controls
+            .replay
+            .update_property(&[gtk4::accessible::Property::Label(hint)]);
+        controls
+    }
+
+    fn sync(&self, status: Option<korterm_core::ReplayStatus>) {
+        let progress = status.map(|st| {
+            (
+                st.paused,
+                st.finished,
+                st.position.as_secs(),
+                st.duration.as_secs(),
+            )
+        });
+        if self.progress.replace(progress) != progress {
+            let action = crate::i18n::text(
+                "Replay recording from the start",
+                "Проиграть запись с начала",
+            );
+            if let Some((paused, finished, position, duration)) = progress {
+                let format_time = |seconds: u64| format!("{}:{:02}", seconds / 60, seconds % 60);
+                let state = if finished {
+                    crate::i18n::text("Finished", "Завершено")
+                } else if paused {
+                    crate::i18n::text("Paused", "Пауза")
+                } else {
+                    crate::i18n::text("Read-only playback", "Воспроизведение только для чтения")
+                };
+                let detail = format!(
+                    "{state} · {} / {}",
+                    format_time(position),
+                    format_time(duration)
+                );
+                self.replay
+                    .set_tooltip_text(Some(&format!("{action}\n{detail}")));
+                self.replay
+                    .update_property(&[gtk4::accessible::Property::Description(&detail)]);
+            } else {
+                self.replay.set_tooltip_text(Some(action));
+                self.replay
+                    .update_property(&[gtk4::accessible::Property::Description("")]);
+            }
+        }
+        let state = status.map(|status| (status.paused, status.finished));
+        if self.state.replace(state) == state {
+            return;
+        }
+        self.replay.set_sensitive(state.is_some());
+        let (paused, finished) = state.unwrap_or((false, true));
+        self.pause.set_sensitive(!finished);
+        let (icon, hint) = if paused && !finished {
+            (
+                "korterm-tabler-player-play-symbolic",
+                crate::i18n::text("Resume playback", "Продолжить воспроизведение"),
+            )
+        } else {
+            (
+                "media-playback-pause-symbolic",
+                crate::i18n::text("Pause playback", "Приостановить воспроизведение"),
+            )
+        };
+        if let Some(image) = self.pause.child().and_downcast::<gtk4::Image>() {
+            image.set_icon_name(Some(icon));
+        }
+        set_tooltip(&self.pause, hint);
+        self.pause
+            .update_property(&[gtk4::accessible::Property::Label(hint)]);
+    }
+}
+
 /// One tab row: a tab per tab of the group, and a drag that moves tabs between rows.
 #[allow(clippy::too_many_arguments)] // Keep the row's shared GTK state explicit.
 fn build_row(
@@ -1541,8 +1692,9 @@ fn build_row(
     dragging: &Rc<Cell<bool>>,
     signature: &Rc<RefCell<String>>,
     state: &EditState,
-) -> gtk4::Box {
+) -> (gtk4::Box, Vec<PlaybackControls>) {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let mut playback = Vec::new();
     // The tabs sit in a list that scrolls sideways when they do not fit; the new-tab button stays
     // at the right end of the row.
     let list = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -1584,8 +1736,7 @@ fn build_row(
 
         let count = placement.counts.get(visual).copied().unwrap_or(1);
         let (text, tooltip) = tab_label(visual, title, stack, count);
-        let is_playback =
-            stack.is_none() && placement.playback.get(visual).copied().unwrap_or(false);
+        let playback_id = placement.playback.get(visual).copied().flatten();
         let label = gtk4::ToggleButton::with_label(&text);
         if stack.is_some() {
             let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
@@ -1600,7 +1751,7 @@ fn build_row(
             );
             content.append(&gtk4::Label::new(Some(&text)));
             label.set_child(Some(&content));
-        } else if is_playback {
+        } else if playback_id.is_some() {
             tab.add_css_class("tab-playback");
             let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
             content.append(
@@ -1621,6 +1772,12 @@ fn build_row(
         label.set_active(selected);
         label.add_css_class("flat");
         label.add_css_class("session-tab");
+        if playback_id.is_some() {
+            label.update_property(&[gtk4::accessible::Property::Description(crate::i18n::text(
+                "Read-only playback",
+                "Воспроизведение только для чтения",
+            ))]);
+        }
         set_tooltip(&label, &tooltip);
         connect_tab_selection(&label, selected, group, index, Rc::clone(&actions.select));
         {
@@ -1683,6 +1840,12 @@ fn build_row(
             close_button.connect_clicked(move |_| close(group, index));
         }
         tab.append(&label);
+        if let Some(id) = playback_id {
+            let controls = PlaybackControls::new(group, id, actions);
+            tab.append(&controls.pause);
+            tab.append(&controls.replay);
+            playback.push(controls);
+        }
         tab.append(&close_button);
         add_tab_menu(
             &label,
@@ -1830,7 +1993,7 @@ fn build_row(
         dragging.clone(),
         signature.clone(),
     );
-    row
+    (row, playback)
 }
 
 /// What the session buttons in the header do.
@@ -3494,6 +3657,7 @@ impl TabActions {
             detach: Rc::new(|_, _| {}),
             select: Rc::new(|_, _| {}),
             close: Rc::new(|_, _| {}),
+            playback: Rc::new(|_, _, _| {}),
             double_click_empty_new_tab: false,
             middle_click_tab_close: false,
             rename: Rc::new(|_, _, _| {}),
@@ -3997,7 +4161,7 @@ mod tests {
                         vec![None; 8]
                     },
                     accents: vec![None; 8],
-                    playback: vec![false; 8],
+                    playback: vec![None; 8],
                     active: 0,
                     x: 0.0,
                     y: level_number as f64 * f64::from(lower_tab_row_offset(1.0)),
@@ -4031,6 +4195,7 @@ mod tests {
             color_stack: Rc::new(|_, _, _| {}),
             ungroup_stack: Rc::new(|_, _| {}),
             detach: Rc::new(|_, _| {}),
+            playback: Rc::new(|_, _, _| {}),
             double_click_empty_new_tab: false,
             middle_click_tab_close: false,
             drop: {
@@ -4848,7 +5013,7 @@ mod tests {
             focused: true,
             titles: vec!["a".into(), "b".into()],
             accents,
-            playback: vec![false; 2],
+            playback: vec![None; 2],
             active: 1,
             x,
             y: 4.0,
@@ -5011,6 +5176,72 @@ mod tests {
         assert_eq!(tab_height() + 14.0, tab_row_height(0.0));
         assert!(tab_height() >= 28.0);
         assert!(STYLE.contains("padding: 3px 6px;"));
+    }
+
+    #[test]
+    #[ignore = "requires GTK display"]
+    fn gtk_playback_controls_follow_their_tab_and_update_in_place() {
+        gtk4::init().unwrap();
+        let chrome = Chrome::new();
+        let invoked = Rc::new(Cell::new(None));
+        let actions = TabActions {
+            playback: {
+                let invoked = Rc::clone(&invoked);
+                Rc::new(move |group, id, action| invoked.set(Some((group, id, action))))
+            },
+            ..TabActions::inert()
+        };
+        let mut row = placement(0.0, 400.0, vec![None; 2]);
+        row.playback[1] = Some(42);
+        let group = row.group;
+        chrome.set_rows(vec![row], actions);
+        let status = korterm_core::ReplayStatus {
+            position: Duration::ZERO,
+            duration: Duration::from_secs(3),
+            paused: false,
+            finished: false,
+            next_event: 0,
+        };
+        chrome.sync_playback_controls(|g, id| {
+            assert_eq!((g, id), (group, 42));
+            Some(status)
+        });
+        let pause = chrome.rows.borrow()[0].playback[0].pause.clone();
+        let replay = chrome.rows.borrow()[0].playback[0].replay.clone();
+        assert!(pause.is_sensitive());
+        assert!(pause.tooltip_text().is_some());
+        assert_eq!(
+            pause.next_sibling().as_ref(),
+            Some(replay.upcast_ref::<gtk4::Widget>())
+        );
+        pause.emit_clicked();
+        assert_eq!(
+            invoked.get(),
+            Some((group, 42, crate::PlaybackKey::TogglePause))
+        );
+        chrome.sync_playback_controls(|_, _| {
+            Some(korterm_core::ReplayStatus {
+                paused: true,
+                ..status
+            })
+        });
+        let image = pause.child().and_downcast::<gtk4::Image>().unwrap();
+        assert_eq!(
+            image.icon_name().as_deref(),
+            Some("korterm-tabler-player-play-symbolic")
+        );
+        chrome.sync_playback_controls(|_, _| {
+            Some(korterm_core::ReplayStatus {
+                finished: true,
+                ..status
+            })
+        });
+        assert!(!pause.is_sensitive());
+        replay.emit_clicked();
+        assert_eq!(
+            invoked.get(),
+            Some((group, 42, crate::PlaybackKey::Restart))
+        );
     }
 
     #[test]

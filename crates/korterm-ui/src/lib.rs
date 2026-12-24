@@ -1364,30 +1364,6 @@ fn open_window(
     column.add_css_class("terminal-column");
     column.append(&find_bar.widget);
     column.append(&chrome.rows_layer);
-    let playback_owner: Rc<RefCell<Weak<Ui>>> = Rc::new(RefCell::new(Weak::new()));
-    let playback_bar = {
-        let pause_owner = Rc::clone(&playback_owner);
-        let replay_owner = Rc::clone(&playback_owner);
-        recordings::PlaybackBar::new(
-            move || {
-                if let Some(ui) = pause_owner.borrow().upgrade() {
-                    ui.toggle_active_playback_pause();
-                    if !ui.quitting.get() {
-                        ui.area.grab_focus();
-                    }
-                }
-            },
-            move || {
-                if let Some(ui) = replay_owner.borrow().upgrade() {
-                    ui.restart_active_playback();
-                    if !ui.quitting.get() {
-                        ui.area.grab_focus();
-                    }
-                }
-            },
-        )
-    };
-    column.append(&playback_bar.widget);
     // The quick commands bar runs under the terminal, not under the host panel.
     let quick = quick_bar::QuickBar::new();
     column.append(&quick.widget);
@@ -1657,7 +1633,6 @@ fn open_window(
         refresh_pending: Cell::new(false),
         find_bar: find_bar.clone(),
         ended_bar: ended_bar.clone(),
-        playback_bar: playback_bar.clone(),
         hosts: hosts.clone(),
         quick: quick.clone(),
         ai: ai.clone(),
@@ -1667,7 +1642,6 @@ fn open_window(
         windows: Rc::downgrade(windows),
     });
     windows.borrow_mut().push(Rc::clone(&ui));
-    *playback_owner.borrow_mut() = Rc::downgrade(&ui);
     RECORD_WINDOWS.with(|slot| *slot.borrow_mut() = Rc::downgrade(windows));
     ui.build_ended_bar();
     session_restore::attach_restore_controls(&ui);
@@ -1883,21 +1857,7 @@ fn open_window(
         });
         window.add_action(&action);
     }
-    {
-        // The tab rows follow the size of the terminal area. GTK also reports a resize when a
-        // popover opens and closes, with the same size; that must not rebuild anything.
-        let ui = Rc::downgrade(&ui);
-        let last = Cell::new((0, 0));
-        area.connect_resize(move |area, _, _| {
-            let size = (area.width(), area.height());
-            if last.replace(size) == size {
-                return;
-            }
-            if let Some(ui) = ui.upgrade() {
-                ui.request_refresh();
-            }
-        });
-    }
+
     {
         // Removed once GTK has finished with the window, not while it is still being destroyed.
         let windows = Rc::downgrade(windows);
@@ -2054,16 +2014,16 @@ fn open_window(
 
     {
         let terminal = Rc::clone(&terminal);
-        area.connect_resize(move |area, _width, _height| {
-            let (logical_w, logical_h) = (area.width(), area.height());
-            if logical_w <= 0 || logical_h <= 0 {
+        let ui = Rc::downgrade(&ui);
+        area.connect_resize(move |area, width, height| {
+            if width <= 0 || height <= 0 {
                 return;
             }
             let mut t = terminal.borrow_mut();
             let scale = (area.scale_factor() as f32).max(1.0);
-            let viewport = [logical_w as f32 * scale, logical_h as f32 * scale];
-            // GTK also emits `resize` with the same dimensions when popovers open or close;
-            // `refresh()` already fits the grid whenever it updates `t.viewport`.
+            // GTK passes the framebuffer dimensions here, already in device pixels.
+            let viewport = [width as f32, height as f32];
+            // GTK also emits `resize` with the same dimensions when popovers open or close.
             if scale == t.scale && viewport == t.viewport {
                 return;
             }
@@ -2077,6 +2037,9 @@ fn open_window(
             t.viewport = viewport;
             fit_grid(&mut t);
             drop(t);
+            if let Some(ui) = ui.upgrade() {
+                ui.request_refresh();
+            }
             area.queue_render();
         });
     }
@@ -2094,13 +2057,9 @@ fn open_window(
         let column_style = Rc::new(RefCell::new(column_style));
         let terminal = Rc::clone(&terminal);
         area.connect_render(move |area, _context| {
-            let viewport = [
-                area.width() as f32 * area.scale_factor() as f32,
-                area.height() as f32 * area.scale_factor() as f32,
-            ];
             let background = {
                 let mut t = terminal.borrow_mut();
-                draw(&mut t, viewport);
+                draw(&mut t);
                 t.palette.background
             };
             // The column holding the terminal takes the terminal's background, so the rounded
@@ -2154,22 +2113,18 @@ fn open_window(
             };
             let now = Instant::now();
             let elapsed = now.saturating_duration_since(previous.replace(now));
-            let active_replay = {
-                let t = ui.terminal.borrow();
-                for (_, _, tabs) in t.all_group_tabs() {
-                    for tab in tabs {
-                        for pane in &tab.panes {
-                            if pane.session.is_replay() {
-                                let _ = pane.session.advance_replay(elapsed);
-                            }
+            let t = ui.terminal.borrow();
+            for (_, _, tabs) in t.all_group_tabs() {
+                for tab in tabs {
+                    for pane in &tab.panes {
+                        if pane.session.is_replay() {
+                            let _ = pane.session.advance_replay(elapsed);
                         }
                     }
                 }
-                t.focused_pane().session.is_replay()
-            };
-            if active_replay {
-                ui.sync_playback_bar();
             }
+            drop(t);
+            ui.sync_playback_controls();
             glib::ControlFlow::Continue
         });
     }
@@ -2190,8 +2145,16 @@ fn open_window(
             }
             // Function keys are the exception: they type nothing, and F3 must hide the host list
             // even from its own search field.
-            let in_text_field = gtk4::prelude::GtkWindowExt::focus(&window)
-                .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
+            let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+            if focus
+                .as_ref()
+                .is_some_and(|w| w.has_css_class("playback-action"))
+            {
+                // Let GTK handle button activation and navigation, not terminal input.
+                return glib::Propagation::Proceed;
+            }
+            let in_text_field =
+                focus.is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
             if in_text_field && !shortcut::is_function_key(keyval) {
                 return glib::Propagation::Proceed;
             }
@@ -2202,12 +2165,12 @@ fn open_window(
                     match playback_key_action(keyval, latin, state) {
                         Some(PlaybackKey::TogglePause) => {
                             if !status.finished {
-                                ui.toggle_active_playback_pause();
+                                ui.control_active_playback(PlaybackKey::TogglePause);
                             }
                             return glib::Propagation::Stop;
                         }
                         Some(PlaybackKey::Restart) => {
-                            ui.restart_active_playback();
+                            ui.control_active_playback(PlaybackKey::Restart);
                             return glib::Propagation::Stop;
                         }
                         None => {}
@@ -2727,8 +2690,7 @@ struct Ui {
     find_bar: find::Bar,
     /// Buttons over the terminal for a pane whose ssh ended (see `Pane::exited`).
     ended_bar: gtk4::Box,
-    /// Read-only controls bar shown while a recording playback pane is focused.
-    playback_bar: recordings::PlaybackBar,
+
     /// The SSH hosts side panel.
     hosts: hosts_panel::HostsPanel,
     /// The quick commands bar under the terminal.
@@ -3214,12 +3176,6 @@ impl Ui {
         self.sync_recording();
         let (title, placements) = {
             let mut t = self.terminal.borrow_mut();
-            // The rows are laid out from the area's size as GTK has it now, which may be newer
-            // than the size the terminal last saw.
-            let (width, height) = (self.area.width(), self.area.height());
-            if width > 0 && height > 0 {
-                t.viewport = [width as f32 * t.scale, height as f32 * t.scale];
-            }
             let areas: Vec<Vec<u64>> = t
                 .all_group_tabs()
                 .iter()
@@ -3286,7 +3242,10 @@ impl Ui {
                                 .collect(),
                             playback: entries
                                 .iter()
-                                .map(|(index, stack)| stack.is_none() && tabs[*index].playback)
+                                .map(|(index, stack)| {
+                                    let tab = &tabs[*index];
+                                    (stack.is_none() && tab.playback).then_some(tab.id)
+                                })
                                 .collect(),
                             indices: entries.iter().map(|(index, _)| *index).collect(),
                             boundaries: entries
@@ -3361,8 +3320,18 @@ impl Ui {
         self.window.set_title(Some(&title));
         self.chrome.set_terminal_title(&title);
         self.sync_ended_bar();
-        self.sync_playback_bar();
         let actions = chrome::TabActions {
+            playback: {
+                let ui = self.this.clone();
+                Rc::new(move |group, id, action| {
+                    if let Some(ui) = ui.upgrade() {
+                        if let Some(pane) = ui.terminal.borrow().playback_pane(group, id) {
+                            action.apply(pane);
+                            ui.area.queue_render();
+                        }
+                    }
+                })
+            },
             rename_stack: {
                 let ui = self.this.clone();
                 Rc::new(move |group, id, name: String| {
@@ -3584,6 +3553,7 @@ impl Ui {
             },
         );
         self.chrome.set_rows(placements, actions);
+        self.sync_playback_controls();
         self.refresh_restored_tabs();
         self.ai.focused_changed();
         self.area.queue_render();
@@ -3993,40 +3963,18 @@ impl Ui {
         }
     }
 
-    /// Shows and updates the playback controls bar while the focused pane is a recording replay.
-    fn sync_playback_bar(&self) {
-        let status = self
-            .terminal
-            .borrow()
-            .focused_pane()
-            .session
-            .replay_status();
-        self.playback_bar.sync(status);
+    fn sync_playback_controls(&self) {
+        self.chrome.sync_playback_controls(|group, id| {
+            self.terminal
+                .borrow()
+                .playback_pane(group, id)?
+                .session
+                .replay_status()
+        });
     }
 
-    fn toggle_active_playback_pause(&self) {
-        {
-            let t = self.terminal.borrow();
-            let session = &t.focused_pane().session;
-            if let Some(status) = session.replay_status() {
-                if !status.finished {
-                    let _ = session.pause_replay(!status.paused);
-                }
-            }
-        }
-        self.sync_playback_bar();
-    }
-
-    fn restart_active_playback(&self) {
-        {
-            let t = self.terminal.borrow();
-            let pane = t.focused_pane();
-            if pane.session.is_replay() {
-                pane.replay_view_top.set(None);
-                let _ = pane.session.restart_replay();
-            }
-        }
-        self.sync_playback_bar();
+    fn control_active_playback(&self, action: PlaybackKey) {
+        action.apply(self.terminal.borrow().focused_pane());
         self.area.queue_render();
     }
 
@@ -4832,7 +4780,6 @@ impl Ui {
         self.chrome.mark_focus(group);
         self.refresh_window_title();
         self.sync_ended_bar();
-        self.sync_playback_bar();
         self.ai.focused_changed();
         self.area.queue_render();
     }
@@ -4843,7 +4790,6 @@ impl Ui {
         self.chrome.mark_focus(focus);
         self.refresh_window_title();
         self.sync_ended_bar();
-        self.sync_playback_bar();
         self.ai.focused_changed();
     }
 
@@ -5485,6 +5431,15 @@ impl Terminal {
         self.tabs_of(id).map(|(tabs, _)| tabs)
     }
 
+    fn playback_pane(&self, group: usize, id: u64) -> Option<&Pane> {
+        let tab = self
+            .tabs_ref(group)?
+            .iter()
+            .find(|tab| tab.id == id && tab.playback)?;
+        let pane = tab.pane_entry(tab.active_pane)?;
+        pane.session.is_replay().then_some(pane)
+    }
+
     fn tabs_mut(&mut self, id: usize) -> Option<&mut Vec<Tab>> {
         if id == self.focus {
             return Some(&mut self.tabs);
@@ -5536,6 +5491,7 @@ impl Terminal {
         !self.settings.hide_single_tab_bar
             || !matches!(self.arrangement, layout::Node::Leaf(_))
             || self.tabs.len() != 1
+            || self.tabs.iter().any(|tab| tab.playback)
     }
 
     /// Pane areas of every group, in device pixels.
@@ -6324,9 +6280,27 @@ fn compute_replay_viewport(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PlaybackKey {
+pub(crate) enum PlaybackKey {
     TogglePause,
     Restart,
+}
+
+impl PlaybackKey {
+    fn apply(self, pane: &Pane) {
+        let Some(status) = pane.session.replay_status() else {
+            return;
+        };
+        match self {
+            Self::TogglePause if !status.finished => {
+                let _ = pane.session.pause_replay(!status.paused);
+            }
+            Self::TogglePause => {}
+            Self::Restart => {
+                pane.replay_view_top.set(None);
+                let _ = pane.session.restart_replay();
+            }
+        }
+    }
 }
 
 fn playback_key_action(
@@ -6359,13 +6333,7 @@ fn replay_live_auto_skip_top(session: &Session, visible_lines: usize) -> usize {
             return 0;
         }
         let alt_screen = term.mode().contains(TermMode::ALT_SCREEN);
-        let cursor = term.renderable_content().cursor;
-        let cursor_row = (cursor.shape != CursorShape::Hidden)
-            .then(|| {
-                let line = cursor.point.line.0;
-                (line >= 0 && (line as usize) < lines).then_some(line as usize)
-            })
-            .flatten();
+        let cursor_row = replay_cursor_row(term.grid().cursor.point.line.0, 0, lines);
         let grid = term.grid();
         let last_content_row = if alt_screen {
             None
@@ -6418,12 +6386,8 @@ fn replay_viewport_for_pane(
             if lines <= visible_lines || display_offset > 0 {
                 return (lines, history, display_offset, alt_screen, None, None);
             }
-            let cursor_row = (content.cursor.shape != CursorShape::Hidden)
-                .then(|| {
-                    let line = content.cursor.point.line.0 + display_offset as i32;
-                    (line >= 0 && (line as usize) < lines).then_some(line as usize)
-                })
-                .flatten();
+            let cursor_row =
+                replay_cursor_row(term.grid().cursor.point.line.0, display_offset, lines);
             let mut last_content_row = None;
             if !alt_screen {
                 for indexed in content.display_iter {
@@ -7063,8 +7027,12 @@ fn try_write_paste_to_bound(
     Ok(())
 }
 
-/// Builds the frame from the VT state and draws it into a `viewport` of device pixels.
-fn draw(t: &mut Terminal, viewport: [f32; 2]) {
+/// Builds and draws the frame using the same framebuffer size as pane layout.
+fn draw(t: &mut Terminal) {
+    let viewport = t.viewport;
+    if viewport[0] <= 0.0 || viewport[1] <= 0.0 {
+        return;
+    }
     // A frame that shows output after a key press closes the trace for that key.
     if let (Some(key), Some(wakeup)) = (t.trace_key, t.trace_wakeup) {
         let now = Instant::now();
@@ -7173,7 +7141,7 @@ fn draw(t: &mut Terminal, viewport: [f32; 2]) {
             let marks = if focused { marks.as_ref() } else { None };
             let snap = snapshot(&pane.session, palette, focused, marks);
             let (shown_cells, shown_lines, cursor) = if pane.session.is_replay() {
-                let pad_both = (t.behavior.padding * scale).round() * 2.0;
+                let pad_both = padding[1] * 2.0;
                 let visible_lines =
                     grid_size(atlas.metrics(), rect.w - pad_both, rect.h - pad_both).1;
                 let rv = compute_replay_viewport(
@@ -7477,6 +7445,13 @@ fn cursor_kind_of(shape: CursorShape) -> CursorKind {
     }
 }
 
+// The recorded cursor can be invisible (e.g. during prompts or synchronized screen updates),
+// but its grid position still anchors automatic scrolling.
+fn replay_cursor_row(line: i32, display_offset: usize, lines: usize) -> Option<usize> {
+    let row = usize::try_from(line + display_offset as i32).ok()?;
+    (row < lines).then_some(row)
+}
+
 fn snapshot(
     session: &Session,
     palette: &Palette,
@@ -7544,21 +7519,21 @@ fn snapshot(
                 marks,
             );
         }
-        let cursor_row = (content.cursor.shape != CursorShape::Hidden)
-            .then(|| {
-                let line = content.cursor.point.line.0 + content.display_offset as i32;
-                (line >= 0 && (line as usize) < lines).then_some(line as usize)
-            })
-            .flatten();
-        // Only the focused pane shows a cursor.
-        let cursor = (focused && content.cursor.shape != CursorShape::Hidden)
-            .then(|| {
-                let line = content.cursor.point.line.0 + content.display_offset as i32;
-                let col = content.cursor.point.column.0;
-                (line >= 0 && (line as usize) < lines && col < columns)
-                    .then_some((col, line as usize))
-            })
-            .flatten();
+        let cursor_row = replay_cursor_row(
+            term.grid().cursor.point.line.0,
+            content.display_offset,
+            lines,
+        );
+        // A replay retains its cursor position for scrolling, not for rendering.
+        let cursor =
+            (focused && !session.is_replay() && content.cursor.shape != CursorShape::Hidden)
+                .then(|| {
+                    let line = content.cursor.point.line.0 + content.display_offset as i32;
+                    let col = content.cursor.point.column.0;
+                    (line >= 0 && (line as usize) < lines && col < columns)
+                        .then_some((col, line as usize))
+                })
+                .flatten();
         Snapshot {
             columns,
             lines,
@@ -8861,6 +8836,37 @@ mod tests {
             Some(PlaybackKey::Restart)
         );
         assert_eq!(playback_key_action(gdk::Key::r, gdk::Key::r, ctrl), None);
+    }
+
+    #[test]
+    fn replay_snapshot_hides_cursor_but_tracks_its_recorded_row() {
+        let palette = Settings::default()
+            .resolved_palette(&Theme::builtin())
+            .unwrap();
+        for (output, shape) in [
+            (b"\x1b[6;1H\x1b[?25h".as_slice(), CursorShape::Block),
+            (
+                b"\x1b[?1049h\x1b[6;1H\x1b[?25l".as_slice(),
+                CursorShape::Hidden,
+            ),
+        ] {
+            let session = Session::replay(
+                SessionOptions {
+                    size: Some(TermSize::new(20, 6)),
+                    ..SessionOptions::default()
+                },
+                output.to_vec(),
+            )
+            .expect("read-only playback");
+            assert_eq!(
+                session.with_term(|term| term.renderable_content().cursor.shape),
+                shape
+            );
+            let snap = snapshot(&session, &palette, true, None);
+            assert_eq!(snap.cursor, None);
+            assert_eq!(snap.cursor_row, Some(5));
+            assert_eq!(replay_live_auto_skip_top(&session, 4), 2);
+        }
     }
 
     #[test]
