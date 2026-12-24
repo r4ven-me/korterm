@@ -98,15 +98,15 @@ link-url: true
 
 | Key | Default | Meaning |
 |---|---|---|
-| `ssh-manager` | `false` | SSH hosts plugin. See [SSH hosts](Plugin-SSH-Hosts). |
+| `ssh-manager` | `false` | SSH hosts plugin. See [SSH hosts](Plugin-SSH-Hosts.md). |
 | `ssh-manager-panel-visible` | `false` | Show the SSH hosts panel in new windows when the plugin is enabled. |
 | `ssh-file-manager` | empty | Command that opens an `sftp://` address. Empty uses the system default. |
 | `ssh-auto-group` | `false` | SSH connections open in tab groups named after their host groups. |
-| `quick-commands` | `false` | Quick commands plugin. See [Quick commands](Plugin-Quick-Commands). |
+| `quick-commands` | `false` | Quick commands plugin. See [Quick commands](Plugin-Quick-Commands.md). |
 | `quick-commands-bar-visible` | `false` | Show the quick commands bar in new windows. The header button and F2 list stay available. |
-| `session-recording` | `false` | Session recording plugin. Turning it off ends every recording. See [Session recording](Plugin-Session-Recording). |
+| `session-recording` | `false` | Session recording plugin. Turning it off ends every recording. See [Session recording](Plugin-Session-Recording.md). |
 | `record-always` | `false` | Record every pane of every window from its start, while session recording is on. |
-| `ai-assistant` | `false` | AI chat panel. See [AI assistant](Plugin-AI-Assistant). |
+| `ai-assistant` | `false` | AI chat panel. See [AI assistant](Plugin-AI-Assistant.md). |
 | `ai-assistant-panel-visible` | `false` | Show the AI assistant panel in new windows when the plugin is enabled. |
 
 ### Window and startup
@@ -135,4 +135,4 @@ Preferences applies and saves changes immediately to the active profile file (`c
 
 - In **Preferences > Profiles**, switch between profiles in real time, create a new profile (blank or copied from the current settings), reset the active profile to defaults, or delete named profiles other than `Default`.
 - In **Preferences > Behavior > Session**, set `command`, `working-directory`, and `scrollback-lines`.
-- In **Preferences > Appearance**, choose `theme`, toggle `adapt-extended-colors`, and customize theme colours. See [Themes](Themes) for colour schemes. Plugin keys are listed on the [Plugins](Plugins) page.
+- In **Preferences > Appearance**, choose `theme`, toggle `adapt-extended-colors`, and customize theme colours. See [Themes](Themes.md) for colour schemes. Plugin keys are listed on the [Plugins](Plugins.md) page.
