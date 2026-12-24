@@ -3,7 +3,7 @@
 The AI assistant is a plugin, off by default. It opens a chat panel next to the terminal.
 It uses explicit selection, screen snapshots and captured episodes. It does not use shell integration.
 
-Read [AI privacy and upgrade](Plugin-AI-Privacy-and-Upgrade) before you send anything to a provider.
+Read [AI privacy and upgrade](Plugin-AI-Privacy-and-Upgrade.md) before you send anything to a provider.
 
 ## Setup
 

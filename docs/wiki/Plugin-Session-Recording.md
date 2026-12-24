@@ -25,10 +25,29 @@ Local panes use `korterm`. Panes opened inside a recorded tab or session record 
 *Record everything, always* (`record-always`) is in the plugin's gear, with a key for the tab switch.
 It records every pane of every window from its start, while session recording is on.
 
-## Viewing and deleting
+## Browse recordings
 
-Choose *Session recordings...* in the record button's menu. The window lists recordings with their size
-and status. From there you can view a recording's own output and delete it.
+Choose **Session recordings…** in the record button's menu. The browser lists the host, start time, duration, size, flags, and status of each recording. Hover over the flags or status for more detail.
+
+| Status | Meaning |
+|---|---|
+| `recording…` | Recording is still in progress. |
+| `exit 0` | The session ended with exit code 0. |
+| `exit N` | The session ended with a non-zero exit code. |
+| `stopped` | Recording stopped before the session exited, so no exit code was captured. |
+
+Use the trash button to delete a recording after confirmation.
+
+## Play back a recording
+
+Click the play button next to a recording to open a read-only tab marked with a play icon. Playback shows captured output; it does not rerun commands or accept shell input.
+
+The playback bar shows the current position and total duration. With the playback pane focused, use these shortcuts or click the controls in the bar:
+
+| Control | Shortcut |
+|---|---|
+| Pause / Resume | `Space` |
+| Replay from the beginning | `R` |
 
 ## Storage
 

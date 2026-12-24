@@ -1,19 +1,28 @@
 # KorTerm wiki
 
-KorTerm is a terminal emulator for Linux with GPU rendering, profiles and themes.
-It uses `alacritty_terminal` for the terminal state and GTK 4 with OpenGL for the window.
-It fits into Cinnamon and stays fast on large output. The default theme is Kornord Dark.
+![KorTerm logo](../../data/Korterm.png)
 
-## Pages
+KorTerm is a Linux terminal emulator with GPU rendering, tabs, split panes, and profiles.
+The default colour scheme is Kornord Dark.
 
-- [Installation](Installation): packages, release files and building from source.
-- [Features](Features): tabs, split panes, selection, scrollback, search and window behaviour.
-- [Configuration](Configuration): `config.yaml`, profiles, fonts and all settings keys.
-- [Themes](Themes): built-in themes, user themes and colour editing.
-- [Plugins](Plugins): optional features, off by default.
-  - [SSH hosts](Plugin-SSH-Hosts), [Quick commands](Plugin-Quick-Commands), [Session recording](Plugin-Session-Recording)
-  - [AI assistant](Plugin-AI-Assistant), [AI privacy and upgrade](Plugin-AI-Privacy-and-Upgrade)
-- [Development](Development): build, checks and crate layout.
+## Get started
+
+1. [Install KorTerm](Installation.md) from a signed package, a release file, or source.
+2. [Learn the workspace shortcuts](Features.md) for tabs, split panes, and scrollback search.
+3. Open **Preferences** from the terminal's right-click menu to customise your [profile](Configuration.md) and [colour scheme](Themes.md).
+
+## Optional plugins
+
+[Enable plugins](Plugins.md) in **Preferences > Plugins**. They are all off by default.
+
+- [SSH hosts](Plugin-SSH-Hosts.md) — organise your connections in a side panel.
+- [Quick commands](Plugin-Quick-Commands.md) — keep recurring commands close at hand.
+- [Session recording](Plugin-Session-Recording.md) — record terminal output and play it back in a read-only tab.
+- [AI assistant](Plugin-AI-Assistant.md) — use one current conversation across tabs and panes. Read [AI privacy and upgrade](Plugin-AI-Privacy-and-Upgrade.md) before sending data to a provider.
+
+## Development
+
+See [Development](Development.md) for build commands, checks, and crate layout.
 
 ## Links
 
