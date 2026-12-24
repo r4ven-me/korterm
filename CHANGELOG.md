@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.21
+
 - Open quick-command group popovers above the bar instead of below it.
 
 ## 0.9.20
