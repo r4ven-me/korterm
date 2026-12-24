@@ -1,5 +1,9 @@
 # Installation
 
+Prebuilt packages target `x86_64` (`amd64`) and require glibc 2.39 or newer. Choose a signed repository for Debian 13+, Ubuntu 24.04+, Linux Mint 22+, Fedora/RHEL, or Arch Linux. The glibc requirement still applies to RPM-based systems.
+
+For automatic updates, use the quick install script or configure the repository manually. For a standalone package, use the signed release files.
+
 ## Quick install script
 
 [install.sh](https://git.r4ven.me/apps/korterm/src/branch/main/install.sh) verifies OS, architecture (`x86_64`), glibc (>= 2.39) and the repository GPG key fingerprint (`481330D29FA72793AB96593077E42C668BED0B72`), configures the [pkgs.r4ven.me](https://pkgs.r4ven.me) repository and installs `korterm` (`--dry-run`, `--repo-only`, `--yes`):
@@ -70,7 +74,7 @@ sudo dnf install ./korterm-<version>-1.x86_64.rpm           # Fedora
 sudo pacman -U ./korterm-<version>-1-x86_64.pkg.tar.zst     # Arch Linux
 ```
 
-Packages are built for `x86_64` / `amd64` on Ubuntu 24.04 (glibc 2.39). They run on Ubuntu 24.04+, Debian 13+, Linux Mint 22+, Fedora/RHEL and Arch Linux. The package installs the default font, Hack Nerd Font Mono, and the licence notices in `/usr/share/doc/korterm/`.
+Packages install the default font (Hack Nerd Font Mono) and licence notices in `/usr/share/doc/korterm/`.
 
 ## From source
 

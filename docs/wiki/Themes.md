@@ -12,7 +12,7 @@
 
 The interface follows the active profile's terminal theme by default. To use the desktop
 GTK theme for window controls and other interface surfaces, set `interface-colors: gtk`.
-See [Configuration](Configuration).
+See [Configuration](Configuration.md).
 
 ## User themes
 

@@ -12,7 +12,7 @@
 ## Profiles
 
 Each profile is a complete configuration file (`Default` in `config.yaml`, named profiles in `profiles/<Name>.yaml`, or an explicit file passed via `--profile`).
-Switch or create profiles live in Preferences > Profiles, or start separate concurrent instances with `korterm --profile <NAME|PATH>`. See [Configuration](Configuration).
+Switch or create profiles live in Preferences > Profiles, or start separate concurrent instances with `korterm --profile <NAME|PATH>`. See [Configuration](Configuration.md).
 
 ## Tabs
 
