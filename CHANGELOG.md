@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.23
+
 - Size the Session recordings browser to fit its columns and rows on opening when screen space allows.
 - Move the recording playback controls into each playback tab and keep the live terminal cursor out of read-only playback.
 - Use the actual framebuffer dimensions to lay out and draw the terminal, so playback rows are not clipped at the bottom when the viewport changes.
