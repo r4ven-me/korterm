@@ -3,12 +3,12 @@
   <h1>KorTerm</h1>
   <p><strong>A GPU-accelerated Linux terminal emulator in Rust with tabs, tab groups, split panes, profiles, and optional built-in plugins.</strong></p>
   <p>
-    <a href="https://korterm.r4ven.me">Website</a> ·
+    <a href="https://korterm.r4ven.me" target="_blank" rel="noopener noreferrer">Website</a> ·
     <a href="#install">Install</a> ·
     <a href="#in-action">In action</a> ·
-    <a href="docs/wiki/Home.md">Wiki</a> ·
-    <a href="https://github.com/r4ven-me/korterm/releases">Releases</a> ·
-    <a href="CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/r4ven-me/korterm/wiki" target="_blank" rel="noopener noreferrer">Wiki</a> ·
+    <a href="https://github.com/r4ven-me/korterm/releases" target="_blank" rel="noopener noreferrer">Releases</a> ·
+    <a href="https://github.com/r4ven-me/korterm/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
   </p>
   <p>Linux (X11 &amp; Wayland) · Rust + GTK 4 + OpenGL 3.3 + <code>alacritty_terminal</code> · GPL-3.0-or-later · EN / RU interface</p>
 </div>
