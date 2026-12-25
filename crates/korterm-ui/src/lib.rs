@@ -141,6 +141,14 @@ const CURSOR_POLL_MS: u64 = 50;
 const CWD_POLL: Duration = Duration::from_millis(500);
 /// Space between a tab row and the panes below it, in logical pixels.
 const ROW_GAP: f32 = 2.0;
+/// Hit-test slack around a divider, in logical pixels.
+const DIVIDER_SLACK: f32 = 3.0;
+/// Hard minimum width of a split tab group (logical pixels), wider than `.lower-row`'s minimum box.
+const MIN_GROUP_WIDTH_HARD: f32 = 96.0;
+/// Preferred minimum width of a split tab group (logical pixels), keeping tab controls usable.
+const MIN_GROUP_WIDTH_PREF: f32 = 140.0;
+/// Preferred minimum pane height below a group's tab row(s), in logical pixels.
+const MIN_GROUP_PANE_HEIGHT: f32 = 48.0;
 /// Lines scrolled per mouse wheel notch.
 const WHEEL_LINES: f64 = 3.0;
 const MAX_WHEEL_LINES: f64 = 10_000.0;
@@ -482,6 +490,9 @@ struct Terminal {
     /// Whether the scrollbar thumb is being dragged. The bar then stays highlighted and the hand
     /// cursor stays, wherever the pointer goes.
     bar_dragging: Cell<bool>,
+    /// Orientation of a divider currently being dragged (`Some(true)` = vertical,
+    /// `Some(false)` = horizontal), so the resize cursor stays locked during the drag.
+    divider_dragging: Cell<Option<bool>>,
     /// When the pointer last moved over a pane; the scrollbar fades out a while after that.
     bar_motion_at: Instant,
     /// Latency trace, written when `KORTERM_TRACE` is set: when the last key press reached the
@@ -1580,6 +1591,7 @@ fn open_window(
         bar_fading: false,
         bar_hot: false,
         bar_dragging: Cell::new(false),
+        divider_dragging: Cell::new(None),
         bar_motion_at: Instant::now(),
         trace_key: None,
         trace_wakeup: None,
@@ -1853,6 +1865,17 @@ fn open_window(
         action.connect_activate(move |_, _| {
             if let Some(ui) = ui.upgrade() {
                 ui.refresh_rows();
+            }
+        });
+        window.add_action(&action);
+    }
+    {
+        // Moving a group divider repositions the overlay tab rows to match the new group areas.
+        let action = gio::SimpleAction::new("reposition-rows", None);
+        let ui = Rc::downgrade(&ui);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.reposition_rows();
             }
         });
         window.add_action(&action);
@@ -2362,31 +2385,26 @@ fn open_window(
             let (name, hovered, on_bar) = {
                 let t = terminal.borrow();
                 let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
-                let hovered = pane_at(&t, px, py).map(|(id, _)| id);
-                let on_bar = t.behavior.scrollbar
-                    && hovered
-                        .and_then(|id| scrollbar_of(&t, id))
-                        .is_some_and(|bar| bar.strip.contains(px, py));
-                // A program that asked for mouse reporting (vim, tmux, htop) owns the pointer:
-                // an arrow, not the text I-beam. Shift bypasses reporting and selects text.
-                let reported = !motion
-                    .current_event_state()
-                    .contains(gdk::ModifierType::SHIFT_MASK)
-                    && t.session_under(px, py).is_some_and(|session| {
-                        mouse::reporting(session.with_term(|term| *term.mode()))
-                    });
-                let name = match divider_at(&t, px, py) {
-                    Some(divider) if divider.vertical => "col-resize",
-                    Some(_) => "row-resize",
-                    None if on_bar => "pointer",
-                    // The tab rows cover the top of the area: an arrow there, not the I-beam.
-                    None if t.tab_row_at(px, py) => "default",
-                    None if reported => "default",
-                    None => "text",
-                };
                 if t.bar_dragging.get() {
                     ("grabbing", t.hovered_pane, true)
+                } else if let Some(vertical) = t.divider_dragging.get() {
+                    let name = if vertical { "col-resize" } else { "row-resize" };
+                    (name, None, false)
                 } else {
+                    let hovered = pane_at(&t, px, py).map(|(id, _)| id);
+                    let on_bar = t.behavior.scrollbar
+                        && hovered
+                            .and_then(|id| scrollbar_of(&t, id))
+                            .is_some_and(|bar| bar.strip.contains(px, py));
+                    // A program that asked for mouse reporting (vim, tmux, htop) owns the pointer:
+                    // an arrow, not the text I-beam. Shift bypasses reporting and selects text.
+                    let reported = !motion
+                        .current_event_state()
+                        .contains(gdk::ModifierType::SHIFT_MASK)
+                        && t.session_under(px, py).is_some_and(|session| {
+                            mouse::reporting(session.with_term(|term| *term.mode()))
+                        });
+                    let name = pointer_cursor_name(&t, px, py, on_bar, reported);
                     (name, hovered, on_bar)
                 }
             };
@@ -2416,12 +2434,18 @@ fn open_window(
                 start_bar_fade(&area, &terminal);
             }
             let state = motion.current_event_state();
-            if !state.intersects(
-                gdk::ModifierType::SHIFT_MASK
-                    | gdk::ModifierType::BUTTON1_MASK
-                    | gdk::ModifierType::BUTTON2_MASK
-                    | gdk::ModifierType::BUTTON3_MASK,
-            ) {
+            let dragging_ui = {
+                let t = terminal.borrow();
+                t.bar_dragging.get() || t.divider_dragging.get().is_some()
+            };
+            if !dragging_ui
+                && !state.intersects(
+                    gdk::ModifierType::SHIFT_MASK
+                        | gdk::ModifierType::BUTTON1_MASK
+                        | gdk::ModifierType::BUTTON2_MASK
+                        | gdk::ModifierType::BUTTON3_MASK,
+                )
+            {
                 let modifiers = pointer::mouse_modifiers(state);
                 let cell = {
                     let t = terminal.borrow();
@@ -2462,7 +2486,10 @@ fn open_window(
         let terminal = Rc::clone(&terminal);
         let area = area.clone();
         motion.connect_leave(move |_| {
-            if terminal.borrow().bar_dragging.get() || terminal.borrow().popup_open {
+            if terminal.borrow().bar_dragging.get()
+                || terminal.borrow().divider_dragging.get().is_some()
+                || terminal.borrow().popup_open
+            {
                 return;
             }
             {
@@ -3218,9 +3245,11 @@ impl Ui {
                                 *index == active || (stack.is_some() && *stack == active_stack)
                             })
                             .unwrap_or(usize::MAX);
+                        let bounds =
+                            row_bounds_for_area(t.current_id(), &area, scale, active_stack, level);
                         chrome::RowPlacement {
-                            session: t.current_id(),
-                            group: area.id,
+                            session: bounds.session,
+                            group: bounds.group,
                             focused: area.id == t.focus,
                             titles: entries
                                 .iter()
@@ -3283,23 +3312,12 @@ impl Ui {
                                         .map_or(1, |stack| stack.members.len())
                                 })
                                 .collect(),
-                            level,
+                            level: bounds.level,
                             active: visual_active,
-                            x: f64::from(area.area.x / scale),
-                            y: f64::from(area.area.y / scale)
-                                + if level.is_some() {
-                                    f64::from(chrome::lower_tab_row_offset(scale))
-                                } else {
-                                    0.0
-                                },
-                            width: f64::from(area.area.w / scale),
-                            height: f64::from(if level.is_some() {
-                                chrome::lower_tab_row_height(scale)
-                            } else if active_stack.is_some() {
-                                chrome::lower_tab_row_offset(scale)
-                            } else {
-                                chrome::tab_row_height(scale)
-                            }),
+                            x: bounds.x,
+                            y: bounds.y,
+                            width: bounds.width,
+                            height: bounds.height,
                         }
                     };
                     let mut rows = vec![make_row(top, None)];
@@ -4793,6 +4811,12 @@ impl Ui {
         self.ai.focused_changed();
     }
 
+    /// Repositions overlay tab rows to match updated group areas without rebuilding them.
+    fn reposition_rows(&self) {
+        let bounds = self.terminal.borrow().row_bounds();
+        self.chrome.reposition_rows(&bounds);
+    }
+
     /// Focus changes update the title without rebuilding tab widgets during pointer gestures.
     fn refresh_window_title(&self) {
         let title = self.terminal.borrow().window_title();
@@ -5494,6 +5518,27 @@ impl Terminal {
             || self.tabs.iter().any(|tab| tab.playback)
     }
 
+    /// Height reserved above a group's panes for its tab row(s), in device pixels.
+    fn group_row_space(&self, group_id: usize) -> f32 {
+        if !self.tab_rows_visible() {
+            return 0.0;
+        }
+        let has_lower = self
+            .tabs_of(group_id)
+            .and_then(|(tabs, active)| tabs.get(active))
+            .and_then(|tab| self.tab_stacks.stack_of(tab.id))
+            .is_some();
+        ((chrome::tab_rows_total_height(self.scale, has_lower) + ROW_GAP) * self.scale).round()
+    }
+
+    fn group_row_spaces(&self) -> HashMap<usize, f32> {
+        self.arrangement
+            .leaves()
+            .into_iter()
+            .map(|id| (id, self.group_row_space(id)))
+            .collect()
+    }
+
     /// Pane areas of every group, in device pixels.
     fn group_areas(&self) -> Vec<GroupArea> {
         let full = layout::Rect {
@@ -5502,22 +5547,11 @@ impl Terminal {
             w: self.viewport[0],
             h: self.viewport[1],
         };
-        let visible = self.tab_rows_visible();
         let (leaves, _) = self.arrangement.layout(full, self.behavior.divider_width);
         leaves
             .into_iter()
             .map(|(id, area)| {
-                let has_lower = self
-                    .tabs_of(id)
-                    .and_then(|(tabs, active)| tabs.get(active))
-                    .and_then(|tab| self.tab_stacks.stack_of(tab.id))
-                    .is_some();
-                let row = if visible {
-                    ((chrome::tab_rows_total_height(self.scale, has_lower) + ROW_GAP) * self.scale)
-                        .round()
-                } else {
-                    0.0
-                };
+                let row = self.group_row_space(id);
                 GroupArea {
                     id,
                     area,
@@ -5528,6 +5562,41 @@ impl Terminal {
                         h: (area.h - row).max(0.0),
                     },
                 }
+            })
+            .collect()
+    }
+
+    /// Bounds of every visible tab row overlay, matching `Ui::refresh`.
+    fn row_bounds(&self) -> Vec<chrome::RowBounds> {
+        let session = self.current_id();
+        let scale = self.scale;
+        self.group_areas()
+            .into_iter()
+            .filter(|area| area.panes.y > area.area.y)
+            .flat_map(|area| {
+                let Some((tabs, active)) = self.tabs_of(area.id) else {
+                    return Vec::new();
+                };
+                let active_stack = tabs
+                    .get(active)
+                    .and_then(|tab| self.tab_stacks.stack_of(tab.id));
+                let mut rows = vec![row_bounds_for_area(
+                    session,
+                    &area,
+                    scale,
+                    active_stack,
+                    None,
+                )];
+                if let Some(id) = active_stack {
+                    rows.push(row_bounds_for_area(
+                        session,
+                        &area,
+                        scale,
+                        active_stack,
+                        Some(id),
+                    ));
+                }
+                rows
             })
             .collect()
     }
@@ -6629,17 +6698,143 @@ fn scrollbar_in(t: &Terminal, group: usize, id: usize) -> Option<Scrollbar> {
     })
 }
 
+fn row_bounds_for_area(
+    session: usize,
+    area: &GroupArea,
+    scale: f32,
+    active_stack: Option<u64>,
+    level: Option<u64>,
+) -> chrome::RowBounds {
+    chrome::RowBounds {
+        session,
+        group: area.id,
+        level,
+        x: f64::from(area.area.x / scale),
+        y: f64::from(area.area.y / scale)
+            + if level.is_some() {
+                f64::from(chrome::lower_tab_row_offset(scale))
+            } else {
+                0.0
+            },
+        width: f64::from(area.area.w / scale),
+        height: f64::from(if level.is_some() {
+            chrome::lower_tab_row_height(scale)
+        } else if active_stack.is_some() {
+            chrome::lower_tab_row_offset(scale)
+        } else {
+            chrome::tab_row_height(scale)
+        }),
+    }
+}
+
+fn divider_contains(rect: layout::Rect, x: f32, y: f32, slack: f32) -> bool {
+    x >= rect.x - slack
+        && x < rect.x + rect.w + slack
+        && y >= rect.y - slack
+        && y < rect.y + rect.h + slack
+}
+
 /// The divider under a point in device pixels, with a few pixels of slack for the pointer.
 pub(crate) fn divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
-    const SLACK: f32 = 3.0;
+    let slack = DIVIDER_SLACK * t.scale;
     let tab = &t.tabs[t.active];
     let (_, dividers) = tab
         .layout
         .layout(viewport_rect(t), t.behavior.divider_width);
-    dividers.into_iter().find(|d| {
-        let r = d.rect;
-        x >= r.x - SLACK && x < r.x + r.w + SLACK && y >= r.y - SLACK && y < r.y + r.h + SLACK
-    })
+    dividers
+        .into_iter()
+        .find(|d| divider_contains(d.rect, x, y, slack))
+}
+
+/// The pane divider under a point in device pixels across all visible groups.
+pub(crate) fn pane_divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
+    let slack = DIVIDER_SLACK * t.scale;
+    for area in t.group_areas() {
+        let Some((tabs, active)) = t.tabs_of(area.id) else {
+            continue;
+        };
+        let Some(tab) = tabs.get(active) else {
+            continue;
+        };
+        let (_, dividers) = tab.layout.layout(area.panes, t.behavior.divider_width);
+        if let Some(divider) = dividers
+            .into_iter()
+            .find(|d| divider_contains(d.rect, x, y, slack))
+        {
+            return Some(divider);
+        }
+    }
+    None
+}
+
+/// Cursor name to show over the terminal area at device-pixel point `(px, py)`.
+pub(crate) fn pointer_cursor_name(
+    t: &Terminal,
+    px: f32,
+    py: f32,
+    on_bar: bool,
+    reported: bool,
+) -> &'static str {
+    if t.bar_dragging.get() {
+        return "grabbing";
+    }
+    if let Some(vertical) = t.divider_dragging.get() {
+        return if vertical { "col-resize" } else { "row-resize" };
+    }
+    match group_divider_at(t, px, py).or_else(|| pane_divider_at(t, px, py)) {
+        Some(divider) if divider.vertical => "col-resize",
+        Some(_) => "row-resize",
+        None if on_bar => "pointer",
+        // The tab rows cover the top of the area: an arrow there, not the I-beam.
+        None if t.tab_row_at(px, py) => "default",
+        None if reported => "default",
+        None => "text",
+    }
+}
+
+/// Refreshes the terminal area's pointer cursor for device-pixel point `(px, py)`.
+pub(crate) fn sync_pointer_cursor_px(
+    area: &gtk4::GLArea,
+    t: &Terminal,
+    px: f32,
+    py: f32,
+    state: gdk::ModifierType,
+) {
+    let hovered = pane_at(t, px, py).map(|(id, _)| id);
+    let on_bar = t.behavior.scrollbar
+        && hovered
+            .and_then(|id| scrollbar_of(t, id))
+            .is_some_and(|bar| bar.strip.contains(px, py));
+    let reported = !state.contains(gdk::ModifierType::SHIFT_MASK)
+        && t.session_under(px, py)
+            .is_some_and(|session| mouse::reporting(session.with_term(|term| *term.mode())));
+    let name = pointer_cursor_name(t, px, py, on_bar, reported);
+    area.set_cursor(gdk::Cursor::from_name(name, None).as_ref());
+}
+
+fn group_min_extent(
+    row_spaces: &HashMap<usize, f32>,
+    scale: f32,
+    ui_scale: f32,
+    group_id: usize,
+    vertical: bool,
+    preferred: bool,
+) -> f32 {
+    if vertical {
+        let base = if preferred {
+            MIN_GROUP_WIDTH_PREF
+        } else {
+            MIN_GROUP_WIDTH_HARD
+        };
+        (base * ui_scale * scale).round()
+    } else {
+        let row = row_spaces.get(&group_id).copied().unwrap_or(0.0);
+        if preferred {
+            row + (MIN_GROUP_PANE_HEIGHT * scale).round()
+        } else {
+            row
+        }
+    }
 }
 
 /// Focuses the group under device-pixel point `(x, y)`, and the pane under it in that group.
@@ -6699,10 +6894,9 @@ fn in_tab_rows(areas: impl IntoIterator<Item = GroupArea>, x: f32, y: f32) -> bo
         .any(|group| group.area.contains(x, y) && !group.panes.contains(x, y))
 }
 
-/// Moves the split `index` of the active tab to the pointer position and resizes the panes.
 /// The line between two groups under device-pixel point `(x, y)`, if there is one.
 pub(crate) fn group_divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
-    const SLACK: f32 = 3.0;
+    let slack = DIVIDER_SLACK * t.scale;
     let full = layout::Rect {
         x: 0.0,
         y: 0.0,
@@ -6710,27 +6904,73 @@ pub(crate) fn group_divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::D
         h: t.viewport[1],
     };
     let (_, dividers) = t.arrangement.layout(full, t.behavior.divider_width);
-    dividers.into_iter().find(|d| {
-        let r = d.rect;
-        x >= r.x - SLACK && x < r.x + r.w + SLACK && y >= r.y - SLACK && y < r.y + r.h + SLACK
-    })
+    dividers
+        .into_iter()
+        .find(|d| divider_contains(d.rect, x, y, slack))
 }
 
-/// Moves the line between two groups to the pointer, and resizes the panes of each group.
-pub(crate) fn drag_group_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
+fn clamp_group_arrangement(t: &mut Terminal, target: Option<(usize, f32)>) {
+    if !t.viewport[0].is_finite()
+        || !t.viewport[1].is_finite()
+        || t.viewport[0] <= 0.0
+        || t.viewport[1] <= 0.0
+    {
+        return;
+    }
     let full = layout::Rect {
         x: 0.0,
         y: 0.0,
         w: t.viewport[0],
         h: t.viewport[1],
     };
-    let (_, dividers) = t.arrangement.layout(full, t.behavior.divider_width);
+    let thickness = t.behavior.divider_width;
+    let row_spaces = t.group_row_spaces();
+    let scale = t.scale;
+    let ui_scale = settings::interface_scale_factor().max(1.0);
+    let pref_min = |id: usize, vertical: bool| {
+        group_min_extent(&row_spaces, scale, ui_scale, id, vertical, true)
+    };
+    let hard_min = |id: usize, vertical: bool| {
+        group_min_extent(&row_spaces, scale, ui_scale, id, vertical, false)
+    };
+    if let Some((index, raw_ratio)) = target {
+        t.arrangement
+            .clamp_ratio_at(index, full, thickness, raw_ratio, &pref_min, &hard_min);
+    } else {
+        t.arrangement
+            .clamp_ratios(full, thickness, &pref_min, &hard_min);
+    }
+}
+
+/// Moves the line between two groups to the pointer, keeping each group large enough for its tab
+/// bars, and resizes the panes of each group.
+pub(crate) fn drag_group_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
+    if !t.viewport[0].is_finite()
+        || !t.viewport[1].is_finite()
+        || t.viewport[0] <= 0.0
+        || t.viewport[1] <= 0.0
+    {
+        return;
+    }
+    let full = layout::Rect {
+        x: 0.0,
+        y: 0.0,
+        w: t.viewport[0],
+        h: t.viewport[1],
+    };
+    let thickness = t.behavior.divider_width;
+    let (_, dividers) = t.arrangement.layout(full, thickness);
     let Some(divider) = dividers.into_iter().find(|d| d.index == index) else {
         return;
     };
-    let ratio = layout::ratio_for_drag(&divider, x, y);
-    t.arrangement.set_ratio(index, ratio);
+    let raw_ratio = layout::ratio_for_drag(&divider, x, y);
+    clamp_group_arrangement(t, Some((index, raw_ratio)));
     fit_grid(t);
+}
+
+/// Clamps all group split ratios so no group's tab bar(s) are crossed or crushed.
+pub(crate) fn clamp_group_ratios(t: &mut Terminal) {
+    clamp_group_arrangement(t, None);
 }
 
 pub(crate) fn drag_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
@@ -8096,6 +8336,7 @@ mod tests {
             bar_fading: false,
             bar_hot: false,
             bar_dragging: Cell::new(false),
+            divider_dragging: Cell::new(None),
             bar_motion_at: Instant::now(),
             trace_key: None,
             trace_wakeup: None,
@@ -8243,6 +8484,182 @@ mod tests {
         assert!(!terminal.focus_pane_side(layout::Side::Bottom));
         assert!(terminal.focus_pane_side(layout::Side::Top));
         assert_eq!(terminal.focus, 0);
+    }
+
+    #[test]
+    fn pointer_cursor_name_covers_group_and_unfocused_pane_dividers() {
+        let mut terminal = headless_terminal();
+        terminal.viewport = [800.0, 600.0];
+        terminal.scale = 1.0;
+        terminal.tabs[0]
+            .panes
+            .push(Pane::new(1, test_session(), 12.0));
+        assert!(terminal.tabs[0].layout.split(0, true, 1));
+        terminal.groups[1].tabs[0]
+            .panes
+            .push(Pane::new(1, test_session(), 12.0));
+        assert!(terminal.groups[1].tabs[0].layout.split(0, false, 1));
+        terminal.arrangement = layout::Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+
+        let full = layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 800.0,
+            h: 600.0,
+        };
+        let (_, group_divs) = terminal
+            .arrangement
+            .layout(full, terminal.behavior.divider_width);
+        let gd = group_divs[0].rect;
+        // Vertical group divider shows col-resize even inside the top tab-row band.
+        assert_eq!(
+            pointer_cursor_name(&terminal, gd.x + gd.w * 0.5, 4.0, false, false),
+            "col-resize"
+        );
+        // Away from the divider: default in tab-row band, text in pane body.
+        assert_eq!(
+            pointer_cursor_name(&terminal, 20.0, 4.0, false, false),
+            "default"
+        );
+        assert_eq!(
+            pointer_cursor_name(&terminal, 20.0, 200.0, false, false),
+            "text"
+        );
+
+        // Pane divider inside the unfocused group (group 1) shows row-resize.
+        let area1 = terminal
+            .group_areas()
+            .into_iter()
+            .find(|a| a.id == 1)
+            .expect("group 1 area");
+        let (_, pane_divs1) = terminal.groups[1].tabs[0]
+            .layout
+            .layout(area1.panes, terminal.behavior.divider_width);
+        let pd1 = pane_divs1[0].rect;
+        assert_eq!(
+            pointer_cursor_name(
+                &terminal,
+                pd1.x + pd1.w * 0.5,
+                pd1.y + pd1.h * 0.5,
+                false,
+                false
+            ),
+            "row-resize"
+        );
+
+        // Horizontal group divider shows row-resize.
+        terminal.arrangement = layout::Node::Split {
+            vertical: false,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        let (_, hdivs) = terminal
+            .arrangement
+            .layout(full, terminal.behavior.divider_width);
+        let hd = hdivs[0].rect;
+        assert_eq!(
+            pointer_cursor_name(
+                &terminal,
+                hd.x + hd.w * 0.5,
+                hd.y + hd.h * 0.5,
+                false,
+                false
+            ),
+            "row-resize"
+        );
+
+        // While dragging a divider, its resize cursor stays locked regardless of pointer position.
+        terminal.divider_dragging.set(Some(true));
+        assert_eq!(
+            pointer_cursor_name(&terminal, 20.0, 4.0, true, true),
+            "col-resize"
+        );
+        terminal.divider_dragging.set(Some(false));
+        assert_eq!(
+            pointer_cursor_name(&terminal, 20.0, 4.0, true, true),
+            "row-resize"
+        );
+    }
+
+    #[test]
+    fn drag_group_divider_clamps_to_tab_bars_and_updates_row_bounds() {
+        let mut terminal = headless_terminal();
+        terminal.viewport = [800.0, 600.0];
+        terminal.scale = 1.0;
+        terminal.settings.hide_single_tab_bar = false;
+        // Expand group 0 into a two-row tab stack to exercise unequal tab-bar heights.
+        terminal.tabs.push(Tab::new(10, test_session(), 12.0));
+        terminal
+            .tab_stacks
+            .create(vec![0, 10], "Stack".into(), "#88c0d0".into(), None);
+
+        // Horizontal split: group 0 (top, two rows) and group 1 (bottom, one row).
+        terminal.arrangement = layout::Node::Split {
+            vertical: false,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        let row0 = terminal.group_row_space(0);
+        let row1 = terminal.group_row_space(1);
+        assert!(row0 > row1);
+
+        drag_group_divider(&mut terminal, 0, 400.0, 0.0);
+        let areas = terminal.group_areas();
+        let a0 = areas.iter().find(|a| a.id == 0).unwrap();
+        assert!(a0.area.h >= row0, "a0.h={} < row0={row0}", a0.area.h);
+        let bounds = terminal.row_bounds();
+        assert!(bounds.iter().any(|b| b.group == 0 && b.level.is_none()));
+        assert!(bounds.iter().any(|b| b.group == 0 && b.level.is_some()));
+        assert!(bounds.iter().any(|b| b.group == 1 && b.level.is_none()));
+
+        drag_group_divider(&mut terminal, 0, 400.0, 600.0);
+        let areas = terminal.group_areas();
+        let a1 = areas.iter().find(|a| a.id == 1).unwrap();
+        assert!(a1.area.h >= row1, "a1.h={} < row1={row1}", a1.area.h);
+        let bounds = terminal.row_bounds();
+        let b1 = bounds
+            .iter()
+            .find(|b| b.group == 1 && b.level.is_none())
+            .unwrap();
+        assert!(
+            (b1.y - f64::from(a1.area.y)).abs() < 1e-3,
+            "row y={} must track group y={}",
+            b1.y,
+            a1.area.y
+        );
+
+        // Vertical split: neither group shrinks below minimum width, and row bounds track x/width.
+        terminal.arrangement = layout::Node::Split {
+            vertical: true,
+            ratio: 0.5,
+            first: Box::new(layout::Node::leaf(0)),
+            second: Box::new(layout::Node::leaf(1)),
+        };
+        let min_w = (MIN_GROUP_WIDTH_PREF * settings::interface_scale_factor().max(1.0)).round();
+        drag_group_divider(&mut terminal, 0, 0.0, 200.0);
+        let areas = terminal.group_areas();
+        let a0 = areas.iter().find(|a| a.id == 0).unwrap();
+        let a1 = areas.iter().find(|a| a.id == 1).unwrap();
+        assert!(a0.area.w >= min_w - 1e-2, "a0.w={} < {min_w}", a0.area.w);
+        let bounds = terminal.row_bounds();
+        let b0 = bounds
+            .iter()
+            .find(|b| b.group == 0 && b.level.is_none())
+            .unwrap();
+        let b1 = bounds
+            .iter()
+            .find(|b| b.group == 1 && b.level.is_none())
+            .unwrap();
+        assert!((b0.width - f64::from(a0.area.w)).abs() < 1e-3);
+        assert!((b1.x - f64::from(a1.area.x)).abs() < 1e-3);
+        assert!((b1.width - f64::from(a1.area.w)).abs() < 1e-3);
     }
 
     #[test]

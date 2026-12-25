@@ -235,6 +235,151 @@ impl Node {
         }
     }
 
+    /// Smallest extent needed along the axis of a split (`vertical == true` measures width,
+    /// `vertical == false` measures height) given minimum extents for each leaf.
+    pub fn min_extent(
+        &self,
+        vertical: bool,
+        thickness: f32,
+        leaf_min: &impl Fn(usize, bool) -> f32,
+    ) -> f32 {
+        match self {
+            Node::Leaf(id) => {
+                let v = leaf_min(*id, vertical);
+                if v.is_finite() {
+                    v.max(0.0)
+                } else {
+                    0.0
+                }
+            }
+            Node::Split {
+                vertical: split_vertical,
+                first,
+                second,
+                ..
+            } => {
+                let a = first.min_extent(vertical, thickness, leaf_min);
+                let b = second.min_extent(vertical, thickness, leaf_min);
+                if *split_vertical == vertical {
+                    a + thickness + b
+                } else {
+                    a.max(b)
+                }
+            }
+        }
+    }
+
+    /// Clamps every split ratio top-down so subtrees keep their preferred (or hard) minimum
+    /// extents within `rect`.
+    pub fn clamp_ratios(
+        &mut self,
+        rect: Rect,
+        thickness: f32,
+        pref_min: &impl Fn(usize, bool) -> f32,
+        hard_min: &impl Fn(usize, bool) -> f32,
+    ) {
+        let Node::Split {
+            vertical,
+            ratio,
+            first,
+            second,
+        } = self
+        else {
+            return;
+        };
+        let size = if *vertical { rect.w } else { rect.h };
+        let usable = (size - thickness).max(1.0);
+        let min_first_pref = first.min_extent(*vertical, thickness, pref_min);
+        let min_second_pref = second.min_extent(*vertical, thickness, pref_min);
+        let min_first_hard = first.min_extent(*vertical, thickness, hard_min);
+        let min_second_hard = second.min_extent(*vertical, thickness, hard_min);
+        *ratio = bounded_ratio(
+            *ratio,
+            usable,
+            min_first_pref,
+            min_second_pref,
+            min_first_hard,
+            min_second_hard,
+        );
+        let (a, _, b) = split_rect(rect, *vertical, *ratio, thickness);
+        first.clamp_ratios(a, thickness, pref_min, hard_min);
+        second.clamp_ratios(b, thickness, pref_min, hard_min);
+    }
+
+    /// Sets split `index` to `raw_ratio` clamped against preferred/hard subtree minimums, and
+    /// clamps descendant ratios inside the updated child rectangles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn clamp_ratio_at(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        thickness: f32,
+        raw_ratio: f32,
+        pref_min: &impl Fn(usize, bool) -> f32,
+        hard_min: &impl Fn(usize, bool) -> f32,
+    ) -> bool {
+        let mut counter = 0;
+        self.clamp_ratio_at_inner(
+            index,
+            rect,
+            thickness,
+            raw_ratio,
+            &mut counter,
+            pref_min,
+            hard_min,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn clamp_ratio_at_inner(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        thickness: f32,
+        raw_ratio: f32,
+        counter: &mut usize,
+        pref_min: &impl Fn(usize, bool) -> f32,
+        hard_min: &impl Fn(usize, bool) -> f32,
+    ) -> bool {
+        match self {
+            Node::Leaf(_) => false,
+            Node::Split {
+                vertical,
+                ratio,
+                first,
+                second,
+            } => {
+                if *counter == index {
+                    let size = if *vertical { rect.w } else { rect.h };
+                    let usable = (size - thickness).max(1.0);
+                    let min_first_pref = first.min_extent(*vertical, thickness, pref_min);
+                    let min_second_pref = second.min_extent(*vertical, thickness, pref_min);
+                    let min_first_hard = first.min_extent(*vertical, thickness, hard_min);
+                    let min_second_hard = second.min_extent(*vertical, thickness, hard_min);
+                    *ratio = bounded_ratio(
+                        raw_ratio,
+                        usable,
+                        min_first_pref,
+                        min_second_pref,
+                        min_first_hard,
+                        min_second_hard,
+                    );
+                    let (a, _, b) = split_rect(rect, *vertical, *ratio, thickness);
+                    first.clamp_ratios(a, thickness, pref_min, hard_min);
+                    second.clamp_ratios(b, thickness, pref_min, hard_min);
+                    return true;
+                }
+                *counter += 1;
+                let (a, _, b) = split_rect(rect, *vertical, *ratio, thickness);
+                first.clamp_ratio_at_inner(
+                    index, a, thickness, raw_ratio, counter, pref_min, hard_min,
+                ) || second.clamp_ratio_at_inner(
+                    index, b, thickness, raw_ratio, counter, pref_min, hard_min,
+                )
+            }
+        }
+    }
+
     #[cfg(test)]
     fn contains(&self, target: usize) -> bool {
         self.leaves().contains(&target)
@@ -397,6 +542,38 @@ fn split_rect(rect: Rect, vertical: bool, ratio: f32, thickness: f32) -> (Rect, 
     }
 }
 
+fn bounded_ratio(
+    raw: f32,
+    usable: f32,
+    min_first_pref: f32,
+    min_second_pref: f32,
+    min_first_hard: f32,
+    min_second_hard: f32,
+) -> f32 {
+    let raw = if raw.is_finite() { raw } else { 0.5 };
+    let usable = if usable.is_finite() {
+        usable.max(1.0)
+    } else {
+        1.0
+    };
+    let lo_pref = (min_first_pref / usable).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+    let hi_pref = (1.0 - min_second_pref / usable).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+    if lo_pref <= hi_pref {
+        return raw.clamp(lo_pref, hi_pref);
+    }
+    let lo_hard = (min_first_hard / usable).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+    let hi_hard = (1.0 - min_second_hard / usable).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+    if lo_hard <= hi_hard {
+        return raw.clamp(lo_hard, hi_hard);
+    }
+    let total = min_first_hard + min_second_hard;
+    if total.is_finite() && total > 0.0 {
+        (min_first_hard / total).clamp(MIN_RATIO, 1.0 - MIN_RATIO)
+    } else {
+        0.5
+    }
+}
+
 /// The ratio a divider drag at `pointer` (in the same coordinates as `parent`) produces.
 pub fn ratio_for_drag(divider: &Divider, pointer_x: f32, pointer_y: f32) -> f32 {
     let parent = divider.parent;
@@ -411,7 +588,9 @@ pub fn ratio_for_drag(divider: &Divider, pointer_x: f32, pointer_y: f32) -> f32 
         divider.rect.h
     };
     let usable = (size - thickness).max(1.0);
-    (offset / usable).clamp(MIN_RATIO, 1.0 - MIN_RATIO)
+    let raw = offset / usable;
+    let ratio = if raw.is_finite() { raw } else { 0.5 };
+    ratio.clamp(MIN_RATIO, 1.0 - MIN_RATIO)
 }
 
 #[cfg(test)]
@@ -601,5 +780,142 @@ mod tests {
         let mut tree = grid();
         tree.swap(1, 3);
         assert_eq!(tree.leaves(), vec![3, 2, 1]);
+    }
+
+    #[test]
+    fn clamp_ratio_at_respects_preferred_bounds_for_single_splits() {
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 404.0,
+            h: 304.0,
+        };
+        let mut vertical = Node::leaf(0);
+        vertical.split(0, true, 1);
+        let pref = |_: usize, is_vert: bool| if is_vert { 120.0 } else { 90.0 };
+        let hard = |_: usize, is_vert: bool| if is_vert { 80.0 } else { 40.0 };
+        assert!(vertical.clamp_ratio_at(0, area, DIVIDER, 0.01, &pref, &hard));
+        let (panes, _) = vertical.layout(area, DIVIDER);
+        assert!((panes[0].1.w - 120.0).abs() < 1e-2);
+        assert!(vertical.clamp_ratio_at(0, area, DIVIDER, 0.99, &pref, &hard));
+        let (panes, _) = vertical.layout(area, DIVIDER);
+        assert!((panes[1].1.w - 120.0).abs() < 1e-2);
+
+        let mut horizontal = Node::leaf(0);
+        horizontal.split(0, false, 1);
+        assert!(horizontal.clamp_ratio_at(0, area, DIVIDER, 0.01, &pref, &hard));
+        let (panes, _) = horizontal.layout(area, DIVIDER);
+        assert!((panes[0].1.h - 90.0).abs() < 1e-2);
+        assert!(horizontal.clamp_ratio_at(0, area, DIVIDER, 0.99, &pref, &hard));
+        let (panes, _) = horizontal.layout(area, DIVIDER);
+        assert!((panes[1].1.h - 90.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn clamp_ratio_at_clamps_dragged_split_and_descendants() {
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 600.0,
+            h: 400.0,
+        };
+        // 0 above (1 above 2); initially inner split gives 1 only 10% of the bottom half.
+        let mut tree = Node::Split {
+            vertical: false,
+            ratio: 0.4,
+            first: Box::new(Node::Leaf(0)),
+            second: Box::new(Node::Split {
+                vertical: false,
+                ratio: MIN_RATIO,
+                first: Box::new(Node::Leaf(1)),
+                second: Box::new(Node::Leaf(2)),
+            }),
+        };
+        let pref = |id: usize, _: bool| if id == 1 { 120.0 } else { 80.0 };
+        let hard = |id: usize, _: bool| if id == 1 { 80.0 } else { 40.0 };
+        assert!(tree.clamp_ratio_at(0, area, DIVIDER, 0.95, &pref, &hard));
+        let (panes, _) = tree.layout(area, DIVIDER);
+        let h = |id: usize| panes.iter().find(|(p, _)| *p == id).unwrap().1.h;
+        assert!(h(1) >= 120.0 - 1e-2, "h(1)={}", h(1));
+        assert!(h(2) >= 80.0 - 1e-2, "h(2)={}", h(2));
+        assert!(h(0) >= 80.0 - 1e-2, "h(0)={}", h(0));
+    }
+
+    #[test]
+    fn clamp_ratio_at_falls_back_to_hard_and_proportional_bounds_in_tight_viewports() {
+        let mut tree = Node::leaf(0);
+        tree.split(0, false, 1);
+        let pref = |_: usize, _: bool| 140.0;
+        let hard = |id: usize, _: bool| if id == 0 { 80.0 } else { 40.0 };
+
+        // Tight for pref (280 > 196), fits hard (120 <= 196).
+        let medium = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 200.0,
+        };
+        assert!(tree.clamp_ratio_at(0, medium, DIVIDER, 0.01, &pref, &hard));
+        let (panes, _) = tree.layout(medium, DIVIDER);
+        assert!((panes[0].1.h - 80.0).abs() < 1e-2);
+        assert!(tree.clamp_ratio_at(0, medium, DIVIDER, 0.99, &pref, &hard));
+        let (panes, _) = tree.layout(medium, DIVIDER);
+        assert!((panes[1].1.h - 40.0).abs() < 1e-2);
+
+        // Even hard exceeds usable (120 > 80): proportional split 80/(80+40) = 2/3.
+        let tiny = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 84.0,
+        };
+        assert!(tree.clamp_ratio_at(0, tiny, DIVIDER, 0.01, &pref, &hard));
+        let Node::Split { ratio, .. } = tree else {
+            panic!("expected split");
+        };
+        assert!((ratio - 80.0 / 120.0).abs() < 1e-3);
+        assert!((MIN_RATIO..=1.0 - MIN_RATIO).contains(&ratio));
+    }
+
+    #[test]
+    fn non_finite_inputs_always_yield_finite_bounded_ratios() {
+        let mut tree = Node::Split {
+            vertical: true,
+            ratio: f32::NAN,
+            first: Box::new(Node::Leaf(0)),
+            second: Box::new(Node::Leaf(1)),
+        };
+        let area = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 400.0,
+            h: 300.0,
+        };
+        let (_, dividers) = tree.layout(area, DIVIDER);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let r = ratio_for_drag(&dividers[0], bad, 0.0);
+            assert!(r.is_finite() && (MIN_RATIO..=1.0 - MIN_RATIO).contains(&r));
+        }
+
+        let inf_min = |_: usize, _: bool| f32::INFINITY;
+        let nan_min = |_: usize, _: bool| f32::NAN;
+        assert!(tree.clamp_ratio_at(0, area, DIVIDER, f32::NAN, &inf_min, &nan_min));
+        let Node::Split { ratio, .. } = tree else {
+            panic!("expected split");
+        };
+        assert!(ratio.is_finite() && (MIN_RATIO..=1.0 - MIN_RATIO).contains(&ratio));
+
+        tree = Node::Split {
+            vertical: true,
+            ratio: f32::INFINITY,
+            first: Box::new(Node::Leaf(0)),
+            second: Box::new(Node::Leaf(1)),
+        };
+        tree.clamp_ratios(area, DIVIDER, &nan_min, &inf_min);
+        let Node::Split { ratio, .. } = tree else {
+            panic!("expected split");
+        };
+        assert!(ratio.is_finite() && (MIN_RATIO..=1.0 - MIN_RATIO).contains(&ratio));
+        assert!((bounded_ratio(f32::NAN, f32::NAN, 10.0, 10.0, 5.0, 5.0) - 0.5).abs() < 1e-6);
     }
 }

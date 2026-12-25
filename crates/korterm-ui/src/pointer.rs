@@ -69,6 +69,27 @@ pub fn install(
             if mouse_press.get().is_some() {
                 return;
             }
+            // A line between groups is dragged to resize them without shifting focus first.
+            let group_divider = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                let divider = crate::group_divider_at(&t, px, py);
+                if let Some(divider) = divider {
+                    t.divider_dragging.set(Some(divider.vertical));
+                }
+                divider
+            };
+            if let Some(divider) = group_divider {
+                group_dragging.set(Some(divider.index));
+                dragging.set(None);
+                let cursor = if divider.vertical {
+                    "col-resize"
+                } else {
+                    "row-resize"
+                };
+                area.set_cursor(gdk::Cursor::from_name(cursor, None).as_ref());
+                return;
+            }
             // A press in another group's area makes that group the focused one. The rows are
             // updated after the borrow of the terminal ends.
             let focus_changed = {
@@ -91,12 +112,6 @@ pub fn install(
             }
             let t = terminal.borrow();
             let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
-            // A line between groups is dragged to resize them.
-            if let Some(divider) = crate::group_divider_at(&t, px, py) {
-                group_dragging.set(Some(divider.index));
-                dragging.set(None);
-                return;
-            }
             // The scrollbar strip takes the press before selection or dividers do.
             if let Some(id) = t.hovered_pane {
                 if let Some(bar) = crate::scrollbar_of(&t, id) {
@@ -121,7 +136,20 @@ pub fn install(
                     }
                 }
             }
-            dragging.set(crate::divider_at(&t, px, py).map(|d| d.index));
+            let pane_divider = crate::divider_at(&t, px, py);
+            if let Some(divider) = pane_divider {
+                dragging.set(Some(divider.index));
+                t.divider_dragging.set(Some(divider.vertical));
+                let cursor = if divider.vertical {
+                    "col-resize"
+                } else {
+                    "row-resize"
+                };
+                drop(t);
+                area.set_cursor(gdk::Cursor::from_name(cursor, None).as_ref());
+            } else {
+                dragging.set(None);
+            }
         });
     }
     {
@@ -134,6 +162,7 @@ pub fn install(
         let group_dragging = Rc::clone(&group_dragging);
         let mouse_press = Rc::clone(&mouse_press);
         let area = area.clone();
+        let window_drag = window.clone();
         drag.connect_drag_update(move |drag, dx, dy| {
             let (x0, y0) = origin.get();
             if let Some(index) = group_dragging.get() {
@@ -141,6 +170,11 @@ pub fn install(
                 let (px, py) = ((x0 + dx) as f32 * t.scale, (y0 + dy) as f32 * t.scale);
                 crate::drag_group_divider(&mut t, index, px, py);
                 drop(t);
+                gtk4::prelude::ActionGroupExt::activate_action(
+                    &window_drag,
+                    "reposition-rows",
+                    None,
+                );
                 area.queue_render();
                 return;
             }
@@ -220,7 +254,18 @@ pub fn install(
         let mouse_press = Rc::clone(&mouse_press);
         let area = area.clone();
         drag.connect_drag_end(move |drag, dx, dy| {
-            if group_dragging.take().is_some() {
+            if group_dragging.take().is_some() || dragging.take().is_some() {
+                let (x0, y0) = origin.get();
+                let mut t = terminal.borrow_mut();
+                t.divider_dragging.set(None);
+                let (px, py) = ((x0 + dx) as f32 * t.scale, (y0 + dy) as f32 * t.scale);
+                if px >= 0.0 && py >= 0.0 && px < t.viewport[0] && py < t.viewport[1] {
+                    t.pointer_at = Some((px, py));
+                    crate::sync_pointer_cursor_px(&area, &t, px, py, drag.current_event_state());
+                } else {
+                    t.pointer_at = None;
+                    area.set_cursor(gdk::Cursor::from_name("text", None).as_ref());
+                }
                 return;
             }
             if scrolling.take().is_some() {
@@ -231,9 +276,6 @@ pub fn install(
                 }
                 area.set_cursor(gdk::Cursor::from_name("pointer", None).as_ref());
                 area.queue_render();
-                return;
-            }
-            if dragging.take().is_some() {
                 return;
             }
             if mouse_press
@@ -257,6 +299,38 @@ pub fn install(
             copy_finished_selection(&area, &terminal.borrow());
         });
     }
+    {
+        let terminal = Rc::clone(&terminal);
+        let dragging = Rc::clone(&dragging);
+        let scrolling = Rc::clone(&scrolling);
+        let group_dragging = Rc::clone(&group_dragging);
+        let mouse_press = Rc::clone(&mouse_press);
+        let area = area.clone();
+        drag.connect_cancel(move |gesture, _| {
+            let state = gesture.current_event_state();
+            release_reported_at_pointer(&terminal, &mouse_press, mouse::Button::Left, state);
+            group_dragging.set(None);
+            dragging.set(None);
+            let was_scrolling = scrolling.take().is_some();
+            {
+                let mut t = terminal.borrow_mut();
+                t.bar_dragging.set(false);
+                t.bar_hot = false;
+                t.divider_dragging.set(None);
+            }
+            let t = terminal.borrow();
+            if let Some((px, py)) = t.pointer_at {
+                crate::sync_pointer_cursor_px(&area, &t, px, py, state);
+            } else {
+                area.set_cursor(gdk::Cursor::from_name("text", None).as_ref());
+            }
+            drop(t);
+            if was_scrolling {
+                crate::start_bar_fade(&area, &terminal);
+            }
+            area.queue_render();
+        });
+    }
     area.add_controller(drag);
 
     let window_click = window.clone();
@@ -271,19 +345,76 @@ pub fn install(
             // Keyboard input follows the pointer back to the terminal, away from the search field.
             area.grab_focus();
             release_any_reported(&terminal, &mouse_press, gesture.current_event_state());
-            // A double click on a divider equalizes every pane in the active tab.
-            if n_press == 2 {
-                let (px, py) = {
-                    let t = terminal.borrow();
-                    (x as f32 * t.scale, y as f32 * t.scale)
-                };
-                let divider = crate::divider_at(&terminal.borrow(), px, py);
-                if let Some(divider) = divider {
+            let on_group_divider = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                crate::group_divider_at(&t, px, py).is_some()
+            };
+            if on_group_divider {
+                if n_press == 2 {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
                     let mut t = terminal.borrow_mut();
-                    let active = t.active;
-                    let _ = divider;
-                    t.tabs[active].layout.equalize();
+                    t.arrangement.equalize();
+                    crate::clamp_group_ratios(&mut t);
                     crate::fit_grid(&mut t);
+                    drop(t);
+                    gtk4::prelude::ActionGroupExt::activate_action(
+                        &window_click,
+                        "reposition-rows",
+                        None,
+                    );
+                    let t = terminal.borrow();
+                    crate::sync_pointer_cursor_px(
+                        &area,
+                        &t,
+                        x as f32 * t.scale,
+                        y as f32 * t.scale,
+                        gesture.current_event_state(),
+                    );
+                    drop(t);
+                    area.queue_render();
+                }
+                return;
+            }
+            // A double click on a divider equalizes every pane in its tab (focused or not).
+            if n_press == 2 {
+                let (on_pane_divider, focus_changed) = {
+                    let mut t = terminal.borrow_mut();
+                    let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                    if crate::pane_divider_at(&t, px, py).is_some() {
+                        let focus_changed = match t.group_at(px, py) {
+                            Some(group) if group != t.focus => {
+                                t.focus_group(group);
+                                true
+                            }
+                            _ => false,
+                        };
+                        let active = t.active;
+                        t.tabs[active].layout.equalize();
+                        crate::fit_grid(&mut t);
+                        (true, focus_changed)
+                    } else {
+                        (false, false)
+                    }
+                };
+                if on_pane_divider {
+                    gesture.set_state(gtk4::EventSequenceState::Claimed);
+                    if focus_changed {
+                        gtk4::prelude::ActionGroupExt::activate_action(
+                            &window_click,
+                            "refresh-rows",
+                            None,
+                        );
+                    }
+                    let t = terminal.borrow();
+                    crate::sync_pointer_cursor_px(
+                        &area,
+                        &t,
+                        x as f32 * t.scale,
+                        y as f32 * t.scale,
+                        gesture.current_event_state(),
+                    );
+                    drop(t);
                     area.queue_render();
                     return;
                 }
@@ -405,6 +536,17 @@ pub fn install(
         let area = area.clone();
         let window = window.clone();
         middle.connect_pressed(move |gesture, _, x, y| {
+            let state = gesture.current_event_state();
+            release_any_reported(&terminal, &mouse_press, state);
+            let on_divider = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                crate::group_divider_at(&t, px, py).is_some()
+                    || crate::pane_divider_at(&t, px, py).is_some()
+            };
+            if on_divider {
+                return;
+            }
             // The pane that is pasted into takes the focus, as with a click.
             let focus_changed = {
                 let mut t = terminal.borrow_mut();
@@ -414,8 +556,6 @@ pub fn install(
             if focus_changed {
                 gtk4::prelude::ActionGroupExt::activate_action(&window, "refresh-rows", None);
             }
-            let state = gesture.current_event_state();
-            release_any_reported(&terminal, &mouse_press, state);
             if !state.contains(gdk::ModifierType::SHIFT_MASK) {
                 let reported = {
                     let t = terminal.borrow();
@@ -487,6 +627,17 @@ pub fn install(
         let menu_parent = menu_parent.upcast_ref::<gtk4::Widget>().downgrade();
         let window = window.clone();
         right.connect_pressed(move |gesture, _, x, y| {
+            let state = gesture.current_event_state();
+            release_any_reported(&terminal, &mouse_press, state);
+            let on_divider = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                crate::group_divider_at(&t, px, py).is_some()
+                    || crate::pane_divider_at(&t, px, py).is_some()
+            };
+            if on_divider {
+                return;
+            }
             // The pane under the pointer takes the focus, so the menu acts on it.
             let focus_changed = {
                 let mut t = terminal.borrow_mut();
@@ -496,8 +647,6 @@ pub fn install(
             if focus_changed {
                 gtk4::prelude::ActionGroupExt::activate_action(&window, "refresh-rows", None);
             }
-            let state = gesture.current_event_state();
-            release_any_reported(&terminal, &mouse_press, state);
             if !state.contains(gdk::ModifierType::SHIFT_MASK) {
                 let reported = {
                     let t = terminal.borrow();
@@ -686,7 +835,7 @@ fn pane_points_for_target(t: &Terminal, target: PasteTarget) -> Option<f32> {
 
 /// Dividers and the scrollbar stay local even while a program reads mouse events.
 pub(crate) fn ui_chrome_at(t: &Terminal, px: f32, py: f32) -> bool {
-    if crate::group_divider_at(t, px, py).is_some() || crate::divider_at(t, px, py).is_some() {
+    if crate::group_divider_at(t, px, py).is_some() || crate::pane_divider_at(t, px, py).is_some() {
         return true;
     }
     crate::pane_at(t, px, py)

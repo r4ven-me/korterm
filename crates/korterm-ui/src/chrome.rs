@@ -664,6 +664,18 @@ const SESSION_LABEL_CHARS: usize = 16;
 /// Smallest movement, in logical pixels, that turns a press on a tab into a drag.
 const DRAG_THRESHOLD: f64 = 8.0;
 
+/// Position and size of one group's tab row overlay, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowBounds {
+    pub session: usize,
+    pub group: usize,
+    pub level: Option<u64>,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
 /// One group's tab row, as the window lays it out: the group, its tab titles and the active
 /// one, and where the row goes over the terminal area (logical pixels).
 pub struct RowPlacement {
@@ -689,6 +701,20 @@ pub struct RowPlacement {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+}
+
+impl RowPlacement {
+    pub fn bounds(&self) -> RowBounds {
+        RowBounds {
+            session: self.session,
+            group: self.group,
+            level: self.level,
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+        }
+    }
 }
 
 /// Logical row sizes include CSS margins. Device scaling is applied by the caller.
@@ -1253,10 +1279,10 @@ impl Chrome {
     }
 
     /// Moves and resizes the rows that are on show, keeping the widgets.
-    fn move_rows(&self, placements: &[RowPlacement]) {
+    fn move_rows(&self, bounds: &[RowBounds]) {
         for widgets in self.rows.borrow().iter() {
             let row = &widgets.widget;
-            if let Some(placement) = placements
+            if let Some(placement) = bounds
                 .iter()
                 .find(|p| (p.session, p.group, p.level) == widgets.key)
             {
@@ -1268,6 +1294,28 @@ impl Chrome {
                 row.set_margin_top(placement.y.round() as i32);
             }
         }
+    }
+
+    /// Repositions the existing row overlay widgets to match updated group bounds without
+    /// rebuilding them.
+    pub fn reposition_rows(&self, bounds: &[RowBounds]) {
+        let geometry = rows_geometry_bounds(bounds);
+        if *self.geometry.borrow() == geometry {
+            return;
+        }
+        let all_present = {
+            let rows = self.rows.borrow();
+            rows.len() == bounds.len()
+                && bounds
+                    .iter()
+                    .all(|b| rows.iter().any(|w| w.key == (b.session, b.group, b.level)))
+        };
+        if all_present {
+            *self.geometry.borrow_mut() = geometry;
+        } else {
+            self.geometry.borrow_mut().clear();
+        }
+        self.move_rows(bounds);
     }
 
     /// Rebuilds every group's tab row at its place over the terminal area.
@@ -1290,17 +1338,18 @@ impl Chrome {
             actions.double_click_empty_new_tab,
             actions.middle_click_tab_close
         ));
+        let bounds: Vec<RowBounds> = placements.iter().map(RowPlacement::bounds).collect();
+        let geometry = rows_geometry_bounds(&bounds);
         if *self.signature.borrow() == signature {
             // The same tabs: moving or resizing the rows is all that may be left to do.
-            let geometry = rows_geometry(&placements);
             if *self.geometry.borrow() != geometry {
                 *self.geometry.borrow_mut() = geometry;
-                self.move_rows(&placements);
+                self.move_rows(&bounds);
             }
             return;
         }
         *self.signature.borrow_mut() = signature;
-        *self.geometry.borrow_mut() = rows_geometry(&placements);
+        *self.geometry.borrow_mut() = geometry;
         for widget in self.overlays.borrow_mut().drain(..) {
             self.rows_layer.remove_overlay(&widget);
         }
@@ -1398,9 +1447,15 @@ fn rows_signature(placements: &[RowPlacement]) -> String {
 }
 
 /// Where the rows are, in whole pixels.
+#[cfg(test)]
 fn rows_geometry(placements: &[RowPlacement]) -> String {
+    let bounds: Vec<RowBounds> = placements.iter().map(RowPlacement::bounds).collect();
+    rows_geometry_bounds(&bounds)
+}
+
+fn rows_geometry_bounds(bounds: &[RowBounds]) -> String {
     let mut out = String::new();
-    for placement in placements {
+    for placement in bounds {
         out.push_str(&format!(
             "{}|{}|{}|{}|{}|{:?}|{}\n",
             placement.group,
