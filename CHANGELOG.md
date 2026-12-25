@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.24
+
 - Show resize cursors when hovering or dragging split tab-group dividers, move tab bars synchronously while dragging, and keep splits within minimum bounds when dragging or equalizing dividers so they cannot cross or overlap tab bars.
 
 ## 0.9.23
