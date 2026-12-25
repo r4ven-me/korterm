@@ -27,6 +27,10 @@ The plugin's gear edits the list and sets both keys.
 
 The list caches its rows and search index. Changes to the commands clear the cache.
 
+![Quick commands bar and F2 search](media/quick-commands.jpeg)
+
+![Quick commands demo](media/plugin_quick_commands.gif)
+
 ## Menus
 
 Right-click a command button for:

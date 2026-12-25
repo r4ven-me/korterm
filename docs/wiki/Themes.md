@@ -14,6 +14,21 @@ The interface follows the active profile's terminal theme by default. To use the
 GTK theme for window controls and other interface surfaces, set `interface-colors: gtk`.
 See [Configuration](Configuration.md).
 
+| Dark | Light |
+| --- | --- |
+| ![Kornord Dark](media/workspace-kornord-dark.jpeg) | ![Kornord Light](media/workspace-kornord-light.jpeg) |
+| ![Solarized Dark](media/workspace-solarized-dark.jpeg) | ![Solarized Light](media/workspace-solarized-light.jpeg) |
+| ![Dracula Dark](media/workspace-dracula-dark.jpeg) | ![Dracula Light](media/workspace-dracula-light.jpeg) |
+| ![Gruvbox Dark](media/workspace-gruvbox-dark.jpeg) | ![Gruvbox Light](media/workspace-gruvbox-light.jpeg) |
+
+<details>
+  <summary>Minimal default mode (no plugins)</summary>
+  <p>
+    <img src="media/minimal-kornord-dark.jpeg" alt="Minimal KorTerm window in Kornord Dark" width="49%">
+    <img src="media/minimal-kornord-light.jpeg" alt="Minimal KorTerm window in Kornord Light" width="49%">
+  </p>
+</details>
+
 ## User themes
 
 User themes are YAML files in `~/.config/korterm/themes/`.
@@ -50,6 +65,8 @@ In Preferences > Appearance:
 - **Save as new theme** saves the current colours under a name you choose and selects that copy in the active profile.
 - **Export theme...** and **Import theme...** read and write the same YAML file.
   An imported theme with a taken name becomes "<name> (imported)".
+
+![Appearance theme settings](media/preferences-appearance.jpeg)
 
 ## Extended palette
 

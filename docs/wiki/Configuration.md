@@ -77,6 +77,8 @@ link-url: true
 | `paste-crlf-to-lf` | `true` | Starting choice in that dialog: convert CRLF and CR to LF. |
 | `selection-word-chars` | common separators, including `@` | Characters that end a word for double-click. Editable in Preferences > Behavior. |
 
+![Advanced Paste dialog](media/advanced-paste.jpeg)
+
 ### Tabs, scrollback and window
 
 | Key | Default | Meaning |
@@ -136,3 +138,7 @@ Preferences applies and saves changes immediately to the active profile file (`c
 - In **Preferences > Profiles**, switch between profiles in real time, create a new profile (blank or copied from the current settings), reset the active profile to defaults, or delete named profiles other than `Default`.
 - In **Preferences > Behavior > Session**, set `command`, `working-directory`, and `scrollback-lines`.
 - In **Preferences > Appearance**, choose `theme`, toggle `adapt-extended-colors`, and customize theme colours. See [Themes](Themes.md) for colour schemes. Plugin keys are listed on the [Plugins](Plugins.md) page.
+
+![Profiles settings](media/preferences-profiles.jpeg)
+
+![Appearance settings](media/preferences-appearance.jpeg)

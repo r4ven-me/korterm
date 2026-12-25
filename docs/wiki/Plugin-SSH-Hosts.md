@@ -12,6 +12,10 @@ The header button with a server icon opens a side panel. It lists the hosts of `
 - Drag the divider between the panel and the terminal to change the panel width. KorTerm remembers it.
 - **F3** shows or hides the panel. You can change the key in the gear or in Shortcuts. F1 shows About.
 
+![SSH hosts side panel](media/ssh-manager.jpeg)
+
+![SSH hosts demo](media/plugin_ssh_manager.gif)
+
 ## Connecting
 
 - Double-click a host, or press Enter, to connect in a new tab named after the host.

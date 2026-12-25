@@ -38,6 +38,8 @@ Choose **Session recordings…** in the record button's menu. The browser lists 
 
 Use the trash button to delete a recording after confirmation.
 
+![Session recordings browser](media/session-recordings.jpeg)
+
 ## Play back a recording
 
 Click the play button next to a recording to open a read-only tab marked with a play icon. Playback shows captured output; it does not rerun commands or accept shell input.
@@ -48,6 +50,8 @@ The playback bar shows the current position and total duration. With the playbac
 |---|---|
 | Pause / Resume | `Space` |
 | Replay from the beginning | `R` |
+
+![Session recording and playback demo](media/session_recording.gif)
 
 ## Storage
 

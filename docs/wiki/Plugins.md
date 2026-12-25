@@ -2,6 +2,8 @@
 
 Plugins add optional features to KorTerm. All plugins are off by default.
 
+![KorTerm with optional plugins enabled](media/workspace-kornord-dark.jpeg)
+
 Turn a plugin on in Preferences > Plugins, or set its key in `config.yaml`.
 The gear next to a plugin holds its own settings.
 

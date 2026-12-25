@@ -14,6 +14,8 @@
 Each profile is a complete configuration file (`Default` in `config.yaml`, named profiles in `profiles/<Name>.yaml`, or an explicit file passed via `--profile`).
 Switch or create profiles live in Preferences > Profiles, or start separate concurrent instances with `korterm --profile <NAME|PATH>`. See [Configuration](Configuration.md).
 
+![Profiles settings](media/preferences-profiles.jpeg)
+
 ## Tabs
 
 | Action | Shortcut |
@@ -28,6 +30,8 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
   Switching tabs or panes updates the title without changing tab names.
 - SSH and playback keep their session title when a local directory would be wrong.
 
+![Sessions and windows demo](media/sessions_windows.gif)
+
 ## Split panes
 
 | Action | Shortcut |
@@ -40,6 +44,10 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
 - A repeated split divides the focused pane and focuses the new one.
 - Drag a divider with the mouse. Each pane is sized to its area.
 
+![Three split panes in one tab](media/split-panes.jpeg)
+
+![Tabs, groups, and splits demo](media/panes_tabs_groups.gif)
+
 ## Selection and clipboard
 
 - Drag to select. Double-click selects a word. Select All is in the menu.
@@ -47,6 +55,9 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
 - `copy-on-select` copies to the clipboard or the primary selection.
 - Paste uses bracketed paste when the program asks for it.
 - Right-click shows Copy, Paste and Select All.
+- Enable `paste-confirm` to review and edit multi-line pastes in the Advanced Paste dialog before sending.
+
+![Advanced Paste dialog](media/advanced-paste.jpeg)
 
 ## Scrollback and find
 
@@ -55,6 +66,8 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
 - Ctrl+Shift+F opens a search bar. It searches the scrollback and highlights every match.
   Enter and Shift+Enter move between matches. Ctrl+G and Ctrl+Shift+G do the same from the terminal.
 - The `Aa` switch makes the search case-sensitive. The `.*` switch uses a regular expression.
+
+![Scrollback search demo](media/search.gif)
 
 ## Links
 
@@ -71,6 +84,8 @@ Right-click the window and choose Preferences.
 - **Plugins** and **Shortcuts** have their own pages.
 
 Changes apply and save immediately to the active profile file (keeping a `.bak` backup), except the language, which applies after restart.
+
+![Appearance settings](media/preferences-appearance.jpeg)
 
 ## Toggle and quit
 

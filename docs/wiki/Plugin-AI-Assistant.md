@@ -21,6 +21,8 @@ Read [AI privacy and upgrade](Plugin-AI-Privacy-and-Upgrade.md) before you send 
    An optional SSH proxy uses an existing SSH host with keys, agent and ProxyJump.
    Interactive password or askpass for the background tunnel is not implemented.
 
+![AI assistant demo](media/plugin_ai_assistant.gif)
+
 ## Sending context
 
 Choose selection, screen, an episode or a local history-search excerpt.
@@ -31,6 +33,10 @@ Check and edit each attachment before you press **Send**.
 - Web search is off for chats with attachments. This stops the model from sending attachments in search queries.
 - Send includes the conversation and unknown-state metadata.
 - Provider billing, retention and privacy rules apply.
+
+![AI assistant explaining selected output](media/ai-explain-selection.jpeg)
+
+![Attachment review and secret masking](media/ai-secret-masking.jpeg)
 
 ## Panes and chats
 
@@ -64,7 +70,11 @@ Neither one retries, or moves to another session.
 Text can join input that is already there, or trigger editor actions.
 No Enter does not guarantee that nothing runs.
 
+![Command confirmation overlay](media/ai-run-confirm.jpeg)
+
 ## Agent tools
+
+![AI assistant agent settings](media/ai-agent-settings.jpeg)
 
 ### Run command
 
