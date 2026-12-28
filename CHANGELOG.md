@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Protect scrollback history from `CSI 3 J` (`clear`, `tput clear`, and similar sequences) by default via `protect-scrollback` under Preferences > Behavior > Session, and add an explicit Clear scrollback action in the terminal context menu and customizable shortcuts (`Ctrl+Shift+K`).
+
 ## 0.9.24
 
 - Show resize cursors when hovering or dragging split tab-group dividers, move tab bars synchronously while dragging, and keep splits within minimum bounds when dragging or equalizing dividers so they cannot cross or overlap tab bars.

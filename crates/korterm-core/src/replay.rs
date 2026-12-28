@@ -27,6 +27,7 @@ pub struct ReplayStatus {
 pub(super) struct ReplayState {
     events: Vec<ReplayEvent>,
     parser: Processor,
+    scrollback_filter: ScrollbackClearFilter,
     /// When the parser began holding output for a synchronized update (`CSI ? 2026 h`).
     sync_since: Option<Duration>,
     options: SessionOptions,
@@ -119,9 +120,11 @@ impl Session {
             }),
             identity: capture::next_identity(),
             capture: capture::shared(),
+            protect_scrollback: Arc::new(AtomicBool::new(options.protect_scrollback)),
             replay: Some(Mutex::new(ReplayState {
                 events,
                 parser: Processor::new(),
+                scrollback_filter: ScrollbackClearFilter::default(),
                 sync_since: None,
                 options,
                 status: ReplayStatus {
@@ -174,6 +177,7 @@ impl Session {
         let ReplayState {
             events,
             parser,
+            scrollback_filter,
             sync_since,
             status,
             ..
@@ -185,7 +189,20 @@ impl Session {
         {
             match &event.action {
                 ReplayAction::Output(bytes) => {
-                    parser.advance(&mut *term, bytes);
+                    const REPLAY_FILTER_CHUNK: usize = 64 * 1024;
+                    let protect = self.protect_scrollback.load(Ordering::Relaxed);
+                    if protect || scrollback_filter.has_buffered() {
+                        let mut filtered = Vec::with_capacity(bytes.len().min(REPLAY_FILTER_CHUNK));
+                        for chunk in bytes.chunks(REPLAY_FILTER_CHUNK) {
+                            filtered.clear();
+                            scrollback_filter.filter(protect, chunk, &mut filtered);
+                            if !filtered.is_empty() {
+                                parser.advance(&mut *term, &filtered);
+                            }
+                        }
+                    } else {
+                        parser.advance(&mut *term, bytes);
+                    }
                     if parser.sync_timeout().sync_timeout().is_some() {
                         sync_since.get_or_insert(event.at);
                     } else {
@@ -200,6 +217,13 @@ impl Session {
             status.next_event += 1;
         }
         status.finished = status.next_event == events.len();
+        if status.finished && scrollback_filter.has_buffered() {
+            let mut tail = Vec::new();
+            scrollback_filter.flush(&mut tail);
+            if !tail.is_empty() {
+                parser.advance(&mut *term, &tail);
+            }
+        }
         // A live terminal releases held output after 150 ms. Recorded time does the same, so an
         // update that was never closed does not leave the screen out of date.
         let mut released = false;
@@ -240,6 +264,7 @@ impl Session {
         };
         *self.term.lock() = terminal(&state.options, listener);
         state.parser = Processor::new();
+        state.scrollback_filter = ScrollbackClearFilter::default();
         state.sync_since = None;
         state.status.position = Duration::ZERO;
         state.status.next_event = 0;

@@ -49,6 +49,7 @@ pub enum Action {
     ZoomReset,
     ScrollPageUp,
     ScrollPageDown,
+    ClearScrollback,
     NewWindow,
     Find,
     FindNext,
@@ -285,6 +286,12 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             "scroll-page-down",
             crate::i18n::text("Scroll one page down", "Прокрутить на страницу вниз"),
             &["<Shift>Page_Down"],
+        ),
+        (
+            Action::ClearScrollback,
+            "clear-scrollback",
+            crate::i18n::text("Clear scrollback", "Очистить историю"),
+            &["<Primary><Shift>k"],
         ),
         (
             Action::NewWindow,
@@ -786,5 +793,24 @@ mod tests {
             Some(Action::FocusTab1)
         );
         assert_eq!(bindings.lookup(Key::_1, ctrl_alt), None);
+    }
+
+    #[test]
+    fn clear_scrollback_shortcut_defaults_to_ctrl_shift_k() {
+        assert!(is_action_name("clear-scrollback"));
+        assert_eq!(default_of(Action::ClearScrollback), "<Primary><Shift>k");
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        let bindings = Bindings {
+            entries: vec![(Action::ClearScrollback, Key::k, ctrl_shift)],
+        };
+        assert_eq!(
+            bindings.lookup(Key::k, ctrl_shift),
+            Some(Action::ClearScrollback)
+        );
+        assert_eq!(
+            bindings.lookup(Key::K, ctrl_shift),
+            Some(Action::ClearScrollback)
+        );
+        assert_eq!(bindings.lookup(Key::k, ModifierType::CONTROL_MASK), None);
     }
 }

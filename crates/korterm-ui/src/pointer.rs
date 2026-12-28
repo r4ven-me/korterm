@@ -1100,6 +1100,15 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
             "korterm-tabler-select-all-symbolic",
             "win.select-all",
         ),
+    ];
+    if !terminal.borrow().session().is_replay() {
+        items.push(context_item(
+            crate::i18n::text("Clear scrollback", "Очистить историю"),
+            "korterm-tabler-clear-all-symbolic",
+            "win.clear-scrollback",
+        ));
+    }
+    items.extend([
         context_item(
             crate::i18n::text("New tab", "Новая вкладка"),
             "korterm-tabler-square-plus-symbolic",
@@ -1115,7 +1124,7 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
             "korterm-tabler-columns-2-symbolic",
             "win.split-side",
         ),
-    ];
+    ]);
     // Swapping panes only makes sense with several, and only towards a side that has a neighbour.
     for (english, russian, icon, action, side) in [
         (

@@ -1843,6 +1843,16 @@ fn open_window(
         });
         window.add_action(&action);
     }
+    {
+        let ui = Rc::downgrade(&ui);
+        let action = gio::SimpleAction::new("clear-scrollback", None);
+        action.connect_activate(move |_, _| {
+            if let Some(ui) = ui.upgrade() {
+                ui.clear_scrollback();
+            }
+        });
+        window.add_action(&action);
+    }
     for (name, side) in [
         ("swap-pane-up", layout::Side::Top),
         ("swap-pane-down", layout::Side::Bottom),
@@ -4082,6 +4092,7 @@ impl Ui {
                 }
                 self.area.queue_render();
             }
+            Action::ClearScrollback => self.clear_scrollback(),
             Action::NewWindow => self.new_window(),
             Action::Find => self.toggle_find(),
             Action::FindNext => self.find_step(true),
@@ -4106,7 +4117,25 @@ impl Ui {
             }
             shortcut::Action::RecordTab => self.terminal.borrow().settings.session_recording,
             shortcut::Action::ToggleAiPanel => self.terminal.borrow().settings.ai_assistant,
+            shortcut::Action::ClearScrollback => !self.terminal.borrow().session().is_replay(),
             _ => true,
+        }
+    }
+
+    fn clear_scrollback(&self) {
+        {
+            let t = self.terminal.borrow();
+            let session = t.session();
+            if session.is_replay() {
+                return;
+            }
+            session.clear_scrollback();
+        }
+        if self.find_bar.is_open() {
+            self.find_query();
+        } else {
+            self.terminal.borrow_mut().search.clear();
+            self.area.queue_render();
         }
     }
 
@@ -4361,8 +4390,36 @@ impl Ui {
             t.session_options.shell = command;
             t.session_options.working_directory = settings.working_directory.clone();
             t.session_options.scrollback_lines = Some(scrollback);
+            t.session_options.protect_scrollback = settings.protect_scrollback;
             t.session_options.word_chars = Some(settings.selection_word_chars.clone());
             t.session_options.cursor_shape = cursor_shape_of(settings.cursor_style);
+            let protect_scrollback = settings.protect_scrollback;
+            for tab in &t.tabs {
+                for pane in &tab.panes {
+                    pane.session.set_protect_scrollback(protect_scrollback);
+                }
+            }
+            for group in &t.groups {
+                for tab in &group.tabs {
+                    for pane in &tab.panes {
+                        pane.session.set_protect_scrollback(protect_scrollback);
+                    }
+                }
+            }
+            for ws in &t.workspaces {
+                for tab in &ws.tabs {
+                    for pane in &tab.panes {
+                        pane.session.set_protect_scrollback(protect_scrollback);
+                    }
+                }
+                for group in &ws.groups {
+                    for tab in &group.tabs {
+                        for pane in &tab.panes {
+                            pane.session.set_protect_scrollback(protect_scrollback);
+                        }
+                    }
+                }
+            }
             t.settings = settings;
             fit_grid(&mut t);
         }
@@ -7856,6 +7913,7 @@ fn local_session_options(settings: &Settings) -> SessionOptions {
         shell: settings.resolved_command(),
         working_directory: settings.working_directory.clone(),
         scrollback_lines: Some(settings.resolved_scrollback()),
+        protect_scrollback: settings.protect_scrollback,
         word_chars: Some(settings.selection_word_chars.clone()),
         cursor_shape: cursor_shape_of(settings.cursor_style),
         ..SessionOptions::default()

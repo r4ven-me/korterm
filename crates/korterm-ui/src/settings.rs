@@ -224,6 +224,9 @@ pub struct Settings {
         skip_serializing_if = "Option::is_none"
     )]
     pub scrollback_lines: Option<usize>,
+    /// Ignore `CSI 3 J` (erase saved lines, e.g. from `clear`) so programs cannot wipe scrollback.
+    #[serde(rename = "protect-scrollback")]
+    pub protect_scrollback: bool,
     /// Legacy colour overrides. They are moved into themes at startup (see
     /// `migrate_legacy_colors`) and are not written back, so old files keep loading.
     #[serde(default, skip_serializing_if = "ColorSettings::is_unset")]
@@ -555,6 +558,7 @@ impl Default for Settings {
             command: None,
             working_directory: None,
             scrollback_lines: None,
+            protect_scrollback: true,
             colors: ColorSettings::default(),
             legacy_default_profile: None,
             legacy_profiles: Vec::new(),
@@ -1943,6 +1947,18 @@ profiles:
         assert!(settings.native_window_frame);
         let serialized = serde_yaml_ng::to_string(&settings).unwrap();
         assert!(serialized.contains("native-window-frame: true"));
+        assert_eq!(Settings::parse(&serialized).unwrap(), settings);
+    }
+
+    #[test]
+    fn protect_scrollback_defaults_true_and_round_trips() {
+        let defaults = Settings::parse("{}").unwrap();
+        assert!(defaults.protect_scrollback);
+        assert!(Settings::default().protect_scrollback);
+        let settings = Settings::parse("protect-scrollback: false\n").unwrap();
+        assert!(!settings.protect_scrollback);
+        let serialized = serde_yaml_ng::to_string(&settings).unwrap();
+        assert!(serialized.contains("protect-scrollback: false"));
         assert_eq!(Settings::parse(&serialized).unwrap(), settings);
     }
 

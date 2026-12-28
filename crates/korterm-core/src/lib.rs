@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::tty::{
     self, ChildEvent, EventedPty, EventedReadWrite, Options as PtyOptions, Shell,
 };
-use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
+use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, CursorStyle, Handler};
 
 pub mod capture;
 pub mod files;
@@ -30,9 +30,11 @@ pub mod lists;
 mod replay;
 #[cfg(test)]
 mod replay_tests;
+mod scrollback_filter;
 mod search;
 mod snapshot;
 pub use replay::{ReplayAction, ReplayEvent, ReplayStatus};
+use scrollback_filter::ScrollbackClearFilter;
 
 pub use alacritty_terminal::term::search::Match;
 pub use search::{Pattern, SearchExcerpt, SearchOptions};
@@ -279,22 +281,97 @@ struct TapReader {
     tap: SharedTap,
     output_generation: Arc<AtomicU64>,
     capture: capture::SharedCapture,
+    protect_scrollback: Arc<AtomicBool>,
+    scrollback_filter: ScrollbackClearFilter,
+    pending_out: Vec<u8>,
+    pending_offset: usize,
 }
+
+const MAX_EMPTY_FILTER_READ_BYTES: usize = 64 * 1024;
 
 impl Read for TapReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.file.read(buf)?;
-        if read > 0 {
-            self.output_generation.fetch_add(1, Ordering::Relaxed);
-            self.capture
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .feed(&buf[..read]);
-            if let Some(tap) = lock_tap(&self.tap).as_mut() {
-                tap.output(&buf[..read]);
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let mut empty_read_bytes = 0usize;
+        loop {
+            if self.pending_offset < self.pending_out.len() {
+                let avail = &self.pending_out[self.pending_offset..];
+                let count = avail.len().min(buf.len());
+                buf[..count].copy_from_slice(&avail[..count]);
+                self.pending_offset += count;
+                if self.pending_offset == self.pending_out.len() {
+                    self.pending_out.clear();
+                    self.pending_offset = 0;
+                }
+                return Ok(count);
+            }
+
+            let buffered = self.scrollback_filter.buffered_len();
+            if buf.len() < buffered + 2 {
+                std::thread::yield_now();
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let max_read = (buf.len() - buffered) / 2;
+            match self.file.read(&mut buf[..max_read]) {
+                Ok(0) => {
+                    self.pending_out.clear();
+                    self.pending_offset = 0;
+                    self.scrollback_filter.flush(&mut self.pending_out);
+                    if self.pending_out.is_empty() {
+                        return Ok(0);
+                    }
+                }
+                Err(err) => {
+                    if err.raw_os_error() == Some(libc::EIO)
+                        && self.scrollback_filter.has_buffered()
+                    {
+                        self.pending_out.clear();
+                        self.pending_offset = 0;
+                        self.scrollback_filter.flush(&mut self.pending_out);
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Ok(read) => {
+                    self.output_generation.fetch_add(1, Ordering::Relaxed);
+                    self.capture
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .feed(&buf[..read]);
+                    if let Some(tap) = lock_tap(&self.tap).as_mut() {
+                        tap.output(&buf[..read]);
+                    }
+                    let protect = self.protect_scrollback.load(Ordering::Relaxed);
+                    if !protect && !self.scrollback_filter.has_buffered() {
+                        if self.pending_out.capacity() > 0 {
+                            self.pending_out.shrink_to_fit();
+                        }
+                        return Ok(read);
+                    }
+                    self.pending_out.clear();
+                    self.pending_offset = 0;
+                    self.scrollback_filter
+                        .filter(protect, &buf[..read], &mut self.pending_out);
+                    if !self.pending_out.is_empty() {
+                        let count = self.pending_out.len().min(buf.len());
+                        buf[..count].copy_from_slice(&self.pending_out[..count]);
+                        if count == self.pending_out.len() {
+                            self.pending_out.clear();
+                            self.pending_offset = 0;
+                        } else {
+                            self.pending_offset = count;
+                        }
+                        return Ok(count);
+                    }
+                    empty_read_bytes = empty_read_bytes.saturating_add(read);
+                    if empty_read_bytes >= MAX_EMPTY_FILTER_READ_BYTES {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                }
             }
         }
-        Ok(read)
     }
 }
 
@@ -398,6 +475,7 @@ impl TappedPty {
         input_generation: Arc<AtomicU64>,
         write_markers: WriteMarkers,
         capture: capture::SharedCapture,
+        protect_scrollback: Arc<AtomicBool>,
     ) -> io::Result<Self> {
         let file = pty.reader().try_clone()?;
         let writer = pty.writer().try_clone()?;
@@ -408,6 +486,10 @@ impl TappedPty {
                 tap: Arc::clone(&tap),
                 output_generation: Arc::clone(&output_generation),
                 capture: capture.clone(),
+                protect_scrollback,
+                scrollback_filter: ScrollbackClearFilter::default(),
+                pending_out: Vec::new(),
+                pending_offset: 0,
             },
             writer: TapWriter {
                 file: writer,
@@ -518,6 +600,8 @@ pub struct SessionOptions {
     pub cell_size: Option<(u16, u16)>,
     /// Lines kept above the screen. `None` uses alacritty's default.
     pub scrollback_lines: Option<usize>,
+    /// Ignore `CSI 3 J` (erase saved lines, e.g. from `clear`) so programs cannot wipe scrollback.
+    pub protect_scrollback: bool,
     /// Characters that end a word for double-click selection. `None` keeps alacritty's default.
     pub word_chars: Option<String>,
     /// Cursor shape until the program asks for another with DECSCUSR (vim does, for insert mode).
@@ -551,6 +635,7 @@ pub struct Session {
     last_window_size: Mutex<WindowSize>,
     identity: u64,
     capture: capture::SharedCapture,
+    protect_scrollback: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -711,6 +796,7 @@ impl Session {
         let tap: SharedTap = Arc::new(Mutex::new(None));
         let output_generation = Arc::new(AtomicU64::new(0));
         let input_generation = Arc::new(AtomicU64::new(0));
+        let protect_scrollback = Arc::new(AtomicBool::new(options.protect_scrollback));
         let pty = TappedPty::new(
             pty,
             Arc::clone(&tap),
@@ -718,6 +804,7 @@ impl Session {
             Arc::clone(&input_generation),
             Arc::clone(&write_markers),
             capture.clone(),
+            Arc::clone(&protect_scrollback),
         )?;
 
         let event_loop = EventLoop::new(Arc::clone(&term), listener, pty, true, false)?;
@@ -743,6 +830,7 @@ impl Session {
             last_window_size: Mutex::new(window_size),
             identity: capture::next_identity(),
             capture,
+            protect_scrollback,
         })
     }
 
@@ -1128,6 +1216,19 @@ impl Session {
     /// Moves the view through the scrollback. Does not touch the child process.
     pub fn scroll(&self, scroll: Scroll) {
         self.term.lock().scroll_display(scroll);
+    }
+
+    /// Enables or disables ignoring `CSI 3 J` (erase saved lines) for this session.
+    pub fn set_protect_scrollback(&self, protect: bool) {
+        self.protect_scrollback.store(protect, Ordering::Relaxed);
+    }
+
+    /// Clears the scrollback history explicitly, leaving the visible screen intact.
+    pub fn clear_scrollback(&self) {
+        if self.is_replay() {
+            return;
+        }
+        self.term.lock().clear_screen(ClearMode::Saved);
     }
 
     /// Runs `f` with the locked VT state. Keep the closure short: the IO thread
@@ -2024,5 +2125,155 @@ mod tests {
         for session in [&asking, &raw, &ordinary] {
             session.kill();
         }
+    }
+
+    #[test]
+    fn protect_scrollback_ignores_csi_3_j_while_preserving_clear_screen() {
+        let mut options = sh("seq 1 60; printf '\\033[H\\033[2J\\033[3Jafter\\r\\n'; sleep 5");
+        options.protect_scrollback = true;
+        let session = Session::spawn(options).expect("spawn");
+        assert!(wait_for_row(&session, "after", Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(100));
+        session.try_events();
+        assert!(session.with_term(|t| t.grid().history_size()) > 0);
+        session.select_all();
+        let text = session.selected_text().unwrap_or_default();
+        assert!(text.contains("60"), "history lost: {text}");
+        assert!(text.contains("after"), "screen output lost: {text}");
+        session.kill();
+    }
+
+    #[test]
+    fn explicit_clear_scrollback_and_runtime_toggle_work() {
+        let mut options =
+            sh("seq 1 60; printf 'READY\\r\\n'; read gate; printf '\\033[3JAFTER1\\r\\n'; read gate; printf '\\033[H\\033[2J\\033[3JAFTER2'; sleep 5");
+        options.protect_scrollback = true;
+        let session = Session::spawn(options).expect("spawn");
+        assert!(wait_for_row(&session, "READY", Duration::from_secs(5)));
+        assert!(session.with_term(|t| t.grid().history_size()) > 0);
+
+        // Protected: CSI 3 J is ignored.
+        session.write(b"\n".to_vec());
+        assert!(wait_for_row(&session, "AFTER1", Duration::from_secs(5)));
+        assert!(session.with_term(|t| t.grid().history_size()) > 0);
+
+        // Explicit user clear always works even while protected.
+        session.clear_scrollback();
+        assert_eq!(session.with_term(|t| t.grid().history_size()), 0);
+        assert!(session.visible_text().iter().any(|r| r == "AFTER1"));
+
+        // Disable protection at runtime so CSI 3 J clears history.
+        session.set_protect_scrollback(false);
+        session.write(b"\n".to_vec());
+        assert!(wait_for_row(&session, "AFTER2", Duration::from_secs(5)));
+        assert_eq!(session.with_term(|t| t.grid().history_size()), 0);
+        session.kill();
+    }
+
+    #[test]
+    fn replay_respects_protect_scrollback() {
+        let mut data = Vec::new();
+        for n in 1..=60 {
+            data.extend_from_slice(format!("{n}\r\n").as_bytes());
+        }
+        data.extend_from_slice(b"\x1b[H\x1b[2J\x1b[3Jafter\r\n");
+
+        let protected = Session::replay(
+            SessionOptions {
+                protect_scrollback: true,
+                ..SessionOptions::default()
+            },
+            data.clone(),
+        )
+        .expect("protected replay");
+        let before = protected.with_term(|t| t.grid().history_size());
+        assert!(before > 0);
+        protected.clear_scrollback();
+        assert_eq!(protected.with_term(|t| t.grid().history_size()), before);
+        protected.select_all();
+        assert!(protected.selected_text().unwrap_or_default().contains("60"));
+
+        let unprotected = Session::replay(
+            SessionOptions {
+                protect_scrollback: false,
+                ..SessionOptions::default()
+            },
+            data,
+        )
+        .expect("unprotected replay");
+        assert_eq!(unprotected.with_term(|t| t.grid().history_size()), 0);
+    }
+
+    #[test]
+    fn protect_scrollback_blocks_long_and_padded_csi_3_j_variants() {
+        let mut base = Vec::new();
+        for n in 1..=60 {
+            base.extend_from_slice(format!("{n}\r\n").as_bytes());
+        }
+
+        let mut trailing_zeros = b"\x1b[3;".to_vec();
+        trailing_zeros.extend(std::iter::repeat_n(b'0', 200));
+        trailing_zeros.push(b'J');
+
+        let params_32 = format!("\x1b[3;{}10000J", "10000;".repeat(30));
+        let params_33 = format!("\x1b[3;{}0J", "0;".repeat(31));
+
+        let mut del_after_three = b"\x1b[3".to_vec();
+        del_after_three.extend(std::iter::repeat_n(0x7F, 200));
+        del_after_three.push(b'J');
+
+        let mut del_before_three = b"\x1b[".to_vec();
+        del_before_three.extend(std::iter::repeat_n(0x7F, 200));
+        del_before_three.extend_from_slice(b"003J");
+
+        let mut nul_in_esc = b"\x1b".to_vec();
+        nul_in_esc.extend(std::iter::repeat_n(0x00, 200));
+        nul_in_esc.extend_from_slice(b"[3J");
+
+        let mut bel_in_esc = b"\x1b".to_vec();
+        bel_in_esc.extend(std::iter::repeat_n(0x07, 200));
+        bel_in_esc.extend_from_slice(b"[3J");
+
+        for (label, seq) in [
+            ("trailing_zeros", trailing_zeros.as_slice()),
+            ("params_32", params_32.as_bytes()),
+            ("params_33", params_33.as_bytes()),
+            ("del_after_three", del_after_three.as_slice()),
+            ("del_before_three", del_before_three.as_slice()),
+            ("nul_in_esc", nul_in_esc.as_slice()),
+            ("bel_in_esc", bel_in_esc.as_slice()),
+            ("two_semi_three", &b"\x1b[2;3J"[..]),
+            ("zero_semi_three", &b"\x1b[0;3J"[..]),
+        ] {
+            let mut stream = base.clone();
+            stream.extend_from_slice(seq);
+            let session = Session::replay(
+                SessionOptions {
+                    protect_scrollback: true,
+                    ..SessionOptions::default()
+                },
+                stream,
+            )
+            .expect("replay");
+            assert!(
+                session.with_term(|t| t.grid().history_size()) > 0,
+                "variant {label} wiped scrollback"
+            );
+        }
+    }
+
+    #[test]
+    fn leading_zero_flood_does_not_starve_shutdown() {
+        let mut options = sh("printf '\\033[0'; exec tr '\\000' '0' < /dev/zero");
+        options.protect_scrollback = true;
+        let session = Session::spawn(options).expect("spawn");
+        std::thread::sleep(Duration::from_millis(50));
+        let started = Instant::now();
+        drop(session);
+        assert!(
+            started.elapsed() < Duration::from_millis(180),
+            "Session::drop hit shutdown detach window during zero flood: {:?}",
+            started.elapsed()
+        );
     }
 }

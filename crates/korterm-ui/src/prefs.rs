@@ -1170,6 +1170,24 @@ fn session_grid(settings: &Settings, edit: &Edit) -> gtk4::Grid {
         text("Scrollback lines", "Строк в истории"),
         &scrollback,
     );
+
+    let protect_scrollback = switch(settings.protect_scrollback, {
+        let edit = Rc::clone(edit);
+        move |on| edit(&move |s: &mut Settings| s.protect_scrollback = on)
+    });
+    crate::chrome::set_tooltip(
+        &protect_scrollback,
+        text(
+            "Ignore CSI 3 J (e.g. from clear) so programs cannot erase scrollback history. Use Clear scrollback to erase it yourself.",
+            "Игнорировать CSI 3 J (например, от clear), чтобы программы не стирали историю прокрутки. Очистить её вручную можно командой «Очистить историю».",
+        ),
+    );
+    row(
+        &grid,
+        3,
+        text("Protect scrollback from clear", "Защищать историю от clear"),
+        &protect_scrollback,
+    );
     grid
 }
 
@@ -2043,6 +2061,7 @@ fn shortcut_label<'a>(name: &str, english: &'a str) -> &'a str {
         "zoom-reset" => text(english, "Сбросить масштаб"),
         "scroll-page-up" => text(english, "Прокрутить на страницу вверх"),
         "scroll-page-down" => text(english, "Прокрутить на страницу вниз"),
+        "clear-scrollback" => text(english, "Очистить историю"),
         "new-window" => text(english, "Новое окно"),
         "find" => text(english, "Найти в терминале"),
         "find-next" => text(english, "Следующее совпадение"),

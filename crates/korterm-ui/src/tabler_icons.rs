@@ -666,6 +666,7 @@ mod tests {
             "chevron-right",
             "chevron-up",
             "circle-off",
+            "clear-all",
             "clipboard",
             "columns-2",
             "copy",
