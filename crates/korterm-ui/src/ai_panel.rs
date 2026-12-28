@@ -4217,7 +4217,7 @@ impl Inner {
     }
 
     fn append_tool_note(&self, note: &str) {
-        let shown: String = note.chars().take(240).collect();
+        let shown = truncate_tool_note(note);
         let label = gtk4::Label::new(Some(&shown));
         label.add_css_class("ai-tool-note");
         label.add_css_class("dim-label");
@@ -4392,13 +4392,10 @@ impl Inner {
             return ToolStart::Immediate("refused: no bound active request".into());
         };
         let generation = self.request_generation.get();
-        if !self.command_request_is_current(bound, &chat, generation)
-            || !korterm_core::capture::transfer_text_is_allowed(&command)
-            || !self.target_is_live(bound)
-        {
-            return ToolStart::Immediate(
-                "refused: command or request target is unavailable".into(),
-            );
+        let target_ok =
+            self.command_request_is_current(bound, &chat, generation) && self.target_is_live(bound);
+        if let Some(refusal) = command_tool_precheck_refusal(target_ok, &command) {
+            return ToolStart::Immediate(refusal.into());
         }
         let (tx, rx) = mpsc::channel();
         let weak = self.this.borrow().clone();
@@ -4429,7 +4426,8 @@ impl Inner {
             }
             if !korterm_core::capture::transfer_text_is_allowed(&confirmed) {
                 let _ = tx.send(Ok(
-                    "refused: command is not allowed; nothing queued".to_string()
+                    "refused: command must be one printable line without newlines, tabs, or control characters (max 4096 UTF-8 bytes); nothing queued"
+                        .to_string(),
                 ));
                 return;
             }
@@ -5190,6 +5188,36 @@ fn tool_offered(agent: &profiles::AgentSettings, name: &str) -> bool {
     korterm_ai::agent::tool_definitions(agent)
         .iter()
         .any(|tool| tool.pointer("/function/name").and_then(|v| v.as_str()) == Some(name))
+}
+
+const TOOL_NOTE_MAX_CHARS: usize = 240;
+
+fn truncate_tool_note(note: &str) -> String {
+    let mut chars = note.chars();
+    let shown: String = chars.by_ref().take(TOOL_NOTE_MAX_CHARS).collect();
+    if chars.next().is_some() {
+        let mut truncated = shown;
+        truncated.pop();
+        truncated.push('…');
+        truncated
+    } else {
+        shown
+    }
+}
+
+fn command_tool_precheck_refusal(
+    request_and_target_live: bool,
+    command: &str,
+) -> Option<&'static str> {
+    if !request_and_target_live {
+        return Some("refused: request target is unavailable");
+    }
+    if !korterm_core::capture::transfer_text_is_allowed(command) {
+        return Some(
+            "refused: command must be one printable line without newlines, tabs, or control characters (max 4096 UTF-8 bytes); rewrite as a single-line command",
+        );
+    }
+    None
 }
 
 fn first_line(result: &str) -> &str {
@@ -6489,6 +6517,57 @@ mod tests {
         assert!(!has_output_beyond_echo("uname -a\n\n", "uname -a"));
         assert!(has_output_beyond_echo("uname -a\nLinux 6.12", "uname -a"));
         assert!(has_output_beyond_echo("Linux 6.12", "uname -a"));
+    }
+
+    #[test]
+    fn truncate_tool_note_adds_ellipsis_only_when_exceeding_limit() {
+        let short = "echo ok";
+        assert_eq!(truncate_tool_note(short), short);
+
+        let exact = "a".repeat(TOOL_NOTE_MAX_CHARS);
+        assert_eq!(truncate_tool_note(&exact), exact);
+
+        let over = "a".repeat(TOOL_NOTE_MAX_CHARS + 1);
+        let truncated = truncate_tool_note(&over);
+        assert_eq!(truncated.chars().count(), TOOL_NOTE_MAX_CHARS);
+        assert!(truncated.ends_with('…'));
+
+        let multibyte = "ж".repeat(TOOL_NOTE_MAX_CHARS + 5);
+        let mb_truncated = truncate_tool_note(&multibyte);
+        assert_eq!(mb_truncated.chars().count(), TOOL_NOTE_MAX_CHARS);
+        assert!(mb_truncated.ends_with('…'));
+        assert!(mb_truncated.starts_with('ж'));
+    }
+
+    #[test]
+    fn command_tool_precheck_refusal_separates_target_and_single_line_errors() {
+        assert_eq!(
+            command_tool_precheck_refusal(false, "uname -a"),
+            Some("refused: request target is unavailable")
+        );
+        assert_eq!(
+            command_tool_precheck_refusal(false, "a\nb"),
+            Some("refused: request target is unavailable")
+        );
+        assert_eq!(
+            command_tool_precheck_refusal(true, "sh <<'EOF'\necho hi\nEOF"),
+            Some(
+                "refused: command must be one printable line without newlines, tabs, or control characters (max 4096 UTF-8 bytes); rewrite as a single-line command",
+            )
+        );
+        assert_eq!(
+            command_tool_precheck_refusal(true, "echo\thi"),
+            Some(
+                "refused: command must be one printable line without newlines, tabs, or control characters (max 4096 UTF-8 bytes); rewrite as a single-line command",
+            )
+        );
+        assert_eq!(
+            command_tool_precheck_refusal(true, &"x".repeat(4097)),
+            Some(
+                "refused: command must be one printable line without newlines, tabs, or control characters (max 4096 UTF-8 bytes); rewrite as a single-line command",
+            )
+        );
+        assert_eq!(command_tool_precheck_refusal(true, "uname -a"), None);
     }
 
     // Builds a credential-shaped fixture at runtime; it is unmistakably synthetic.

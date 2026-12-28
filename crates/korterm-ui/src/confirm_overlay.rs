@@ -410,8 +410,14 @@ impl CardReveal {
 }
 
 const DEFAULT_CARD_WIDTH: i32 = 500;
+const MAX_AUTO_CARD_WIDTH: i32 = 920;
 const MIN_CARD_WIDTH: i32 = 280;
 const MIN_CARD_HEIGHT: i32 = 220;
+// Horizontal chrome around the command text inside the card:
+// card border (2) + card-inner padding (40) + code-frame border (2)
+// + code-text padding (24) + caret/right breathing room (20).
+const CARD_TEXT_CHROME_WIDTH: i32 = 88;
+const CARD_WINDOW_MARGIN: i32 = 40;
 const RESIZE_BORDER: f64 = 9.0;
 const RESIZE_GRIP_CORNER: f64 = 17.0;
 
@@ -504,20 +510,44 @@ impl ResizeEdge {
     }
 }
 
-fn clamp_card_bounds(avail_w: i32, avail_h: i32, custom: (Option<i32>, Option<i32>)) -> (i32, i32) {
+fn preferred_card_width(content_text_width: i32) -> i32 {
+    content_text_width
+        .max(0)
+        .saturating_add(CARD_TEXT_CHROME_WIDTH)
+        .clamp(DEFAULT_CARD_WIDTH, MAX_AUTO_CARD_WIDTH)
+}
+
+fn measure_command_text_width(code_view: &gtk4::TextView, command: &str) -> i32 {
+    command
+        .split(['\r', '\n'])
+        .map(|line| {
+            let sample: String = line.chars().take(256).collect();
+            code_view.create_pango_layout(Some(&sample)).pixel_size().0
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn clamp_card_bounds(
+    avail_w: i32,
+    avail_h: i32,
+    preferred_w: i32,
+    custom: (Option<i32>, Option<i32>),
+) -> (i32, i32) {
+    let auto_w = preferred_w.clamp(DEFAULT_CARD_WIDTH, MAX_AUTO_CARD_WIDTH);
     let max_w = if avail_w > 0 {
-        (avail_w - 40).max(240)
+        (avail_w - CARD_WINDOW_MARGIN).max(240)
     } else {
-        DEFAULT_CARD_WIDTH
+        auto_w
     };
     let max_h = if avail_h > 0 {
-        (avail_h - 40).max(180)
+        (avail_h - CARD_WINDOW_MARGIN).max(180)
     } else {
         640
     };
     let target_w = custom
         .0
-        .unwrap_or(DEFAULT_CARD_WIDTH)
+        .unwrap_or(auto_w)
         .clamp(MIN_CARD_WIDTH.min(max_w), max_w);
     let target_h = match custom.1 {
         Some(h) => h.clamp(MIN_CARD_HEIGHT.min(max_h), max_h),
@@ -685,9 +715,16 @@ impl ConfirmHost {
             }
         });
 
-        let (card, cancel, _run, focus_ring, code_scroll, resize_grip) =
-            build_card(command, target, Rc::clone(&on_decision), true);
+        let CardParts {
+            card,
+            cancel,
+            focus_ring,
+            code_scroll,
+            code_view,
+            resize_grip,
+        } = build_card(command, target, Rc::clone(&on_decision), true);
         let custom_size: Rc<Cell<(Option<i32>, Option<i32>)>> = Rc::new(Cell::new((None, None)));
+        let preferred_width: Rc<Cell<i32>> = Rc::new(Cell::new(DEFAULT_CARD_WIDTH));
         let (init_w, init_h) = if self.overlay.width() > 0 && self.overlay.height() > 0 {
             (self.overlay.width(), self.overlay.height())
         } else if let Some(w) = self.window.upgrade() {
@@ -699,7 +736,8 @@ impl ConfirmHost {
         } else {
             (0, 0)
         };
-        let (card_w, card_h) = clamp_card_bounds(init_w, init_h, custom_size.get());
+        let (card_w, card_h) =
+            clamp_card_bounds(init_w, init_h, preferred_width.get(), custom_size.get());
         card.set_size_request(card_w, card_h);
 
         let reveal = CardReveal::new(&card);
@@ -738,9 +776,11 @@ impl ConfirmHost {
         {
             let card_weak = card.downgrade();
             let custom_size = Rc::clone(&custom_size);
+            let preferred_width = Rc::clone(&preferred_width);
             sizer.connect_resize(move |_, width, height| {
                 if let Some(card) = card_weak.upgrade() {
-                    let (w, h) = clamp_card_bounds(width, height, custom_size.get());
+                    let (w, h) =
+                        clamp_card_bounds(width, height, preferred_width.get(), custom_size.get());
                     if card.size_request() != (w, h) {
                         card.set_size_request(w, h);
                     }
@@ -822,6 +862,7 @@ impl ConfirmHost {
             let card_weak = card.downgrade();
             let scroll_weak = code_scroll.downgrade();
             let custom_size = Rc::clone(&custom_size);
+            let preferred_width = Rc::clone(&preferred_width);
             let drag_state = Rc::clone(&drag_state);
             resize_drag.connect_drag_update(move |_, dx, dy| {
                 let (edge, start_w, start_h) = drag_state.get();
@@ -843,8 +884,12 @@ impl ConfirmHost {
                 } else {
                     current.1
                 };
-                let (w, h) =
-                    clamp_card_bounds(backdrop.width(), backdrop.height(), (next_w, next_h));
+                let (w, h) = clamp_card_bounds(
+                    backdrop.width(),
+                    backdrop.height(),
+                    preferred_width.get(),
+                    (next_w, next_h),
+                );
                 custom_size.set((
                     edge.has_horizontal().then_some(w).or(current.0),
                     edge.has_vertical().then_some(h).or(current.1),
@@ -1023,6 +1068,15 @@ impl ConfirmHost {
         self.blur.set_can_target(false);
         self.blur.animate_to(BLUR_RADIUS, BLUR_IN_MS);
         self.overlay.add_overlay(&backdrop);
+        let measured_w = preferred_card_width(measure_command_text_width(&code_view, command));
+        preferred_width.set(measured_w);
+        let (avail_w, avail_h) = if self.overlay.width() > 0 && self.overlay.height() > 0 {
+            (self.overlay.width(), self.overlay.height())
+        } else {
+            (init_w, init_h)
+        };
+        let (card_w, card_h) = clamp_card_bounds(avail_w, avail_h, measured_w, custom_size.get());
+        card.set_size_request(card_w, card_h);
         reveal.start();
 
         *self.active.borrow_mut() = Some(ActiveConfirm {
@@ -1056,7 +1110,6 @@ fn present_fallback_window(
         .title(text("Run command?", "Запустить команду?"))
         .modal(true)
         .resizable(true)
-        .default_width(520)
         .build();
     window.set_transient_for(parent);
     crate::modal::style_window(&window, true);
@@ -1071,7 +1124,12 @@ fn present_fallback_window(
             window.close();
         })
     };
-    let (card, cancel, _, _, _, _) = build_card(command, target, Rc::clone(&finish), false);
+    let CardParts {
+        card,
+        cancel,
+        code_view,
+        ..
+    } = build_card(command, target, Rc::clone(&finish), false);
     let outer_scroll = gtk4::ScrolledWindow::builder()
         .child(&card)
         .hscrollbar_policy(gtk4::PolicyType::Never)
@@ -1080,6 +1138,18 @@ fn present_fallback_window(
         .propagate_natural_width(false)
         .build();
     window.set_child(Some(&outer_scroll));
+    let avail_w = parent
+        .map(|p| {
+            if p.width() > 0 {
+                p.width()
+            } else {
+                p.default_size().0
+            }
+        })
+        .unwrap_or(0);
+    let measured_w = preferred_card_width(measure_command_text_width(&code_view, command));
+    let fallback_w = clamp_card_bounds(avail_w, 0, measured_w, (None, None)).0;
+    window.set_default_width(fallback_w);
     {
         let done = Rc::clone(&done);
         window.connect_close_request(move |_| {
@@ -1126,19 +1196,21 @@ fn sanitize_target_pill(target: &str) -> String {
     crate::sanitize_target_label(target)
 }
 
+struct CardParts {
+    card: gtk4::Box,
+    cancel: gtk4::Button,
+    focus_ring: Vec<gtk4::Widget>,
+    code_scroll: gtk4::ScrolledWindow,
+    code_view: gtk4::TextView,
+    resize_grip: Option<gtk4::DrawingArea>,
+}
+
 fn build_card(
     command: &str,
     target: &str,
     on_decision: Rc<dyn Fn(Option<String>)>,
     with_grip: bool,
-) -> (
-    gtk4::Box,
-    gtk4::Button,
-    gtk4::Button,
-    Vec<gtk4::Widget>,
-    gtk4::ScrolledWindow,
-    Option<gtk4::DrawingArea>,
-) {
+) -> CardParts {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     if with_grip {
         card.add_css_class("confirm-card");
@@ -1475,12 +1547,19 @@ fn build_card(
 
     let focus_ring = vec![
         copy.upcast(),
-        code_view.upcast(),
+        code_view.clone().upcast(),
         wrap_check.upcast(),
         cancel.clone().upcast(),
-        run.clone().upcast(),
+        run.upcast(),
     ];
-    (card, cancel, run, focus_ring, scroll, grip)
+    CardParts {
+        card,
+        cancel,
+        focus_ring,
+        code_scroll: scroll,
+        code_view,
+        resize_grip: grip,
+    }
 }
 
 #[cfg(test)]
@@ -1645,13 +1724,26 @@ mod tests {
             ResizeEdge::hit_test(500.0, 300.0, 485.0, 285.0),
             ResizeEdge::BottomRight
         );
+        assert_eq!(preferred_card_width(0), DEFAULT_CARD_WIDTH);
+        assert_eq!(preferred_card_width(120), DEFAULT_CARD_WIDTH);
+        assert_eq!(preferred_card_width(600), 600 + CARD_TEXT_CHROME_WIDTH);
+        assert_eq!(preferred_card_width(2000), MAX_AUTO_CARD_WIDTH);
         assert_eq!(
-            clamp_card_bounds(1000, 800, (None, None)),
+            clamp_card_bounds(1000, 800, DEFAULT_CARD_WIDTH, (None, None)),
             (DEFAULT_CARD_WIDTH, -1)
         );
-        assert_eq!(clamp_card_bounds(320, 360, (None, None)), (280, -1));
+        assert_eq!(clamp_card_bounds(1000, 800, 740, (None, None)), (740, -1));
+        assert_eq!(clamp_card_bounds(640, 460, 740, (None, None)), (600, -1));
         assert_eq!(
-            clamp_card_bounds(800, 600, (Some(999), Some(999))),
+            clamp_card_bounds(320, 360, DEFAULT_CARD_WIDTH, (None, None)),
+            (280, -1)
+        );
+        assert_eq!(
+            clamp_card_bounds(1200, 800, MAX_AUTO_CARD_WIDTH, (Some(1100), Some(500))),
+            (1100, 500)
+        );
+        assert_eq!(
+            clamp_card_bounds(800, 600, DEFAULT_CARD_WIDTH, (Some(999), Some(999))),
             (760, 560)
         );
     }
@@ -1782,9 +1874,10 @@ mod tests {
             .expect("code scroll");
         assert_eq!(scroll.hscrollbar_policy(), gtk4::PolicyType::Automatic);
         let unwrapped_card_width = card.width();
+        let max_on_640 = (640 - CARD_WINDOW_MARGIN).min(MAX_AUTO_CARD_WIDTH);
         assert!(
-            unwrapped_card_width <= DEFAULT_CARD_WIDTH + 2,
-            "card should stay compact: {unwrapped_card_width}"
+            unwrapped_card_width >= DEFAULT_CARD_WIDTH && unwrapped_card_width <= max_on_640 + 2,
+            "card should adapt within window bounds: {unwrapped_card_width}"
         );
         assert!(
             scroll.height() >= 68,
@@ -1879,6 +1972,57 @@ mod tests {
         assert_eq!(decision.borrow_mut().take(), Some(None));
         assert!(!is_active(&window));
         while glib::MainContext::default().iteration(false) {}
+
+        // Wide window dynamic sizing: short stays compact, medium expands, huge caps at max auto width.
+        window.set_default_size(1200, 460);
+        let until = Instant::now() + Duration::from_secs(2);
+        while overlay.width() < 1100 && Instant::now() < until {
+            glib::MainContext::default().iteration(false);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let measure_presented_width = |sample: &str| {
+            *decision.borrow_mut() = None;
+            {
+                let decision = Rc::clone(&decision);
+                present(Some(&window), sample, "local · session 7", move |ok| {
+                    *decision.borrow_mut() = Some(ok);
+                });
+            }
+            let until = Instant::now() + Duration::from_millis(80);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let mut active_card: Option<gtk4::Widget> = None;
+            walk(overlay.upcast_ref(), &mut |w| {
+                if w.has_css_class("confirm-card") {
+                    active_card = Some(w.clone());
+                }
+            });
+            let width = active_card.expect("confirm card overlay").width();
+            if let Some(host) = host_for_window(&window) {
+                host.dismiss(None);
+            }
+            assert_eq!(decision.borrow_mut().take(), Some(None));
+            while glib::MainContext::default().iteration(false) {}
+            width
+        };
+        let short_w = measure_presented_width("whoami");
+        assert!(
+            short_w <= DEFAULT_CARD_WIDTH + 2,
+            "short command should stay compact: {short_w}"
+        );
+        let medium_w = measure_presented_width(cmd);
+        assert!(
+            medium_w > DEFAULT_CARD_WIDTH && medium_w <= MAX_AUTO_CARD_WIDTH + 2,
+            "medium command should widen up to max auto width: {medium_w}"
+        );
+        let huge_cmd = format!("echo {}", "a".repeat(300));
+        let huge_w = measure_presented_width(&huge_cmd);
+        assert!(
+            huge_w <= MAX_AUTO_CARD_WIDTH + 2,
+            "huge command must stay capped at max auto width: {huge_w}"
+        );
 
         window.close();
     }

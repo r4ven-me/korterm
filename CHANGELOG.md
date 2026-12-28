@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Clarify the single-line printable constraint for AI `run_command` in tool instructions and refusal messages (separate from terminal target availability), append `…` to truncated tool note previews, and widen the command confirmation overlay dynamically up to a capped width that fits the terminal window.
 - Keep failed SSH tabs open across repeated Reconnect attempts instead of closing the tab on a subsequent connection failure.
 - Protect scrollback history from `CSI 3 J` (`clear`, `tput clear`, and similar sequences) by default via `protect-scrollback` under Preferences > Behavior > Session, and add an explicit Clear scrollback action in the terminal context menu and customizable shortcuts (`Ctrl+Shift+K`).
 
