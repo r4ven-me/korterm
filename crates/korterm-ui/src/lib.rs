@@ -2612,12 +2612,15 @@ fn open_window(
                     // the user opened. Keep it as a normal closable tab without an "exited" badge.
                 } else if holds_open_on_exit(ssh_pinned, pane, code) {
                     let mut t = ui.terminal.borrow_mut();
-                    if let Some(pane_ref) = t
+                    if let Some(tab_ref) = t
                         .tabs_of_ws_mut(ws, group)
                         .and_then(|tabs| tabs.get_mut(tab))
-                        .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane))
                     {
-                        pane_ref.exited = Some(code);
+                        if let Some(pane_ref) = tab_ref.panes.iter_mut().find(|p| p.id == pane) {
+                            pane_ref.exited = Some(code);
+                            tab_ref.password = None;
+                            tab_ref.identity_passphrase = None;
+                        }
                     }
                 } else if !ui.remove_pane_of_session(ws, group, tab, pane) {
                     // A shell that exits is not a user request to keep an empty hidden process.
@@ -3745,10 +3748,12 @@ impl Ui {
             }
             let id = tab.id;
             let session = tab.pane(pane).expect("ready pane exists");
+            let session_identity = session.identity();
             let output_generation = session.output_generation();
             let input_generation = session.input_generation();
             (
                 id,
+                session_identity,
                 output_generation,
                 input_generation,
                 tab.identity_passphrase.take().expect("checked above"),
@@ -3757,7 +3762,7 @@ impl Ui {
 
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            let (tab_id, output_generation, input_generation, pending) = pending;
+            let (tab_id, session_identity, output_generation, input_generation, pending) = pending;
             let secret =
                 match keyring::lookup_identity_passphrase(pending.host(), pending.identity_file())
                     .await
@@ -3786,7 +3791,8 @@ impl Ui {
             let Some(session) = tab.pane(pane) else {
                 return;
             };
-            if session.output_generation() != output_generation
+            if session.identity() != session_identity
+                || session.output_generation() != output_generation
                 || session.input_generation() != input_generation
                 || !pending.fits(pane, &session.cursor_line_text())
                 || !session.echo_off_line_input()
@@ -6257,12 +6263,16 @@ fn poll_tab_directories(terminal: &RefCell<Terminal>) -> Option<bool> {
         }
         let ssh = tab.pane(tab.active_pane).and_then(Session::ssh_destination);
         if tab.ssh_pinned {
-            // The login it was opened with stays while ssh runs in the pane it was opened with
-            // (pane 0, which stays that pane when the tab is split); once that ssh is gone it is
-            // no longer true, and the tab is an ordinary one.
-            if tab.pane(0).and_then(Session::ssh_destination).is_none() {
+            // Pane 0 of an SSH-panel tab runs ssh directly (never a local shell). Keep the tab
+            // pinned while pane 0 exists—including across startup/exit races and while held open
+            // after a failed connection for Reconnect—and unpin only once pane 0 is removed
+            // (e.g. a clean exit in a split tab whose other panes stay open).
+            if tab.pane_entry(0).is_none() {
                 tab.ssh_pinned = false;
                 tab.ssh = None;
+                tab.ssh_host = None;
+                tab.password = None;
+                tab.identity_passphrase = None;
                 changed = true;
             }
         } else {
@@ -8994,6 +9004,47 @@ mod tests {
         // ssh_pinned follows the tab's first pane; a local shell in a split pane exiting badly
         // is not a connection failure.
         assert!(!holds_open_on_exit(true, 1, 1));
+    }
+
+    #[test]
+    fn poll_tab_directories_keeps_ssh_pinned_until_pane_zero_is_removed() {
+        let terminal = RefCell::new(headless_terminal());
+        {
+            let mut t = terminal.borrow_mut();
+            t.tabs[0].ssh_pinned = true;
+            t.tabs[0].ssh = Some("alice@example.com".into());
+            t.tabs[0].ssh_host = Some(korterm_ssh::Host {
+                name: "box".into(),
+                host: "example.com".into(),
+                ..korterm_ssh::Host::default()
+            });
+            t.cwd_polled = Instant::now() - CWD_POLL - Duration::from_secs(1);
+        }
+        // Even while the test session has no foreground ssh (startup/exit race), pane 0 stays pinned.
+        poll_tab_directories(&terminal);
+        {
+            let mut t = terminal.borrow_mut();
+            assert!(t.tabs[0].ssh_pinned);
+            assert_eq!(t.tabs[0].ssh.as_deref(), Some("alice@example.com"));
+            assert!(t.tabs[0].ssh_host.is_some());
+            t.tabs[0].panes[0].exited = Some(255);
+            t.cwd_polled = Instant::now() - CWD_POLL - Duration::from_secs(1);
+        }
+        poll_tab_directories(&terminal);
+        {
+            let mut t = terminal.borrow_mut();
+            assert!(t.tabs[0].ssh_pinned);
+            assert_eq!(t.tabs[0].ssh.as_deref(), Some("alice@example.com"));
+            assert!(t.tabs[0].ssh_host.is_some());
+            assert!(holds_open_on_exit(t.tabs[0].ssh_pinned, 0, 255));
+            t.tabs[0].panes = vec![Pane::new(1, test_session(), 12.0)];
+            t.cwd_polled = Instant::now() - CWD_POLL - Duration::from_secs(1);
+        }
+        poll_tab_directories(&terminal);
+        let t = terminal.borrow();
+        assert!(!t.tabs[0].ssh_pinned);
+        assert_eq!(t.tabs[0].ssh, None);
+        assert_eq!(t.tabs[0].ssh_host, None);
     }
 
     #[test]

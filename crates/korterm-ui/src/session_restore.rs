@@ -1030,6 +1030,7 @@ impl Ui {
             tab.pending_ssh = None;
             tab.playback = false;
             if let Some(host) = &host {
+                tab.ssh_host = Some(host.clone());
                 let user = resolved
                     .as_ref()
                     .and_then(|r| r.user.clone())
@@ -1077,7 +1078,7 @@ impl Ui {
     /// Starts the ssh of a pane that ended (see `Pane::exited`) once more, in the same pane.
     /// Only the tab's first pane is held open, so this reconnects the host the tab was opened with.
     pub(super) fn reconnect_exited_pane(&self, group: usize, tab_index: usize, pane_id: usize) {
-        let (tab_id, host, user_address) = {
+        let (tab_id, host) = {
             let t = self.terminal.borrow();
             let Some(tab) = t
                 .tabs_of_ws(t.current_id(), group)
@@ -1095,34 +1096,48 @@ impl Ui {
             let Some(host) = tab.ssh_host.clone() else {
                 return;
             };
-            let user_address = tab
-                .ssh
-                .as_deref()
-                .and_then(|text| text.split_once('@'))
-                .map(|(user, address)| (user.to_string(), address.to_string()));
-            (tab.id, host, user_address)
+            (tab.id, host)
         };
-        if let Err(err) = host.validate() {
+        let paths = settings::config_dir()
+            .zip(std::env::var_os("HOME").map(PathBuf::from))
+            .map(|(config, home)| korterm_ssh::store::Paths::new(&config, &home));
+        let entry = paths
+            .as_ref()
+            .and_then(|paths| korterm_ssh::store::Inventory::load(paths).ok())
+            .and_then(|inventory| inventory.find(&host.name).cloned());
+        let (active_host, from_config, kept) = match entry {
+            Some(entry) => (entry.host, true, entry.password),
+            None => (host, false, None),
+        };
+        if let Err(err) = active_host.validate() {
             eprintln!(
                 "korterm: {}: {err}",
                 crate::i18n::text("cannot reconnect", "не удалось переподключиться")
             );
             return;
         }
-        let command = host.command();
-        let paths = settings::config_dir()
-            .zip(std::env::var_os("HOME").map(PathBuf::from))
-            .map(|(config, home)| korterm_ssh::store::Paths::new(&config, &home));
-        let kept = paths
-            .as_ref()
-            .and_then(|paths| korterm_ssh::store::Inventory::load(paths).ok())
-            .and_then(|inventory| inventory.find(&host.name).cloned())
-            .and_then(|entry| entry.password);
+        let command = if from_config {
+            if let Err(err) = korterm_ssh::ssh_config::check_alias(&active_host.name) {
+                eprintln!(
+                    "korterm: {}: {err}",
+                    crate::i18n::text("cannot reconnect", "не удалось переподключиться")
+                );
+                return;
+            }
+            active_host.alias_command()
+        } else {
+            active_host.command()
+        };
         let weak = self.this.clone();
         glib::spawn_future_local(async move {
+            let resolved = if from_config {
+                resolve_destination(&active_host.name).await
+            } else {
+                None
+            };
             let secret = match (&paths, kept) {
                 (Some(paths), Some(kept)) => {
-                    match passwords::lookup(paths, &host.name, kept).await {
+                    match passwords::lookup(paths, &active_host.name, kept).await {
                         Ok(secret) => secret,
                         Err(err) => {
                             eprintln!(
@@ -1172,6 +1187,22 @@ impl Ui {
                     return;
                 }
             };
+            let user = resolved
+                .as_ref()
+                .and_then(|r| r.user.clone())
+                .or_else(|| active_host.user.clone())
+                .unwrap_or_else(tab_title::local_user);
+            let address = resolved
+                .as_ref()
+                .and_then(|r| r.host.clone())
+                .unwrap_or_else(|| active_host.host.clone());
+            // When reconnecting via an ~/.ssh/config alias, fail closed to `through_proxy = true`
+            // if `ssh -G` fails so a proxy/jump prompt cannot receive the destination password.
+            let through_proxy = if from_config {
+                resolved.as_ref().is_none_or(|r| r.through_proxy)
+            } else {
+                active_host.jump.is_some()
+            };
             let Some(tab) = t
                 .tabs_of_ws_mut(ws, group)
                 .and_then(|tabs| tabs.iter_mut().find(|tab| tab.id == tab_id))
@@ -1184,14 +1215,13 @@ impl Ui {
             // The old pane's recording ended with its exit; the new session starts its own.
             let points = pane.points;
             *pane = Pane::new(pane_id, session, points);
-            tab.password = secret.zip(user_address).map(|(secret, (user, address))| {
-                passwords::PendingPassword::new(
-                    secret,
-                    pane_id,
-                    &user,
-                    &address,
-                    host.jump.is_some(),
-                )
+            if pane_id == 0 {
+                tab.ssh_pinned = true;
+                tab.ssh = Some(format!("{user}@{address}"));
+                tab.ssh_host = Some(active_host.clone());
+            }
+            tab.password = secret.map(|secret| {
+                passwords::PendingPassword::new(secret, pane_id, &user, &address, through_proxy)
             });
             tab.identity_passphrase = None;
             fit_grid(&mut t);

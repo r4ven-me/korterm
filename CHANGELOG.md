@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep failed SSH tabs open across repeated Reconnect attempts instead of closing the tab on a subsequent connection failure.
 - Protect scrollback history from `CSI 3 J` (`clear`, `tput clear`, and similar sequences) by default via `protect-scrollback` under Preferences > Behavior > Session, and add an explicit Clear scrollback action in the terminal context menu and customizable shortcuts (`Ctrl+Shift+K`).
 
 ## 0.9.24
