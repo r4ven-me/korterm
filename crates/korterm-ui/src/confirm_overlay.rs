@@ -2,19 +2,17 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use gtk4::glib;
 use gtk4::prelude::*;
-use gtk4::{glib, graphene};
+use kor_ui::confirm_overlay::{
+    clamp_card_bounds, measure_text_width, preferred_card_width, CustomOverlayCard,
+};
 
 use crate::i18n::text;
 
 type ConfirmDone = Rc<RefCell<Option<Box<dyn FnOnce(Option<String>)>>>>;
-
-const BLUR_RADIUS: f64 = 7.5;
-const BLUR_IN_MS: f64 = 180.0;
-const BLUR_OUT_MS: f64 = 140.0;
-const CARD_REVEAL_MS: f64 = 180.0;
 
 const STYLE: &str = r#"
 .confirm-backdrop {
@@ -216,411 +214,18 @@ label.confirm-edit-error {
 }
 "#;
 
-fn ease_out_cubic(t: f64) -> f64 {
-    let clamped = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - clamped).powi(3)
-}
-
-mod blur_imp {
-    use gtk4::subclass::prelude::*;
-
-    use super::*;
-
-    #[derive(Default)]
-    pub struct BlurLayer {
-        pub radius: Cell<f64>,
-        pub anim_gen: Cell<u64>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for BlurLayer {
-        const NAME: &'static str = "KorTermBlurLayer";
-        type Type = super::BlurLayer;
-        type ParentType = gtk4::Widget;
-
-        fn class_init(class: &mut Self::Class) {
-            class.set_layout_manager_type::<gtk4::BinLayout>();
-            class.set_css_name("korterm-blur-layer");
-        }
-    }
-
-    impl ObjectImpl for BlurLayer {
-        fn dispose(&self) {
-            if let Some(child) = self.obj().first_child() {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for BlurLayer {
-        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
-            let widget = self.obj();
-            let Some(child) = widget.first_child() else {
-                return;
-            };
-            let radius = self.radius.get();
-            if radius <= 0.05 {
-                widget.snapshot_child(&child, snapshot);
-                return;
-            }
-            let bounds =
-                graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32);
-            snapshot.push_clip(&bounds);
-            snapshot.push_blur(radius);
-            widget.snapshot_child(&child, snapshot);
-            snapshot.pop();
-            snapshot.pop();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct BlurLayer(ObjectSubclass<blur_imp::BlurLayer>)
-        @extends gtk4::Widget,
-        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-impl BlurLayer {
-    fn new(child: &impl IsA<gtk4::Widget>) -> Self {
-        let layer: Self = glib::Object::builder().build();
-        child.set_parent(&layer);
-        layer
-    }
-
-    fn animate_to(&self, target: f64, duration_ms: f64) {
-        use gtk4::subclass::prelude::ObjectSubclassIsExt;
-        let imp = self.imp();
-        let start = imp.radius.get();
-        let gen = imp.anim_gen.get().wrapping_add(1);
-        imp.anim_gen.set(gen);
-        if (target - start).abs() <= 0.01 {
-            imp.radius.set(target);
-            self.queue_draw();
-            return;
-        }
-        let started_at = Instant::now();
-        self.add_tick_callback(move |layer, _| {
-            let imp = layer.imp();
-            if imp.anim_gen.get() != gen {
-                return glib::ControlFlow::Break;
-            }
-            let elapsed = started_at.elapsed().as_secs_f64() * 1000.0;
-            let t = (elapsed / duration_ms).clamp(0.0, 1.0);
-            let value = start + (target - start) * ease_out_cubic(t);
-            imp.radius.set(value);
-            layer.queue_draw();
-            if t >= 1.0 {
-                imp.radius.set(target);
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
-    }
-}
-
-mod reveal_imp {
-    use gtk4::subclass::prelude::*;
-
-    use super::*;
-
-    #[derive(Default)]
-    pub struct CardReveal {
-        pub progress: Cell<f64>,
-    }
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for CardReveal {
-        const NAME: &'static str = "KorTermCardReveal";
-        type Type = super::CardReveal;
-        type ParentType = gtk4::Widget;
-
-        fn class_init(class: &mut Self::Class) {
-            class.set_layout_manager_type::<gtk4::BinLayout>();
-            class.set_css_name("korterm-card-reveal");
-        }
-    }
-
-    impl ObjectImpl for CardReveal {
-        fn dispose(&self) {
-            if let Some(child) = self.obj().first_child() {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for CardReveal {
-        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
-            let widget = self.obj();
-            let Some(child) = widget.first_child() else {
-                return;
-            };
-            let progress = self.progress.get().clamp(0.0, 1.0);
-            if progress >= 0.999 {
-                widget.snapshot_child(&child, snapshot);
-                return;
-            }
-            let ease = ease_out_cubic(progress);
-            let scale = (0.94 + 0.06 * ease) as f32;
-            let dy = ((1.0 - ease) * 14.0) as f32;
-            let cx = widget.width() as f32 / 2.0;
-            let cy = widget.height() as f32 / 2.0;
-            snapshot.push_opacity(ease.clamp(0.05, 1.0));
-            snapshot.save();
-            snapshot.translate(&graphene::Point::new(cx, cy + dy));
-            snapshot.scale(scale, scale);
-            snapshot.translate(&graphene::Point::new(-cx, -cy));
-            widget.snapshot_child(&child, snapshot);
-            snapshot.restore();
-            snapshot.pop();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct CardReveal(ObjectSubclass<reveal_imp::CardReveal>)
-        @extends gtk4::Widget,
-        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-impl CardReveal {
-    fn new(child: &impl IsA<gtk4::Widget>) -> Self {
-        let reveal: Self = glib::Object::builder().build();
-        child.set_parent(&reveal);
-        reveal
-    }
-
-    fn start(&self) {
-        use gtk4::subclass::prelude::ObjectSubclassIsExt;
-        self.imp().progress.set(0.0);
-        let started_at = Instant::now();
-        self.add_tick_callback(move |reveal, _| {
-            let elapsed = started_at.elapsed().as_secs_f64() * 1000.0;
-            let t = (elapsed / CARD_REVEAL_MS).clamp(0.0, 1.0);
-            reveal.imp().progress.set(t);
-            reveal.queue_draw();
-            if t >= 1.0 {
-                reveal.imp().progress.set(1.0);
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
-    }
-}
-
-const DEFAULT_CARD_WIDTH: i32 = 500;
-const MAX_AUTO_CARD_WIDTH: i32 = 920;
-const MIN_CARD_WIDTH: i32 = 280;
-const MIN_CARD_HEIGHT: i32 = 220;
-// Horizontal chrome around the command text inside the card:
-// card border (2) + card-inner padding (40) + code-frame border (2)
-// + code-text padding (24) + caret/right breathing room (20).
-const CARD_TEXT_CHROME_WIDTH: i32 = 88;
-const CARD_WINDOW_MARGIN: i32 = 40;
-const RESIZE_BORDER: f64 = 9.0;
-const RESIZE_GRIP_CORNER: f64 = 17.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResizeEdge {
-    None,
-    Left,
-    Right,
-    Top,
-    Bottom,
-    TopLeft,
-    TopRight,
-    BottomLeft,
-    BottomRight,
-}
-
-impl ResizeEdge {
-    fn hit_test(width: f64, height: f64, x: f64, y: f64) -> Self {
-        if width <= 0.0 || height <= 0.0 || x < 0.0 || y < 0.0 || x > width || y > height {
-            return Self::None;
-        }
-        if x >= width - RESIZE_GRIP_CORNER && y >= height - RESIZE_GRIP_CORNER {
-            return Self::BottomRight;
-        }
-        let left = x <= RESIZE_BORDER;
-        let right = x >= width - RESIZE_BORDER;
-        let top = y <= RESIZE_BORDER;
-        let bottom = y >= height - RESIZE_BORDER;
-        match (left, right, top, bottom) {
-            (true, false, true, false) => Self::TopLeft,
-            (false, true, true, false) => Self::TopRight,
-            (true, false, false, true) => Self::BottomLeft,
-            (false, true, false, true) => Self::BottomRight,
-            (true, false, false, false) => Self::Left,
-            (false, true, false, false) => Self::Right,
-            (false, false, true, false) => Self::Top,
-            (false, false, false, true) => Self::Bottom,
-            _ => Self::None,
-        }
-    }
-
-    fn cursor_name(self) -> Option<&'static str> {
-        match self {
-            Self::Left | Self::Right => Some("ew-resize"),
-            Self::Top | Self::Bottom => Some("ns-resize"),
-            Self::TopLeft | Self::BottomRight => Some("nwse-resize"),
-            Self::TopRight | Self::BottomLeft => Some("nesw-resize"),
-            Self::None => None,
-        }
-    }
-
-    fn has_horizontal(self) -> bool {
-        matches!(
-            self,
-            Self::Left
-                | Self::Right
-                | Self::TopLeft
-                | Self::TopRight
-                | Self::BottomLeft
-                | Self::BottomRight
-        )
-    }
-
-    fn has_vertical(self) -> bool {
-        matches!(
-            self,
-            Self::Top
-                | Self::Bottom
-                | Self::TopLeft
-                | Self::TopRight
-                | Self::BottomLeft
-                | Self::BottomRight
-        )
-    }
-
-    fn dx_sign(self) -> f64 {
-        match self {
-            Self::Right | Self::TopRight | Self::BottomRight => 1.0,
-            Self::Left | Self::TopLeft | Self::BottomLeft => -1.0,
-            _ => 0.0,
-        }
-    }
-
-    fn dy_sign(self) -> f64 {
-        match self {
-            Self::Bottom | Self::BottomLeft | Self::BottomRight => 1.0,
-            Self::Top | Self::TopLeft | Self::TopRight => -1.0,
-            _ => 0.0,
-        }
-    }
-}
-
-fn preferred_card_width(content_text_width: i32) -> i32 {
-    content_text_width
-        .max(0)
-        .saturating_add(CARD_TEXT_CHROME_WIDTH)
-        .clamp(DEFAULT_CARD_WIDTH, MAX_AUTO_CARD_WIDTH)
-}
-
-fn measure_command_text_width(code_view: &gtk4::TextView, command: &str) -> i32 {
-    command
-        .split(['\r', '\n'])
-        .map(|line| {
-            let sample: String = line.chars().take(256).collect();
-            code_view.create_pango_layout(Some(&sample)).pixel_size().0
-        })
-        .max()
-        .unwrap_or(0)
-}
-
-fn clamp_card_bounds(
-    avail_w: i32,
-    avail_h: i32,
-    preferred_w: i32,
-    custom: (Option<i32>, Option<i32>),
-) -> (i32, i32) {
-    let auto_w = preferred_w.clamp(DEFAULT_CARD_WIDTH, MAX_AUTO_CARD_WIDTH);
-    let max_w = if avail_w > 0 {
-        (avail_w - CARD_WINDOW_MARGIN).max(240)
-    } else {
-        auto_w
-    };
-    let max_h = if avail_h > 0 {
-        (avail_h - CARD_WINDOW_MARGIN).max(180)
-    } else {
-        640
-    };
-    let target_w = custom
-        .0
-        .unwrap_or(auto_w)
-        .clamp(MIN_CARD_WIDTH.min(max_w), max_w);
-    let target_h = match custom.1 {
-        Some(h) => h.clamp(MIN_CARD_HEIGHT.min(max_h), max_h),
-        None => -1,
-    };
-    (target_w, target_h)
-}
-
-struct ActiveConfirm {
-    backdrop: gtk4::Widget,
-    window: glib::WeakRef<gtk4::Window>,
-    key_controller: gtk4::EventControllerKey,
-    dismissed: Rc<Cell<bool>>,
-    finish: Rc<dyn Fn(Option<String>)>,
-}
-
-pub struct ConfirmHost {
-    overlay: gtk4::Overlay,
-    blur: BlurLayer,
-    window: glib::WeakRef<gtk4::Window>,
-    active: RefCell<Option<ActiveConfirm>>,
-}
-
-thread_local! {
-    static HOSTS: RefCell<Vec<(glib::WeakRef<gtk4::Window>, Rc<ConfirmHost>)>> =
-        const { RefCell::new(Vec::new()) };
-}
-
 /// Wraps `child` in a `BlurLayer` + `gtk4::Overlay` registered for `window`.
 pub fn wrap_window_content(
     window: &impl IsA<gtk4::Window>,
     child: &impl IsA<gtk4::Widget>,
 ) -> gtk4::Overlay {
     crate::chrome_theme::register(STYLE);
-    let window = window.as_ref();
-    let blur = BlurLayer::new(child);
-    let overlay = gtk4::Overlay::new();
-    overlay.set_hexpand(true);
-    overlay.set_vexpand(true);
-    overlay.set_child(Some(&blur));
-    let host = Rc::new(ConfirmHost {
-        overlay: overlay.clone(),
-        blur,
-        window: window.downgrade(),
-        active: RefCell::new(None),
-    });
-    let host_ref = Rc::clone(&host);
-    HOSTS.with_borrow_mut(|hosts| {
-        hosts.retain(|(existing, _)| existing.upgrade().is_some_and(|w| w != *window));
-        hosts.push((window.downgrade(), host));
-    });
-    window.connect_destroy(move |win| {
-        HOSTS.with_borrow_mut(|hosts| {
-            hosts.retain(|(existing, _)| existing.upgrade().is_some_and(|w| w != *win));
-        });
-        host_ref.dismiss_with_animation(None, false);
-    });
-    overlay
-}
-
-fn host_for_window(window: &gtk4::Window) -> Option<Rc<ConfirmHost>> {
-    HOSTS.with_borrow_mut(|hosts| {
-        hosts.retain(|(existing, _)| existing.upgrade().is_some());
-        hosts
-            .iter()
-            .find(|(existing, _)| existing.upgrade().is_some_and(|w| w == *window))
-            .map(|(_, host)| Rc::clone(host))
-    })
+    kor_ui::confirm_overlay::wrap_window_content(window, child)
 }
 
 /// Returns `true` while an in-window command confirmation overlay is open for `window`.
 pub fn is_active(window: &impl IsA<gtk4::Window>) -> bool {
-    host_for_window(window.as_ref()).is_some_and(|host| host.active.borrow().is_some())
+    kor_ui::confirm_overlay::is_active(window)
 }
 
 /// Presents the command confirmation card inside `parent`'s overlay (with background blur), or in
@@ -632,471 +237,45 @@ pub fn present(
     done: impl FnOnce(Option<String>) + 'static,
 ) {
     crate::chrome_theme::register(STYLE);
+    let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(done))));
     if let Some(window) = parent {
-        if let Some(host) = host_for_window(window) {
-            host.present(command, target, done);
+        let cmd = command.to_string();
+        let tgt = target.to_string();
+        let done_for_overlay = Rc::clone(&done);
+        let presented = kor_ui::confirm_overlay::present_custom(
+            window,
+            move |on_decision| {
+                let parts = build_card(&cmd, &tgt, on_decision, true);
+                let code_view_for_measure = parts.code_view.clone();
+                let cmd_for_measure = cmd.clone();
+                CustomOverlayCard {
+                    card: parts.card.upcast(),
+                    cancel: parts.cancel,
+                    focus_ring: parts.focus_ring,
+                    resizable_scroll: Some(parts.code_scroll),
+                    resize_grip: parts.resize_grip.map(|g| g.upcast()),
+                    measure_preferred_width: Some(Box::new(move || {
+                        preferred_card_width(measure_text_width(
+                            &code_view_for_measure,
+                            &cmd_for_measure,
+                        ))
+                    })),
+                    backdrop_classes: vec!["confirm-backdrop"],
+                }
+            },
+            move |decision| {
+                if let Some(callback) = done_for_overlay.borrow_mut().take() {
+                    callback(decision);
+                }
+            },
+        );
+        if presented {
             return;
         }
     }
-    present_fallback_window(parent, command, target, done);
-}
-
-impl ConfirmHost {
-    fn dismiss(&self, confirmed: Option<String>) {
-        self.dismiss_with_animation(confirmed, true);
-    }
-
-    fn dismiss_with_animation(&self, confirmed: Option<String>, animate: bool) {
-        if let Some(active) = self.active.borrow_mut().take() {
-            active.dismissed.set(true);
-            active.backdrop.set_visible(false);
-            active.backdrop.set_can_target(false);
-            self.blur.set_can_target(true);
-            if let Some(titlebar) = active.window.upgrade().and_then(|w| w.titlebar()) {
-                titlebar.set_can_target(true);
-            }
-            if animate {
-                self.blur.animate_to(0.0, BLUR_OUT_MS);
-                let window_weak = active.window;
-                let key_controller = active.key_controller;
-                let overlay_weak = self.overlay.downgrade();
-                let backdrop = active.backdrop;
-                glib::idle_add_local_once(move || {
-                    if let Some(window) = window_weak.upgrade() {
-                        window.remove_controller(&key_controller);
-                    }
-                    if let Some(overlay) = overlay_weak.upgrade() {
-                        if backdrop
-                            .parent()
-                            .is_some_and(|p| p == *overlay.upcast_ref::<gtk4::Widget>())
-                        {
-                            overlay.remove_overlay(&backdrop);
-                        }
-                    }
-                });
-            } else {
-                if let Some(window) = active.window.upgrade() {
-                    window.remove_controller(&active.key_controller);
-                }
-                if active
-                    .backdrop
-                    .parent()
-                    .is_some_and(|p| p == *self.overlay.upcast_ref::<gtk4::Widget>())
-                {
-                    self.overlay.remove_overlay(&active.backdrop);
-                }
-            }
-            (active.finish)(confirmed);
-        }
-    }
-
-    fn present(
-        self: &Rc<Self>,
-        command: &str,
-        target: &str,
-        done: impl FnOnce(Option<String>) + 'static,
-    ) {
-        self.dismiss(None);
-
-        let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(done))));
-        let finish_once: Rc<dyn Fn(Option<String>)> = {
-            let done = Rc::clone(&done);
-            Rc::new(move |confirmed: Option<String>| {
-                if let Some(callback) = done.borrow_mut().take() {
-                    callback(confirmed);
-                }
-            })
-        };
-
-        let host_weak = Rc::downgrade(self);
-        let on_decision: Rc<dyn Fn(Option<String>)> = Rc::new(move |confirmed: Option<String>| {
-            if let Some(host) = host_weak.upgrade() {
-                host.dismiss(confirmed);
-            }
-        });
-
-        let CardParts {
-            card,
-            cancel,
-            focus_ring,
-            code_scroll,
-            code_view,
-            resize_grip,
-        } = build_card(command, target, Rc::clone(&on_decision), true);
-        let custom_size: Rc<Cell<(Option<i32>, Option<i32>)>> = Rc::new(Cell::new((None, None)));
-        let preferred_width: Rc<Cell<i32>> = Rc::new(Cell::new(DEFAULT_CARD_WIDTH));
-        let (init_w, init_h) = if self.overlay.width() > 0 && self.overlay.height() > 0 {
-            (self.overlay.width(), self.overlay.height())
-        } else if let Some(w) = self.window.upgrade() {
-            if w.width() > 0 && w.height() > 0 {
-                (w.width(), w.height())
-            } else {
-                w.default_size()
-            }
-        } else {
-            (0, 0)
-        };
-        let (card_w, card_h) =
-            clamp_card_bounds(init_w, init_h, preferred_width.get(), custom_size.get());
-        card.set_size_request(card_w, card_h);
-
-        let reveal = CardReveal::new(&card);
-        reveal.set_halign(gtk4::Align::Center);
-        reveal.set_valign(gtk4::Align::Center);
-        reveal.set_margin_start(20);
-        reveal.set_margin_end(20);
-        reveal.set_margin_top(20);
-        reveal.set_margin_bottom(20);
-
-        let center_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        center_box.set_hexpand(true);
-        center_box.set_vexpand(true);
-        let spacer_top = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        spacer_top.set_vexpand(true);
-        let spacer_bottom = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        spacer_bottom.set_vexpand(true);
-        center_box.append(&spacer_top);
-        center_box.append(&reveal);
-        center_box.append(&spacer_bottom);
-
-        let outer_scroll = gtk4::ScrolledWindow::builder()
-            .child(&center_box)
-            .hscrollbar_policy(gtk4::PolicyType::Never)
-            .vscrollbar_policy(gtk4::PolicyType::Automatic)
-            .propagate_natural_height(true)
-            .propagate_natural_width(false)
-            .hexpand(true)
-            .vexpand(true)
-            .build();
-
-        let sizer = gtk4::DrawingArea::new();
-        sizer.set_hexpand(true);
-        sizer.set_vexpand(true);
-        sizer.set_can_target(false);
-        {
-            let card_weak = card.downgrade();
-            let custom_size = Rc::clone(&custom_size);
-            let preferred_width = Rc::clone(&preferred_width);
-            sizer.connect_resize(move |_, width, height| {
-                if let Some(card) = card_weak.upgrade() {
-                    let (w, h) =
-                        clamp_card_bounds(width, height, preferred_width.get(), custom_size.get());
-                    if card.size_request() != (w, h) {
-                        card.set_size_request(w, h);
-                    }
-                }
-            });
-        }
-
-        let backdrop = gtk4::Overlay::new();
-        backdrop.add_css_class("confirm-backdrop");
-        backdrop.set_hexpand(true);
-        backdrop.set_vexpand(true);
-        backdrop.set_can_target(true);
-        backdrop.set_valign(gtk4::Align::Fill);
-        backdrop.set_halign(gtk4::Align::Fill);
-        backdrop.set_child(Some(&sizer));
-        backdrop.add_overlay(&outer_scroll);
-
-        // Hover cursor hints for resizing from card edges/corners or the bottom-right grip.
-        let card_motion = gtk4::EventControllerMotion::new();
-        card_motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        {
-            let card_weak = card.downgrade();
-            card_motion.connect_motion(move |_, x, y| {
-                let Some(card) = card_weak.upgrade() else {
-                    return;
-                };
-                let edge =
-                    ResizeEdge::hit_test(f64::from(card.width()), f64::from(card.height()), x, y);
-                card.set_cursor_from_name(edge.cursor_name());
-            });
-            let card_weak = card.downgrade();
-            card_motion.connect_leave(move |_| {
-                if let Some(card) = card_weak.upgrade() {
-                    card.set_cursor_from_name(None);
-                }
-            });
-        }
-        card.add_controller(card_motion);
-        if let Some(grip) = resize_grip.as_ref() {
-            grip.set_cursor_from_name(Some("se-resize"));
-        }
-
-        // Edge/corner drag resize runs in backdrop coordinates because the centered card shifts its
-        // own origin as its width/height change.
-        let resizing = Rc::new(Cell::new(false));
-        let drag_state: Rc<Cell<(ResizeEdge, i32, i32)>> =
-            Rc::new(Cell::new((ResizeEdge::None, 0, 0)));
-        let resize_drag = gtk4::GestureDrag::new();
-        resize_drag.set_button(gtk4::gdk::BUTTON_PRIMARY);
-        resize_drag.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        {
-            let backdrop_weak = backdrop.downgrade();
-            let card_weak = card.downgrade();
-            let drag_state = Rc::clone(&drag_state);
-            let resizing = Rc::clone(&resizing);
-            resize_drag.connect_drag_begin(move |gesture, bx, by| {
-                let (Some(backdrop), Some(card)) = (backdrop_weak.upgrade(), card_weak.upgrade())
-                else {
-                    gesture.set_state(gtk4::EventSequenceState::Denied);
-                    return;
-                };
-                let Some((cx, cy)) = backdrop.translate_coordinates(&card, bx, by) else {
-                    gesture.set_state(gtk4::EventSequenceState::Denied);
-                    return;
-                };
-                let edge =
-                    ResizeEdge::hit_test(f64::from(card.width()), f64::from(card.height()), cx, cy);
-                if edge == ResizeEdge::None {
-                    gesture.set_state(gtk4::EventSequenceState::Denied);
-                    return;
-                }
-                gesture.set_state(gtk4::EventSequenceState::Claimed);
-                resizing.set(true);
-                drag_state.set((edge, card.width(), card.height()));
-            });
-        }
-        {
-            let backdrop_weak = backdrop.downgrade();
-            let card_weak = card.downgrade();
-            let scroll_weak = code_scroll.downgrade();
-            let custom_size = Rc::clone(&custom_size);
-            let preferred_width = Rc::clone(&preferred_width);
-            let drag_state = Rc::clone(&drag_state);
-            resize_drag.connect_drag_update(move |_, dx, dy| {
-                let (edge, start_w, start_h) = drag_state.get();
-                if edge == ResizeEdge::None {
-                    return;
-                }
-                let (Some(backdrop), Some(card)) = (backdrop_weak.upgrade(), card_weak.upgrade())
-                else {
-                    return;
-                };
-                let current = custom_size.get();
-                let next_w = if edge.has_horizontal() {
-                    Some((f64::from(start_w) + 2.0 * dx * edge.dx_sign()).round() as i32)
-                } else {
-                    current.0
-                };
-                let next_h = if edge.has_vertical() {
-                    Some((f64::from(start_h) + 2.0 * dy * edge.dy_sign()).round() as i32)
-                } else {
-                    current.1
-                };
-                let (w, h) = clamp_card_bounds(
-                    backdrop.width(),
-                    backdrop.height(),
-                    preferred_width.get(),
-                    (next_w, next_h),
-                );
-                custom_size.set((
-                    edge.has_horizontal().then_some(w).or(current.0),
-                    edge.has_vertical().then_some(h).or(current.1),
-                ));
-                card.set_size_request(w, h);
-                if edge.has_vertical() {
-                    if let Some(scroll) = scroll_weak.upgrade() {
-                        scroll.set_propagate_natural_height(false);
-                        scroll.set_max_content_height(-1);
-                        scroll.set_min_content_height(48);
-                    }
-                }
-            });
-        }
-        {
-            let resizing = Rc::clone(&resizing);
-            let drag_state = Rc::clone(&drag_state);
-            resize_drag.connect_drag_end(move |_, _, _| {
-                drag_state.set((ResizeEdge::None, 0, 0));
-                let resizing = Rc::clone(&resizing);
-                glib::idle_add_local_once(move || resizing.set(false));
-            });
-        }
-        {
-            let resizing = Rc::clone(&resizing);
-            let drag_state = Rc::clone(&drag_state);
-            resize_drag.connect_cancel(move |_, _| {
-                drag_state.set((ResizeEdge::None, 0, 0));
-                let resizing = Rc::clone(&resizing);
-                glib::idle_add_local_once(move || resizing.set(false));
-            });
-        }
-        backdrop.add_controller(resize_drag);
-
-        // Clicking outside the card on the blurred backdrop cancels safely without triggering on
-        // drags that started inside the card (such as text selection or card resizing).
-        let dismissed = Rc::new(Cell::new(false));
-        let press_outside = Rc::new(Cell::new(false));
-        let outside_click = gtk4::GestureClick::new();
-        outside_click.set_button(1);
-        {
-            let backdrop_ref = backdrop.downgrade();
-            let card_ref = card.downgrade();
-            let press_outside = Rc::clone(&press_outside);
-            let resizing = Rc::clone(&resizing);
-            let dismissed = Rc::clone(&dismissed);
-            outside_click.connect_pressed(move |_, _, x, y| {
-                if dismissed.get() || resizing.get() {
-                    press_outside.set(false);
-                    return;
-                }
-                let (Some(backdrop), Some(card)) = (backdrop_ref.upgrade(), card_ref.upgrade())
-                else {
-                    press_outside.set(false);
-                    return;
-                };
-                let picked = backdrop.pick(x, y, gtk4::PickFlags::DEFAULT);
-                let inside_card = picked.is_some_and(|w| {
-                    w == *card.upcast_ref::<gtk4::Widget>()
-                        || w.is_ancestor(card.upcast_ref::<gtk4::Widget>())
-                });
-                press_outside.set(!inside_card);
-            });
-        }
-        {
-            let backdrop_ref = backdrop.downgrade();
-            let card_ref = card.downgrade();
-            let press_outside = Rc::clone(&press_outside);
-            let resizing = Rc::clone(&resizing);
-            let dismissed = Rc::clone(&dismissed);
-            let on_decision = Rc::clone(&on_decision);
-            outside_click.connect_released(move |_, _, x, y| {
-                if dismissed.get() || !press_outside.replace(false) || resizing.get() {
-                    return;
-                }
-                let (Some(backdrop), Some(card)) = (backdrop_ref.upgrade(), card_ref.upgrade())
-                else {
-                    return;
-                };
-                let picked = backdrop.pick(x, y, gtk4::PickFlags::DEFAULT);
-                let inside_card = picked.is_some_and(|w| {
-                    w == *card.upcast_ref::<gtk4::Widget>()
-                        || w.is_ancestor(card.upcast_ref::<gtk4::Widget>())
-                });
-                if !inside_card {
-                    on_decision(None);
-                }
-            });
-        }
-        backdrop.add_controller(outside_click);
-
-        // Fade the backdrop smoothly alongside the blur and card animation.
-        backdrop.set_opacity(0.0);
-        let fade_start = Instant::now();
-        backdrop.add_tick_callback(move |backdrop, _| {
-            let t = (fade_start.elapsed().as_secs_f64() * 1000.0 / BLUR_IN_MS).clamp(0.0, 1.0);
-            backdrop.set_opacity(ease_out_cubic(t));
-            if t >= 1.0 {
-                backdrop.set_opacity(1.0);
-                glib::ControlFlow::Break
-            } else {
-                glib::ControlFlow::Continue
-            }
-        });
-
-        let key_controller = gtk4::EventControllerKey::new();
-        key_controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
-        {
-            let on_decision = Rc::clone(&on_decision);
-            let dismissed = Rc::clone(&dismissed);
-            let card_weak = card.downgrade();
-            let cancel_weak = cancel.downgrade();
-            let ring_weak: Vec<glib::WeakRef<gtk4::Widget>> = focus_ring
-                .iter()
-                .map(glib::object::ObjectExt::downgrade)
-                .collect();
-            key_controller.connect_key_pressed(move |controller, key, _, state| {
-                if dismissed.get() {
-                    return glib::Propagation::Proceed;
-                }
-                if key == gtk4::gdk::Key::Escape {
-                    on_decision(None);
-                    return glib::Propagation::Stop;
-                }
-                let Some(card) = card_weak.upgrade() else {
-                    return glib::Propagation::Proceed;
-                };
-                let focus = controller
-                    .widget()
-                    .and_downcast::<gtk4::Window>()
-                    .and_then(|window| gtk4::prelude::GtkWindowExt::focus(&window));
-                let focused_inside = focus.as_ref().is_some_and(|focus| {
-                    *focus == *card.upcast_ref::<gtk4::Widget>()
-                        || focus.is_ancestor(card.upcast_ref::<gtk4::Widget>())
-                });
-                if !focused_inside {
-                    if let Some(cancel) = cancel_weak.upgrade() {
-                        cancel.grab_focus();
-                    }
-                    return glib::Propagation::Stop;
-                }
-                if matches!(
-                    key,
-                    gtk4::gdk::Key::Tab | gtk4::gdk::Key::ISO_Left_Tab | gtk4::gdk::Key::KP_Tab
-                ) {
-                    let live: Vec<gtk4::Widget> = ring_weak
-                        .iter()
-                        .filter_map(|w| w.upgrade())
-                        .filter(|w| w.is_visible() && w.is_sensitive() && w.can_focus())
-                        .collect();
-                    if !live.is_empty() {
-                        let backward = key == gtk4::gdk::Key::ISO_Left_Tab
-                            || state.contains(gtk4::gdk::ModifierType::SHIFT_MASK);
-                        let current = focus
-                            .as_ref()
-                            .and_then(|f| live.iter().position(|w| f == w || f.is_ancestor(w)));
-                        let next = match current {
-                            Some(idx) if backward => (idx + live.len() - 1) % live.len(),
-                            Some(idx) => (idx + 1) % live.len(),
-                            None => 0,
-                        };
-                        live[next].grab_focus();
-                        return glib::Propagation::Stop;
-                    }
-                }
-                glib::Propagation::Proceed
-            });
-        }
-        if let Some(window) = self.window.upgrade() {
-            window.add_controller(key_controller.clone());
-            if let Some(titlebar) = window.titlebar() {
-                titlebar.set_can_target(false);
-            }
-        }
-
-        self.blur.set_can_target(false);
-        self.blur.animate_to(BLUR_RADIUS, BLUR_IN_MS);
-        self.overlay.add_overlay(&backdrop);
-        let measured_w = preferred_card_width(measure_command_text_width(&code_view, command));
-        preferred_width.set(measured_w);
-        let (avail_w, avail_h) = if self.overlay.width() > 0 && self.overlay.height() > 0 {
-            (self.overlay.width(), self.overlay.height())
-        } else {
-            (init_w, init_h)
-        };
-        let (card_w, card_h) = clamp_card_bounds(avail_w, avail_h, measured_w, custom_size.get());
-        card.set_size_request(card_w, card_h);
-        reveal.start();
-
-        *self.active.borrow_mut() = Some(ActiveConfirm {
-            backdrop: backdrop.upcast(),
-            window: self.window.clone(),
-            key_controller,
-            dismissed,
-            finish: finish_once,
-        });
-
-        // Focus starts on Cancel so Enter never runs a command by accident.
-        cancel.grab_focus();
-        let cancel_idle = cancel.downgrade();
-        glib::idle_add_local_once(move || {
-            if let Some(cancel) = cancel_idle.upgrade() {
-                if cancel.is_mapped() {
-                    cancel.grab_focus();
-                }
-            }
-        });
+    let callback = done.borrow_mut().take();
+    if let Some(callback) = callback {
+        present_fallback_window(parent, command, target, callback);
     }
 }
 
@@ -1147,7 +326,7 @@ fn present_fallback_window(
             }
         })
         .unwrap_or(0);
-    let measured_w = preferred_card_width(measure_command_text_width(&code_view, command));
+    let measured_w = preferred_card_width(measure_text_width(&code_view, command));
     let fallback_w = clamp_card_bounds(avail_w, 0, measured_w, (None, None)).0;
     window.set_default_width(fallback_w);
     {
@@ -1561,6 +740,11 @@ fn build_card(
 mod tests {
     use super::*;
     use kor_theme::Rgb;
+    use kor_ui::confirm_overlay::{
+        ease_out_cubic, ResizeEdge, CARD_TEXT_CHROME_WIDTH, CARD_WINDOW_MARGIN, DEFAULT_CARD_WIDTH,
+        MAX_AUTO_CARD_WIDTH,
+    };
+    use std::time::Instant;
 
     fn hex_rgb(hex: u32) -> Rgb {
         Rgb {
@@ -1961,9 +1145,7 @@ mod tests {
             });
         }
         assert!(is_active(&window));
-        if let Some(host) = host_for_window(&window) {
-            host.dismiss(None);
-        }
+        kor_ui::confirm_overlay::dismiss(&window);
         assert_eq!(decision.borrow_mut().take(), Some(None));
         assert!(!is_active(&window));
         while glib::MainContext::default().iteration(false) {}
@@ -1995,9 +1177,7 @@ mod tests {
                 }
             });
             let width = active_card.expect("confirm card overlay").width();
-            if let Some(host) = host_for_window(&window) {
-                host.dismiss(None);
-            }
+            kor_ui::confirm_overlay::dismiss(&window);
             assert_eq!(decision.borrow_mut().take(), Some(None));
             while glib::MainContext::default().iteration(false) {}
             width
