@@ -1255,8 +1255,8 @@ fn behaviour_page(settings: &Settings, edit: &Edit) -> gtk4::Box {
     for (label, value, field) in [
         (
             text(
-                "Confirm exit with multiple sessions",
-                "Подтверждать выход при нескольких сеансах",
+                "Confirm closing multiple sessions or active SSH",
+                "Подтверждать закрытие нескольких сеансов или активного SSH",
             ),
             settings.confirm_close,
             Field::ConfirmClose,

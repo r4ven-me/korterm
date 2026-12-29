@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ask for confirmation when closing or quitting with an active SSH session even inside a single tab or pane (including quitting from the tray icon, surfacing a hidden window before showing the dialog, and closing an individual tab, pane, or session).
 - Show the active highlight on header toggle buttons immediately at startup when panels (such as the Quick Commands bar or SSH hosts panel) are configured to be visible on launch.
 - Clarify the single-line printable constraint for AI `run_command` in tool instructions and refusal messages (separate from terminal target availability), append `…` to truncated tool note previews, and widen the command confirmation overlay dynamically up to a capped width that fits the terminal window.
 - Keep failed SSH tabs open across repeated Reconnect attempts instead of closing the tab on a subsequent connection failure.

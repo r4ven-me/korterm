@@ -931,6 +931,69 @@ impl Session {
             .map(|destination| (foreground, destination))
     }
 
+    /// Whether an `ssh` process is currently running inside this session, either in the
+    /// foreground of the terminal or as a live descendant of the session's shell (covering
+    /// subshells, pipelines, wrappers such as `sshpass`/`autossh`/`sudo`, and suspended jobs).
+    /// Returns `false` for replay sessions, exited or replaced shells, or when `/proc` is
+    /// unavailable.
+    pub fn has_active_ssh(&self) -> bool {
+        if self.is_replay() || self.io_thread.as_ref().is_some_and(|t| t.is_finished()) {
+            return false;
+        }
+        let Some(child_stat) = read_proc_stat(self.child_pid) else {
+            return false;
+        };
+        if child_stat.ppid != std::process::id() || !child_stat.is_live() {
+            return false;
+        }
+        // Fast path 1: foreground process group leader (covers `ssh host` in a local shell and
+        // direct SSH tabs).
+        if let Some(fg) = child_stat.tpgid.filter(|&fg| fg > 1) {
+            if read_proc_stat(fg).is_some_and(|s| s.is_live() && s.sid == child_stat.sid)
+                && pid_cmdline_is_ssh(fg)
+            {
+                return true;
+            }
+        }
+        // Fast path 2: direct `ssh` child whose foreground PGID moved (for example ProxyCommand
+        // or askpass).
+        if pid_cmdline_is_ssh(self.child_pid) {
+            return true;
+        }
+        // Bounded BFS over live descendants verified by parent PID.
+        const MAX_PIDS: usize = 64;
+        const MAX_DEPTH: usize = 8;
+        let mut visited = std::collections::HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        visited.insert(self.child_pid);
+        queue.push_back((self.child_pid, 0usize));
+        while let Some((pid, depth)) = queue.pop_front() {
+            if depth >= MAX_DEPTH {
+                continue;
+            }
+            for child in proc_children(pid, MAX_PIDS.saturating_sub(visited.len())) {
+                if visited.contains(&child) {
+                    continue;
+                }
+                if visited.len() >= MAX_PIDS {
+                    return false;
+                }
+                visited.insert(child);
+                let Some(st) = read_proc_stat(child) else {
+                    continue;
+                };
+                if !st.is_live() || st.ppid != pid {
+                    continue;
+                }
+                if pid_cmdline_is_ssh(child) {
+                    return true;
+                }
+                queue.push_back((child, depth + 1));
+            }
+        }
+        false
+    }
+
     /// Whether the terminal is set the way a program leaves it while it asks for a secret: echo
     /// off, input read a line at a time. ssh does this for a password (`readpassphrase`); during
     /// an interactive session it is raw instead, so text that merely looks like a prompt, sent by
@@ -1324,6 +1387,108 @@ fn ssh_destination_of(args: &[String], local_user: Option<&str>) -> Option<Strin
         }
     }
     None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStat {
+    state: char,
+    ppid: u32,
+    sid: u32,
+    tpgid: Option<u32>,
+}
+
+impl ProcStat {
+    fn is_live(self) -> bool {
+        !matches!(self.state, 'Z' | 'X' | 'x')
+    }
+}
+
+fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    let mut fields = after_name.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid: u32 = fields.next()?.parse().ok()?;
+    let _pgrp = fields.next()?;
+    let sid: u32 = fields.next()?.parse().ok()?;
+    let _tty_nr = fields.next()?;
+    let tpgid = fields
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .filter(|&p| p > 0);
+    Some(ProcStat {
+        state,
+        ppid,
+        sid,
+        tpgid,
+    })
+}
+
+fn read_proc_bytes(path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+fn read_proc_stat(pid: u32) -> Option<ProcStat> {
+    let bytes = read_proc_bytes(&format!("/proc/{pid}/stat"), 4096)?;
+    parse_proc_stat(&String::from_utf8_lossy(&bytes))
+}
+
+fn pid_cmdline_is_ssh(pid: u32) -> bool {
+    let Some(cmdline) = read_proc_bytes(&format!("/proc/{pid}/cmdline"), 8192) else {
+        return false;
+    };
+    let Some(program) = cmdline.split(|&byte| byte == 0).next() else {
+        return false;
+    };
+    let basename = program
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .unwrap_or(program);
+    if basename != b"ssh" {
+        return false;
+    }
+    let args: Vec<String> = cmdline
+        .split(|&byte| byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+        .collect();
+    ssh_destination_of(&args, None).is_some()
+}
+
+fn proc_children(pid: u32, limit: usize) -> Vec<u32> {
+    use std::io::Read;
+    if limit == 0 {
+        return Vec::new();
+    }
+    const MAX_TASKS: usize = 64;
+    let Ok(entries) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    let mut children = Vec::new();
+    for entry in entries.take(MAX_TASKS).flatten() {
+        let Ok(file) = std::fs::File::open(entry.path().join("children")) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if file.take(4096).read_to_end(&mut bytes).is_err() {
+            continue;
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        for token in raw.split_whitespace() {
+            if children.len() >= limit {
+                return children;
+            }
+            if let Ok(child) = token.parse::<u32>() {
+                if !children.contains(&child) {
+                    children.push(child);
+                }
+            }
+        }
+    }
+    children
 }
 
 #[cfg(test)]
@@ -1990,6 +2155,103 @@ mod tests {
             ssh_destination_of(&args("ssh 4bode"), None),
             Some("4bode".to_string())
         );
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_parens_and_negative_tpgid() {
+        let parsed =
+            parse_proc_stat("123 (my (ssh) proc) S 100 123 123 0 -1 4194304").expect("stat");
+        assert_eq!(
+            parsed,
+            ProcStat {
+                state: 'S',
+                ppid: 100,
+                sid: 123,
+                tpgid: None,
+            }
+        );
+        assert!(parsed.is_live());
+
+        let stopped = parse_proc_stat("456 (ssh) T 100 456 123 34816 123 0").expect("stopped stat");
+        assert_eq!(stopped.tpgid, Some(123));
+        assert!(stopped.is_live());
+
+        let zombie = parse_proc_stat("789 (ssh) Z 100 789 123 0 123 0").expect("zombie stat");
+        assert!(!zombie.is_live());
+    }
+
+    #[test]
+    fn has_active_ssh_is_false_for_plain_shell_and_replay() {
+        let session = Session::spawn(sh("sleep 2")).expect("spawn plain shell");
+        assert!(!session.has_active_ssh());
+        drop(session);
+
+        let replay =
+            Session::replay(SessionOptions::default(), b"ssh user@host\r\n".to_vec()).unwrap();
+        assert!(!replay.has_active_ssh());
+    }
+
+    #[test]
+    fn has_active_ssh_detects_foreground_and_nested_ssh_process() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "korterm-ssh-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )));
+        std::fs::create_dir(&dir.0).expect("create temp dir");
+        // Symlink `/bin/sh` so Linux keeps `.../ssh` as argv[0] without hitting multicall
+        // executable-name checks (such as uutils `sleep`), and `-s` keeps it open on stdin while
+        // `ssh_destination_of` still parses the destination argument.
+        let fake_ssh = dir.0.join("ssh");
+        std::os::unix::fs::symlink("/bin/sh", &fake_ssh).expect("symlink fake ssh");
+
+        let wait_ssh = |session: &Session| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if session.has_active_ssh() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
+        let direct = Session::spawn(SessionOptions {
+            shell: Some((
+                fake_ssh.to_string_lossy().into_owned(),
+                vec!["-s".into(), "user@example.invalid".into()],
+            )),
+            ..SessionOptions::default()
+        })
+        .expect("spawn direct fake ssh");
+        assert!(wait_ssh(&direct), "direct ssh should be detected");
+        drop(direct);
+
+        let quoted = format!(
+            "'{}'",
+            fake_ssh.display().to_string().replace('\'', "'\\''")
+        );
+        let fg = Session::spawn(sh(&format!("{quoted} -s user@example.invalid; true")))
+            .expect("spawn foreground fake ssh");
+        assert!(wait_ssh(&fg), "foreground ssh should be detected");
+        drop(fg);
+
+        let nested = Session::spawn(sh(&format!(
+            "exec 3<&0; ({quoted} -s user@example.invalid <&3) & wait"
+        )))
+        .expect("spawn nested fake ssh");
+        assert!(wait_ssh(&nested), "nested ssh should be detected");
+        drop(nested);
     }
 
     /// What a test tap was shown.

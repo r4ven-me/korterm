@@ -233,6 +233,10 @@ impl Pane {
         }
     }
 
+    fn has_active_ssh(&self) -> bool {
+        self.exited.is_none() && self.session.has_active_ssh()
+    }
+
     fn report_title(&mut self, title: Option<String>, ssh: Option<u32>) -> bool {
         let changed = self.reported_title != title || self.reported_ssh != ssh;
         if ssh.is_none() {
@@ -314,6 +318,10 @@ impl Tab {
             playback: false,
             record: false,
         }
+    }
+
+    fn has_active_ssh(&self) -> bool {
+        !self.playback && self.panes.iter().any(Pane::has_active_ssh)
     }
 
     /// Cache every pane's title; only the focused pane updates the tab's shared title.
@@ -860,8 +868,8 @@ fn wait_for_tray(
     });
 }
 
-fn should_confirm_exit(confirm_enabled: bool, session_count: usize) -> bool {
-    confirm_enabled && session_count > 1
+fn should_confirm_exit(confirm_enabled: bool, session_count: usize, has_active_ssh: bool) -> bool {
+    confirm_enabled && (session_count > 1 || has_active_ssh)
 }
 
 /// Whether a pane whose program just exited should stay open to show its error, instead of
@@ -2882,16 +2890,28 @@ impl Ui {
             return glib::Propagation::Stop;
         }
         // Another window stays open, so this one closes on its own, after its own confirmation.
-        if should_confirm_exit(
-            self.terminal.borrow().settings.confirm_close,
-            self.window_session_count(),
-        ) {
-            self.ask(
-                i18n::text("Close this window?", "Закрыть это окно?"),
+        let confirm = self.terminal.borrow().settings.confirm_close;
+        let sessions = if confirm {
+            self.window_session_count()
+        } else {
+            0
+        };
+        let has_ssh = confirm && sessions <= 1 && self.window_has_active_ssh();
+        if should_confirm_exit(confirm, sessions, has_ssh) {
+            let detail = if sessions > 1 {
                 i18n::text(
                     "Its terminal sessions will be closed.",
                     "Все сеансы терминала в нём будут закрыты.",
-                ),
+                )
+            } else {
+                i18n::text(
+                    "Its active SSH session will be closed.",
+                    "Активный SSH-сеанс в нём будет закрыт.",
+                )
+            };
+            self.ask(
+                i18n::text("Close this window?", "Закрыть это окно?"),
+                detail,
                 i18n::text("Close", "Закрыть"),
                 Rc::new(Ui::close_window_now),
             );
@@ -2925,6 +2945,24 @@ impl Ui {
         })
     }
 
+    /// Whether any live non-playback pane in this window currently runs SSH.
+    fn window_has_active_ssh(&self) -> bool {
+        self.terminal
+            .borrow()
+            .all_group_tabs()
+            .iter()
+            .flat_map(|(_, _, tabs)| tabs.iter())
+            .any(Tab::has_active_ssh)
+    }
+
+    /// Whether any live non-playback pane across all windows currently runs SSH.
+    fn any_window_has_active_ssh(&self) -> bool {
+        self.windows.upgrade().map_or_else(
+            || self.window_has_active_ssh(),
+            |windows| windows.borrow().iter().any(|ui| ui.window_has_active_ssh()),
+        )
+    }
+
     /// Whether another window is open besides this one.
     fn other_windows(&self) -> bool {
         self.windows
@@ -2935,16 +2973,26 @@ impl Ui {
     /// Quits KorTerm, closing every window, after confirmation when sessions would be lost.
     fn request_exit(&self) {
         let confirm = self.terminal.borrow().settings.confirm_close;
-        if !should_confirm_exit(confirm, self.session_count()) {
+        let sessions = if confirm { self.session_count() } else { 0 };
+        let has_ssh = confirm && sessions <= 1 && self.any_window_has_active_ssh();
+        if !should_confirm_exit(confirm, sessions, has_ssh) {
             self.quit_now();
             return;
         }
-        self.ask(
-            i18n::text("Exit KorTerm?", "Выйти из KorTerm?"),
+        let detail = if sessions > 1 {
             i18n::text(
                 "All active terminal sessions will be closed.",
                 "Все активные сеансы терминала будут закрыты.",
-            ),
+            )
+        } else {
+            i18n::text(
+                "An active SSH session will be closed.",
+                "Активный SSH-сеанс будет закрыт.",
+            )
+        };
+        self.ask(
+            i18n::text("Exit KorTerm?", "Выйти из KorTerm?"),
+            detail,
             i18n::text("Exit", "Выйти"),
             Rc::new(Ui::quit_now),
         );
@@ -3046,6 +3094,9 @@ impl Ui {
 
     /// Asks a question with Cancel and `accept` buttons, and runs `on_accept` on accept.
     fn ask(&self, text: &str, detail: &str, accept: &str, on_accept: Rc<dyn Fn(&Ui)>) {
+        if !on_screen(self.window.upcast_ref()) {
+            present_window(self.window.upcast_ref());
+        }
         if self.confirmation_active() {
             self.present_active_confirmation();
             return;
@@ -4018,8 +4069,11 @@ impl Ui {
         match action {
             Action::NewTab => self.new_tab(),
             Action::CloseTab => {
-                let active = self.terminal.borrow().active;
-                self.close(active);
+                let (group, active) = {
+                    let t = self.terminal.borrow();
+                    (t.focus, t.active)
+                };
+                self.close_tab(group, active);
             }
             Action::NextTab => self.step(1),
             Action::PreviousTab => self.step(-1),
@@ -4791,13 +4845,58 @@ impl Ui {
         self.refresh();
     }
 
-    /// Closes the focused pane. Closing the last pane of the last tab closes the window.
+    /// Closes the focused pane. Closing the last pane of the tab follows `close_tab`; closing a
+    /// split pane with an active SSH session asks first when confirmation is enabled.
     fn close_pane(&self) {
-        let (group, tab, pane) = {
+        let (group, tab_idx, tab_id, pane_id, panes_len, has_ssh, confirm) = {
             let t = self.terminal.borrow();
-            (t.focus, t.active, t.tabs[t.active].active_pane)
+            let group = t.focus;
+            let tab_idx = t.active;
+            let Some(tab) = t.tabs.get(tab_idx) else {
+                return;
+            };
+            let pane_id = tab.active_pane;
+            let panes_len = tab.panes.len();
+            let confirm = t.settings.confirm_close;
+            let has_ssh = confirm
+                && panes_len > 1
+                && !tab.playback
+                && tab
+                    .panes
+                    .iter()
+                    .find(|p| p.id == pane_id)
+                    .is_some_and(Pane::has_active_ssh);
+            (group, tab_idx, tab.id, pane_id, panes_len, has_ssh, confirm)
         };
-        if !self.remove_pane(group, tab, pane) {
+        if panes_len <= 1 {
+            self.close_tab(group, tab_idx);
+            return;
+        }
+        if confirm && has_ssh {
+            self.ask(
+                i18n::text("Close this pane?", "Закрыть эту панель?"),
+                i18n::text(
+                    "Its active SSH session will be closed.",
+                    "Активный SSH-сеанс в ней будет закрыт.",
+                ),
+                i18n::text("Close", "Закрыть"),
+                Rc::new(move |ui: &Ui| ui.close_pane_by_id(tab_id, pane_id)),
+            );
+            return;
+        }
+        if !self.remove_pane(group, tab_idx, pane_id) {
+            self.window.close();
+            return;
+        }
+        self.refresh();
+    }
+
+    fn close_pane_by_id(&self, tab_id: u64, pane_id: usize) {
+        let target = self.terminal.borrow().find_tab_by_id(tab_id);
+        let Some((group, tab_idx)) = target else {
+            return;
+        };
+        if !self.remove_pane(group, tab_idx, pane_id) {
             self.window.close();
             return;
         }
@@ -4819,15 +4918,6 @@ impl Ui {
         if self.remove_pane(group, tab, pane) {
             self.refresh();
         }
-    }
-
-    /// Closes tab `index`. Closing the last tab closes the window.
-    fn close(&self, index: usize) {
-        if !self.remove_tab(index) {
-            self.window.close();
-            return;
-        }
-        self.refresh();
     }
 
     /// Removes one pane. When it was the tab's last pane, the tab goes too. Returns false when
@@ -4917,31 +5007,66 @@ impl Ui {
         self.refresh();
     }
 
-    /// Closes tab `index` of `group`. A tab with several panes asks first, when the settings ask
-    /// before closing sessions.
+    /// Closes tab `index` of `group`. A tab with several panes or an active SSH session asks
+    /// first, when confirmation is enabled. Closing the window's only tab defers to the window's
+    /// own close/tray rules.
     fn close_tab(&self, group: usize, index: usize) {
-        let (panes, confirm) = {
+        let (tab_id, panes, has_ssh, confirm, is_only_tab) = {
             let t = self.terminal.borrow();
-            let panes = t
-                .tabs_ref(group)
-                .and_then(|tabs| tabs.get(index))
-                .map_or(0, |tab| tab.panes.len());
-            (panes, t.settings.confirm_close)
+            let Some(tab) = t.tabs_ref(group).and_then(|tabs| tabs.get(index)) else {
+                return;
+            };
+            let confirm = t.settings.confirm_close;
+            let is_only_tab = t.is_only_tab_in_window();
+            let has_ssh = confirm && !is_only_tab && tab.has_active_ssh();
+            (tab.id, tab.panes.len(), has_ssh, confirm, is_only_tab)
         };
-        if confirm && panes > 1 {
-            self.ask(
-                i18n::text("Close this tab?", "Закрыть эту вкладку?"),
-                &if i18n::is_russian() {
+        if is_only_tab {
+            self.window.close();
+            return;
+        }
+        if should_confirm_exit(confirm, panes, has_ssh) {
+            let detail = if panes > 1 && has_ssh {
+                if i18n::is_russian() {
+                    let word = i18n::russian_plural(panes, "панель", "панели", "панелей");
+                    format!(
+                        "В ней {panes} {word}, включая активный SSH-сеанс; их оболочки будут закрыты."
+                    )
+                } else {
+                    format!(
+                        "It has {panes} panes, including an active SSH session; their shells will be closed."
+                    )
+                }
+            } else if panes > 1 {
+                if i18n::is_russian() {
                     let word = i18n::russian_plural(panes, "панель", "панели", "панелей");
                     format!("В ней {panes} {word}; их оболочки будут закрыты.")
                 } else {
                     format!("It has {panes} panes, and their shells will be closed.")
-                },
+                }
+            } else {
+                i18n::text(
+                    "Its active SSH session will be closed.",
+                    "Активный SSH-сеанс в ней будет закрыт.",
+                )
+                .to_string()
+            };
+            self.ask(
+                i18n::text("Close this tab?", "Закрыть эту вкладку?"),
+                &detail,
                 i18n::text("Close", "Закрыть"),
-                Rc::new(move |ui: &Ui| ui.close_tab_now(group, index)),
+                Rc::new(move |ui: &Ui| ui.close_tab_by_id(tab_id)),
             );
             return;
         }
+        self.close_tab_now(group, index);
+    }
+
+    fn close_tab_by_id(&self, tab_id: u64) {
+        let target = self.terminal.borrow().find_tab_by_id(tab_id);
+        let Some((group, index)) = target else {
+            return;
+        };
         self.close_tab_now(group, index);
     }
 
@@ -4953,32 +5078,59 @@ impl Ui {
         self.refresh();
     }
 
-    /// Closes session `id` with all its tabs, after asking when it holds more than one tab.
+    /// Closes session `id` with all its tabs, after asking when it holds more than one tab or an
+    /// active SSH session.
     fn close_session(&self, id: usize) {
-        let (tabs, confirm, sessions) = {
+        let (tabs, has_ssh, confirm, sessions) = {
             let t = self.terminal.borrow();
-            let tabs: usize = t
-                .all_group_tabs()
-                .iter()
-                .filter(|(ws, _, _)| *ws == id)
-                .map(|(_, _, tabs)| tabs.len())
-                .sum();
-            (tabs, t.settings.confirm_close, t.workspaces.len())
+            let confirm = t.settings.confirm_close;
+            let sessions = t.workspaces.len();
+            let mut tabs = 0usize;
+            let mut has_ssh = false;
+            for (ws, _, group_tabs) in t.all_group_tabs() {
+                if ws == id {
+                    tabs += group_tabs.len();
+                    if confirm && sessions >= 2 && !has_ssh {
+                        has_ssh = group_tabs.iter().any(Tab::has_active_ssh);
+                    }
+                }
+            }
+            (tabs, has_ssh, confirm, sessions)
         };
         // The only session is the window: closing it asks by the window's own rules.
         if sessions < 2 {
             self.window.close();
             return;
         }
-        if confirm && tabs > 1 {
-            self.ask(
-                i18n::text("Close this session?", "Закрыть этот сеанс?"),
-                &if i18n::is_russian() {
+        if should_confirm_exit(confirm, tabs, has_ssh) {
+            let detail = if tabs > 1 && has_ssh {
+                if i18n::is_russian() {
+                    let word = i18n::russian_plural(tabs, "вкладка", "вкладки", "вкладок");
+                    format!(
+                        "В нём {tabs} {word}, включая активный SSH-сеанс; их оболочки будут закрыты."
+                    )
+                } else {
+                    format!(
+                        "It has {tabs} tabs, including an active SSH session; their shells will be closed."
+                    )
+                }
+            } else if tabs > 1 {
+                if i18n::is_russian() {
                     let word = i18n::russian_plural(tabs, "вкладка", "вкладки", "вкладок");
                     format!("В нём {tabs} {word}; их оболочки будут закрыты.")
                 } else {
                     format!("It has {tabs} tabs, and their shells will be closed.")
-                },
+                }
+            } else {
+                i18n::text(
+                    "Its active SSH session will be closed.",
+                    "Активный SSH-сеанс в нём будет закрыт.",
+                )
+                .to_string()
+            };
+            self.ask(
+                i18n::text("Close this session?", "Закрыть этот сеанс?"),
+                &detail,
                 i18n::text("Close", "Закрыть"),
                 Rc::new(move |ui: &Ui| ui.close_session_now(id)),
             );
@@ -5350,13 +5502,8 @@ impl Ui {
         true
     }
 
-    /// Drops tab `index` of the visible group and keeps the active index valid. Returns false
-    /// when no tab is left, and the window should close.
-    fn remove_tab(&self, index: usize) -> bool {
-        let group = self.terminal.borrow().focus;
-        self.remove_tab_of(group, index)
-    }
-
+    /// Drops tab `index` of group `group` and keeps the active index valid. Returns false when
+    /// no tab is left, and the window should close.
     fn remove_tab_of(&self, group: usize, index: usize) -> bool {
         let mut t = self.terminal.borrow_mut();
         let Some(tab) = t.take_tab(group, index) else {
@@ -6030,6 +6177,24 @@ impl Terminal {
         });
         parts.push(format!("{} {}", i18n::text("Pane", "Панель"), pane + 1));
         Some(parts.join(" · "))
+    }
+
+    /// Locates `tab_id` inside the active workspace, returning `(group_id, tab_index)`.
+    fn find_tab_by_id(&self, tab_id: u64) -> Option<(usize, usize)> {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            return Some((self.focus, index));
+        }
+        for group in self.groups.iter().filter(|g| g.id != self.focus) {
+            if let Some(index) = group.tabs.iter().position(|tab| tab.id == tab_id) {
+                return Some((group.id, index));
+            }
+        }
+        None
+    }
+
+    /// Whether this window holds only one tab in total (matches `take_tab` refusing removal).
+    fn is_only_tab_in_window(&self) -> bool {
+        self.workspaces.len() == 1 && self.arrangement.leaves().len() == 1 && self.tabs.len() == 1
     }
 
     /// Every group of every session, with its tabs, for the event loop.
@@ -8977,10 +9142,13 @@ mod tests {
     }
 
     #[test]
-    fn exit_confirmation_is_only_for_multiple_sessions() {
-        assert!(!should_confirm_exit(true, 1));
-        assert!(should_confirm_exit(true, 2));
-        assert!(!should_confirm_exit(false, 2));
+    fn exit_confirmation_triggers_for_multiple_sessions_or_active_ssh() {
+        assert!(!should_confirm_exit(true, 1, false));
+        assert!(should_confirm_exit(true, 1, true));
+        assert!(should_confirm_exit(true, 2, false));
+        assert!(should_confirm_exit(true, 2, true));
+        assert!(!should_confirm_exit(false, 2, false));
+        assert!(!should_confirm_exit(false, 1, true));
     }
 
     #[test]
