@@ -1663,10 +1663,10 @@ fn open_window(
             let weak = Rc::downgrade(&ui);
             ai.widget.connect_visible_notify(move |widget| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.chrome.set_ai_active(widget.is_visible());
+                    ui.chrome.set_ai_active(widget.get_visible());
                 }
             });
-            ui.chrome.set_ai_active(ai.widget.is_visible());
+            ui.chrome.set_ai_active(ai.widget.get_visible());
         }
         ui.show_ai(startup.settings.ai_assistant);
 
@@ -1750,7 +1750,7 @@ fn open_window(
             let weak = Rc::downgrade(&ui);
             hosts.widget.connect_visible_notify(move |widget| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.chrome.set_hosts_active(widget.is_visible());
+                    ui.chrome.set_hosts_active(widget.get_visible());
                 }
             });
         }
@@ -1758,7 +1758,7 @@ fn open_window(
         if startup.settings.ssh_manager && startup.settings.ssh_manager_panel_visible {
             hosts.widget.set_visible(true);
         }
-        ui.chrome.set_hosts_active(hosts.widget.is_visible());
+        ui.chrome.set_hosts_active(hosts.widget.get_visible());
         let weak = Rc::downgrade(&ui);
         let action = gio::SimpleAction::new("toggle-hosts", None);
         action.connect_activate(move |_, _| {
@@ -1774,7 +1774,7 @@ fn open_window(
             let weak = Rc::downgrade(&ui);
             quick.widget.connect_visible_notify(move |widget| {
                 if let Some(ui) = weak.upgrade() {
-                    ui.chrome.set_quick_active(widget.is_visible());
+                    ui.chrome.set_quick_active(widget.get_visible());
                 }
             });
         }
@@ -1787,7 +1787,7 @@ fn open_window(
         });
         window.add_action(&action);
         ui.show_quick_bar(startup.settings.quick_commands);
-        ui.chrome.set_quick_active(quick.widget.is_visible());
+        ui.chrome.set_quick_active(quick.widget.get_visible());
     }
     {
         // Toggles of the record button's menu. Their state is set from the focused tab and
@@ -4152,7 +4152,7 @@ impl Ui {
             return;
         }
         self.hosts.toggle();
-        if !self.hosts.widget.is_visible() {
+        if !self.hosts.widget.get_visible() {
             self.area.grab_focus();
         }
     }
@@ -4446,7 +4446,7 @@ impl Ui {
     /// Makes the SSH host list available or not; turning it off also closes the panel.
     fn show_hosts_manager(&self, on: bool) {
         self.chrome.set_hosts_button(on);
-        if !on && self.hosts.widget.is_visible() {
+        if !on && self.hosts.widget.get_visible() {
             self.hosts.hide();
             self.area.grab_focus();
         }
@@ -9512,5 +9512,89 @@ mod tests {
         scroll_replay_delta(&session, &pinned, rv, -down);
         assert_eq!(session.with_term(|t| t.grid().display_offset()), 0);
         assert_eq!(pinned.get(), None);
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_startup_visible_panels_highlight_header_buttons() {
+        use gtk4::prelude::*;
+
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let app = gtk4::Application::builder()
+            .application_id("org.korterm.test.startup_panel_highlight")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("register test application");
+
+        let mut settings = Settings::default();
+        settings.tray_icon = false;
+        settings.confirm_close = false;
+        settings.restore_tabs = false;
+        settings.quick_commands = true;
+        settings.quick_commands_bar_visible = true;
+        settings.ssh_manager = true;
+        settings.ssh_manager_panel_visible = true;
+        settings.ai_assistant = true;
+
+        let themes = Theme::builtin().to_vec();
+        let palette = settings.resolved_palette(&themes).expect("palette");
+        let font = settings.font.clone();
+        let behavior = Behavior::from_settings(&settings);
+        let startup = Startup {
+            active_profile: Rc::new(RefCell::new(profiles::ActiveProfile {
+                target: profiles::ProfileTarget::Named(profiles::DEFAULT_PROFILE.into()),
+                path: None,
+                explicit_cli: true,
+            })),
+            behavior,
+            font,
+            palette,
+            options: SessionOptions {
+                shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+                ..SessionOptions::default()
+            },
+            settings,
+            themes,
+        };
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let tray_manager = Rc::new(tray::Manager::new(
+            tx,
+            "org.korterm.test.startup_panel_highlight",
+            "test",
+        ));
+        let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+        assert!(open_window(
+            &app,
+            &startup,
+            &windows,
+            tray_manager,
+            false,
+            false
+        ));
+
+        let ui = windows.borrow()[0].clone();
+        assert!(ui.quick.widget.get_visible());
+        assert!(ui.chrome.quick_active());
+        assert!(ui.hosts.widget.get_visible());
+        assert!(ui.chrome.hosts_active());
+        assert!(!ui.ai.widget.get_visible());
+        assert!(!ui.chrome.ai_active());
+
+        ui.toggle_quick_bar();
+        assert!(!ui.chrome.quick_active());
+        ui.toggle_quick_bar();
+        assert!(ui.chrome.quick_active());
+
+        ui.toggle_hosts();
+        assert!(!ui.chrome.hosts_active());
+        ui.toggle_hosts();
+        assert!(ui.chrome.hosts_active());
+
+        ui.quitting.set(true);
+        ui.window.close();
+        while glib::MainContext::default().iteration(false) {}
     }
 }

@@ -1046,6 +1046,21 @@ impl Chrome {
         set_header_panel_open(&self.ai, open);
     }
 
+    #[cfg(test)]
+    pub(crate) fn hosts_active(&self) -> bool {
+        self.hosts.has_css_class("header-panel-open")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn quick_active(&self) -> bool {
+        self.quick.has_css_class("header-panel-open")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ai_active(&self) -> bool {
+        self.ai.has_css_class("header-panel-open")
+    }
+
     /// Marks the record button while the focused pane is being recorded.
     pub fn set_recording(&self, recording: bool) {
         if recording {

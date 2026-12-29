@@ -1663,7 +1663,7 @@ impl AiPanel {
     /// Shows or hides the panel. Showing binds the conversation to the focused pane, unless it
     /// is bound already; hiding hands the keyboard back to the terminal.
     pub fn toggle(&self) {
-        if self.widget.is_visible() {
+        if self.widget.get_visible() {
             self.hide();
             if let Some(ui) = self.inner.ui() {
                 ui.area.grab_focus();
