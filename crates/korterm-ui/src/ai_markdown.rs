@@ -7,6 +7,10 @@ use std::time::Duration;
 
 use gtk4::glib;
 use gtk4::prelude::*;
+pub use kor_ui::markdown::clear_selection_except;
+use kor_ui::markdown::{
+    inline_markup_with_code_color, needs_ltr_isolation, parse, wrap_ltr_lines, Block,
+};
 
 struct ThemedLabel {
     label: glib::WeakRef<gtk4::Label>,
@@ -34,40 +38,6 @@ fn track_theme(label: &gtk4::Label, source: &str, language: Option<&str>, isolat
             isolate_ltr,
         });
     });
-}
-
-fn is_bidi_override(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
-fn contains_rtl_char(text: &str) -> bool {
-    text.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{0590}'..='\u{08ff}'
-                | '\u{fb1d}'..='\u{fdff}'
-                | '\u{fe70}'..='\u{fefc}'
-                | '\u{10800}'..='\u{10fff}'
-                | '\u{1e800}'..='\u{1efff}'
-        )
-    })
-}
-
-fn needs_ltr_isolation(text: &str) -> bool {
-    contains_rtl_char(text) || text.chars().any(is_bidi_override)
-}
-
-fn wrap_ltr_lines(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            let clean: String = line.chars().filter(|ch| !is_bidi_override(*ch)).collect();
-            format!("\u{202d}{clean}\u{202c}")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn render_code_label(
@@ -264,31 +234,6 @@ pub fn refresh_theme() {
     for buffer in live_buffers {
         highlight_shell_buffer(&buffer, &buffer_theme);
     }
-}
-
-/// Clear old selections on outside clicks without consuming the click or breaking text dragging.
-pub fn clear_selection_except(widget: &gtk4::Widget, picked: Option<&gtk4::Widget>) {
-    if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
-        if label.is_selectable()
-            && !picked.is_some_and(|picked| picked == widget || picked.is_ancestor(widget))
-        {
-            label.select_region(0, 0);
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(widget) = child {
-        clear_selection_except(&widget, picked);
-        child = widget.next_sibling();
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Block {
-    Heading(u8, String),
-    Paragraph(String),
-    List(Vec<(usize, String)>),
-    Quote(String),
-    Code { language: String, text: String },
 }
 
 /// Builds a selectable GTK representation of the supported Markdown subset.
@@ -632,178 +577,15 @@ fn code_block(language: &str, text: &str) -> gtk4::Widget {
     frame.upcast()
 }
 
-fn parse(source: &str) -> Vec<Block> {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut blocks = Vec::new();
-    let mut at = 0;
-    while at < lines.len() {
-        let line = lines[at];
-        if line.trim().is_empty() {
-            at += 1;
-            continue;
-        }
-        if let Some(fence) = line.trim_start().strip_prefix("```") {
-            let language = fence.trim().to_string();
-            at += 1;
-            let start = at;
-            while at < lines.len() && !lines[at].trim_start().starts_with("```") {
-                at += 1;
-            }
-            blocks.push(Block::Code {
-                language,
-                text: lines[start..at].join("\n"),
-            });
-            if at < lines.len() {
-                at += 1;
-            }
-            continue;
-        }
-        let trimmed = line.trim_start();
-        let hashes = trimmed.chars().take_while(|ch| *ch == '#').count();
-        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
-            blocks.push(Block::Heading(
-                hashes as u8,
-                trimmed[hashes + 1..].to_string(),
-            ));
-            at += 1;
-            continue;
-        }
-        if is_list_item(trimmed) {
-            let mut items = Vec::new();
-            while at < lines.len() {
-                let raw = lines[at];
-                let leading = raw.len() - raw.trim_start().len();
-                let trimmed = raw.trim_start();
-                if !is_list_item(trimmed) || !leading.is_multiple_of(2) {
-                    break;
-                }
-                items.push((leading / 2, strip_list_marker(trimmed).to_string()));
-                at += 1;
-            }
-            blocks.push(Block::List(items));
-            continue;
-        }
-        if trimmed.starts_with('>') {
-            let mut quote = Vec::new();
-            while at < lines.len() && lines[at].trim_start().starts_with('>') {
-                quote.push(lines[at].trim_start()[1..].trim_start());
-                at += 1;
-            }
-            blocks.push(Block::Quote(quote.join("\n")));
-            continue;
-        }
-        let start = at;
-        at += 1;
-        while at < lines.len()
-            && !lines[at].trim().is_empty()
-            && !starts_block(lines[at].trim_start())
-        {
-            at += 1;
-        }
-        blocks.push(Block::Paragraph(lines[start..at].join("\n")));
-    }
-    blocks
-}
-
-fn starts_block(line: &str) -> bool {
-    line.starts_with("```") || line.starts_with('>') || is_list_item(line) || {
-        let hashes = line.chars().take_while(|ch| *ch == '#').count();
-        (1..=6).contains(&hashes) && line[hashes..].starts_with(' ')
-    }
-}
-
-fn is_list_item(line: &str) -> bool {
-    line.starts_with("- ")
-        || line.starts_with("* ")
-        || line.split_once(". ").is_some_and(|(number, _)| {
-            !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
-        })
-}
-
-fn strip_list_marker(line: &str) -> &str {
-    if line.starts_with("- ") || line.starts_with("* ") {
-        return &line[2..];
-    }
-    line.split_once(". ").map_or(line, |(_, item)| item)
-}
-
 fn inline_markup(source: &str) -> String {
     inline_markup_with_theme(source, &crate::chrome_theme::terminal_theme())
 }
 
 fn inline_markup_with_theme(source: &str, theme: &korterm_render::Theme) -> String {
-    let chars: Vec<char> = source.chars().collect();
-    let mut output = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if chars[at] == '*' && chars.get(at + 1) == Some(&'*') {
-            if let Some(end) = chars[at + 2..]
-                .windows(2)
-                .position(|pair| pair == ['*', '*'])
-            {
-                let text: String = chars[at + 2..at + 2 + end].iter().collect();
-                output.push_str("<b>");
-                output.push_str(&gtk4::glib::markup_escape_text(&text));
-                output.push_str("</b>");
-                at += end + 4;
-                continue;
-            }
-        }
-        if chars[at] == '*' {
-            if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '*') {
-                let text: String = chars[at + 1..at + 1 + end].iter().collect();
-                output.push_str("<i>");
-                output.push_str(&gtk4::glib::markup_escape_text(&text));
-                output.push_str("</i>");
-                at += end + 2;
-                continue;
-            }
-        }
-        if chars[at] == '`' {
-            if let Some(end) = chars[at + 1..].iter().position(|ch| *ch == '`') {
-                let text: String = chars[at + 1..at + 1 + end].iter().collect();
-                let fg = theme.foreground;
-                output.push_str(&format!(
-                    "<span font_family=\"monospace\" foreground=\"#{:02x}{:02x}{:02x}\">",
-                    fg.r, fg.g, fg.b,
-                ));
-                output.push_str(&gtk4::glib::markup_escape_text(&text));
-                output.push_str("</span>");
-                at += end + 2;
-                continue;
-            }
-        }
-        if chars[at] == '[' {
-            if let Some(close) = chars[at + 1..].iter().position(|ch| *ch == ']') {
-                let close = at + 1 + close;
-                if chars.get(close + 1) == Some(&'(') {
-                    if let Some(end) = chars[close + 2..].iter().position(|ch| *ch == ')') {
-                        let end = close + 2 + end;
-                        let label: String = chars[at + 1..close].iter().collect();
-                        let url: String = chars[close + 2..end].iter().collect();
-                        if safe_link(&url) {
-                            output.push_str("<a href=\"");
-                            output.push_str(&gtk4::glib::markup_escape_text(&url));
-                            output.push_str("\"><b><u>");
-                            output.push_str(&gtk4::glib::markup_escape_text(&label));
-                            output.push_str("</u></b></a>");
-                            at = end + 1;
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-        let mut text = String::new();
-        text.push(chars[at]);
-        output.push_str(&gtk4::glib::markup_escape_text(&text));
-        at += 1;
-    }
-    output
-}
-
-fn safe_link(url: &str) -> bool {
-    url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:")
+    inline_markup_with_code_color(
+        source,
+        [theme.foreground.r, theme.foreground.g, theme.foreground.b],
+    )
 }
 
 #[cfg(test)]

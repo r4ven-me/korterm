@@ -476,7 +476,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -832,7 +832,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1506,16 +1506,16 @@ dependencies = [
 
 [[package]]
 name = "kor-core"
-version = "0.1.3"
-source = "git+https://git.r4ven.me/apps/korkit.git?rev=3bb8b017e7fabcad41fb59ef4314eb9e46980d37#3bb8b017e7fabcad41fb59ef4314eb9e46980d37"
+version = "0.1.4"
+source = "git+https://git.r4ven.me/apps/korkit.git?rev=8b02de408caa6016e09d3ce7680580384aa85d59#8b02de408caa6016e09d3ce7680580384aa85d59"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "kor-desktop"
-version = "0.1.3"
-source = "git+https://git.r4ven.me/apps/korkit.git?rev=3bb8b017e7fabcad41fb59ef4314eb9e46980d37#3bb8b017e7fabcad41fb59ef4314eb9e46980d37"
+version = "0.1.4"
+source = "git+https://git.r4ven.me/apps/korkit.git?rev=8b02de408caa6016e09d3ce7680580384aa85d59#8b02de408caa6016e09d3ce7680580384aa85d59"
 dependencies = [
  "gdk4-x11",
  "gtk4",
@@ -1528,8 +1528,8 @@ dependencies = [
 
 [[package]]
 name = "kor-theme"
-version = "0.1.3"
-source = "git+https://git.r4ven.me/apps/korkit.git?rev=3bb8b017e7fabcad41fb59ef4314eb9e46980d37#3bb8b017e7fabcad41fb59ef4314eb9e46980d37"
+version = "0.1.4"
+source = "git+https://git.r4ven.me/apps/korkit.git?rev=8b02de408caa6016e09d3ce7680580384aa85d59#8b02de408caa6016e09d3ce7680580384aa85d59"
 dependencies = [
  "kor-core",
  "serde",
@@ -1538,8 +1538,8 @@ dependencies = [
 
 [[package]]
 name = "kor-ui"
-version = "0.1.3"
-source = "git+https://git.r4ven.me/apps/korkit.git?rev=3bb8b017e7fabcad41fb59ef4314eb9e46980d37#3bb8b017e7fabcad41fb59ef4314eb9e46980d37"
+version = "0.1.4"
+source = "git+https://git.r4ven.me/apps/korkit.git?rev=8b02de408caa6016e09d3ce7680580384aa85d59#8b02de408caa6016e09d3ce7680580384aa85d59"
 dependencies = [
  "gtk4",
  "kor-core",
@@ -2141,7 +2141,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2334,7 +2334,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2814,7 +2814,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3315,7 +3315,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

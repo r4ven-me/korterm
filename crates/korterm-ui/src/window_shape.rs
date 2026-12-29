@@ -1,137 +1,11 @@
-//! Rounded CSD for the main window, including the GLArea render node.
+//! Rounded CSD for the main window, backed by `kor_ui::window_shape`.
 //!
-//! Wrap only the window body with `content(&body)`, then call `install(&window, &header)`.
-//! The separate titlebar keeps its top corners; the body clips only its bottom corners.
-//! Popovers retain their own native surfaces and never enter this snapshot clip.
-//! X11 needs a compositing window manager to display transparent corners correctly.
+//! Keeps KorTerm's legacy `korterm-*` CSS classes in sync alongside KorKit's `kor-*` classes
+//! because `chrome.rs` still targets them until Stage 4.
 
 use gtk4::prelude::*;
-use gtk4::{glib, graphene, gsk};
 
-const RADIUS: f32 = 12.0;
-const STYLE: &str = r#"
-window.korterm-main-window:not(.korterm-native-frame) {
-    border-radius: 12px;
-}
-/* Theme outline shadows can leave a dark rim around the clipped bottom corners. */
-window.korterm-main-window:not(.korterm-native-frame).csd {
-    box-shadow: 0 3px 9px 1px rgba(0, 0, 0, 0.5);
-}
-window.korterm-main-window:not(.korterm-native-frame).csd.korterm-square {
-    box-shadow: none;
-}
-window.korterm-main-window:not(.korterm-native-frame) decoration {
-    border-radius: 12px;
-}
-window.korterm-main-window:not(.korterm-native-frame) headerbar.korterm-main-header {
-    border-radius: 12px 12px 0 0;
-}
-window.korterm-main-window.korterm-native-frame headerbar.korterm-main-header {
-    border-radius: 0;
-}
-window.korterm-main-window:not(.korterm-native-frame).korterm-square,
-window.korterm-main-window:not(.korterm-native-frame).korterm-square decoration,
-window.korterm-main-window:not(.korterm-native-frame).korterm-square headerbar.korterm-main-header {
-    border-radius: 0;
-}
-"#;
-
-/// Tiled windows (GTK sets the `tiled` class) touch their neighbours, so they stay square too.
-/// Native-frame windows rely on the window manager / default decoration frame and are never clipped.
-fn is_square(window: &gtk4::Window) -> bool {
-    window.has_css_class("korterm-native-frame")
-        || radius(
-            window.is_maximized(),
-            window.is_fullscreen(),
-            window.has_css_class("tiled"),
-        ) == 0.0
-}
-
-fn radius(maximized: bool, fullscreen: bool, tiled: bool) -> f32 {
-    if maximized || fullscreen || tiled {
-        0.0
-    } else {
-        RADIUS
-    }
-}
-
-mod imp {
-    use gtk4::subclass::prelude::*;
-
-    use super::*;
-
-    #[derive(Default)]
-    pub struct Content;
-
-    #[glib::object_subclass]
-    impl ObjectSubclass for Content {
-        const NAME: &'static str = "KorTermWindowContent";
-        type Type = super::Content;
-        type ParentType = gtk4::Widget;
-
-        fn class_init(class: &mut Self::Class) {
-            class.set_layout_manager_type::<gtk4::BinLayout>();
-            class.set_css_name("korterm-window-content");
-        }
-    }
-
-    impl ObjectImpl for Content {
-        fn dispose(&self) {
-            if let Some(child) = self.obj().first_child() {
-                child.unparent();
-            }
-        }
-    }
-
-    impl WidgetImpl for Content {
-        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
-            let widget = self.obj();
-            let Some(child) = widget.first_child() else {
-                return;
-            };
-            let radius = widget
-                .root()
-                .and_downcast::<gtk4::Window>()
-                .map_or(RADIUS, |window| {
-                    if super::is_square(&window) {
-                        0.0
-                    } else {
-                        RADIUS
-                    }
-                });
-            if radius == 0.0 {
-                // Nothing is rounded, so the extra clip pass is not needed.
-                widget.snapshot_child(&child, snapshot);
-                return;
-            }
-            let square = graphene::Size::new(0.0, 0.0);
-            let rounded = graphene::Size::new(radius, radius);
-            let clip = gsk::RoundedRect::new(
-                graphene::Rect::new(0.0, 0.0, widget.width() as f32, widget.height() as f32),
-                square,
-                square,
-                rounded,
-                rounded,
-            );
-            snapshot.push_rounded_clip(&clip);
-            widget.snapshot_child(&child, snapshot);
-            snapshot.pop();
-        }
-    }
-}
-
-glib::wrapper! {
-    pub struct Content(ObjectSubclass<imp::Content>)
-        @extends gtk4::Widget,
-        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
-}
-
-/// Preserve the body's measurement, allocation and expansion through GTK's bin layout.
-pub fn content(body: &impl IsA<gtk4::Widget>) -> Content {
-    let content: Content = glib::Object::builder().build();
-    body.set_parent(&content);
-    content
-}
+pub use kor_ui::window_shape::content;
 
 /// Apply only to the main window, never to dialogs or transient windows.
 #[cfg(test)]
@@ -146,21 +20,10 @@ pub fn install_with_frame(
     native_frame: bool,
 ) {
     let window = window.as_ref();
-    // The class also makes installation idempotent for this window.
     if window.has_css_class("korterm-main-window") {
         return;
     }
-    // The style is the same for every window, so it is added to the display once.
-    thread_local!(static STYLE_ADDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if !STYLE_ADDED.with(|added| added.replace(true)) {
-        let provider = gtk4::CssProvider::new();
-        provider.load_from_data(STYLE);
-        gtk4::style_context_add_provider_for_display(
-            &WidgetExt::display(window),
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-    }
+    kor_ui::window_shape::install_with_frame(window, header, native_frame);
     window.add_css_class("korterm-main-window");
     if native_frame {
         window.add_css_class("korterm-native-frame");
@@ -169,15 +32,14 @@ pub fn install_with_frame(
     }
     header.add_css_class("korterm-main-header");
     crate::chrome_theme::mark_window(window);
-    update(window);
-    window.connect_maximized_notify(update);
-    window.connect_fullscreened_notify(update);
-    window.connect_css_classes_notify(update);
+    sync_legacy_square(window);
+    window.connect_maximized_notify(sync_legacy_square);
+    window.connect_fullscreened_notify(sync_legacy_square);
+    window.connect_css_classes_notify(sync_legacy_square);
 }
 
-fn update(window: &gtk4::Window) {
-    // Change the class only when it differs, so the notify above cannot loop.
-    let square = is_square(window);
+fn sync_legacy_square(window: &gtk4::Window) {
+    let square = kor_ui::window_shape::is_square(window);
     if square != window.has_css_class("korterm-square") {
         if square {
             window.add_css_class("korterm-square");
@@ -185,37 +47,38 @@ fn update(window: &gtk4::Window) {
             window.remove_css_class("korterm-square");
         }
     }
-    if let Some(child) = window.child() {
-        child.queue_draw();
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gtk4::glib;
     use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
     #[test]
     fn normal_and_tiled_state_radius() {
-        assert_eq!(radius(false, false, false), 12.0);
-        assert_eq!(radius(true, false, false), 0.0);
-        assert_eq!(radius(false, true, false), 0.0);
-        assert_eq!(radius(true, true, false), 0.0);
-        assert_eq!(radius(false, false, true), 0.0);
+        assert_eq!(kor_ui::window_shape::radius(false, false, false), 12.0);
+        assert_eq!(kor_ui::window_shape::radius(true, false, false), 0.0);
+        assert_eq!(kor_ui::window_shape::radius(false, true, false), 0.0);
+        assert_eq!(kor_ui::window_shape::radius(true, true, false), 0.0);
+        assert_eq!(kor_ui::window_shape::radius(false, false, true), 0.0);
     }
 
     #[test]
     fn csd_rules_are_scoped_away_from_native_frame() {
         for selector in [
-            "window.korterm-main-window:not(.korterm-native-frame) {",
-            "window.korterm-main-window:not(.korterm-native-frame).csd {",
-            "window.korterm-main-window:not(.korterm-native-frame).csd.korterm-square {",
-            "window.korterm-main-window:not(.korterm-native-frame) decoration {",
-            "window.korterm-main-window:not(.korterm-native-frame) headerbar.korterm-main-header {",
-            "window.korterm-main-window.korterm-native-frame headerbar.korterm-main-header {",
+            "window.kor-main-window:not(.kor-native-frame) {",
+            "window.kor-main-window:not(.kor-native-frame).csd {",
+            "window.kor-main-window:not(.kor-native-frame).csd.kor-square {",
+            "window.kor-main-window:not(.kor-native-frame) decoration {",
+            "window.kor-main-window:not(.kor-native-frame) headerbar.kor-main-header {",
+            "window.kor-main-window.kor-native-frame headerbar.kor-main-header {",
         ] {
-            assert!(STYLE.contains(selector), "missing selector: {selector}");
+            assert!(
+                kor_ui::window_shape::STYLE.contains(selector),
+                "missing selector: {selector}"
+            );
         }
     }
 
