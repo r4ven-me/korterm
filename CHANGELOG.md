@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.25
+
 - Return keyboard focus to the terminal after choosing Paste from its context menu, so Enter does not go to the search field.
 
 - Tighten AI `run_command` card spacing inside assistant bubbles, check for already-completed tool results when stopping, remove the duplicate secrets-masked note below cards, mark and bound oversized `run_command` cards on display and persistence, isolate bidi overrides in ASCII command cards, and keep web tools blocked when continuing archived chats that captured terminal output.
