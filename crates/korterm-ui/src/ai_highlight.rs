@@ -1,6 +1,6 @@
 //! Syntax highlighting adapter backed by `kor_ui::highlight` and KorTerm's active palette.
 
-use alacritty_terminal::vte::ansi::Rgb;
+use kor_theme::Rgb;
 use korterm_render::Theme;
 
 pub use kor_ui::highlight::Kind;
@@ -17,7 +17,7 @@ pub const MAX_SHELL_BUFFER_BYTES: usize = 128 * 1024;
 /// unknown or the text is too long; the caller then shows plain text.
 pub fn markup(language: &str, text: &str, theme: &Theme) -> Option<String> {
     kor_ui::highlight::markup_with_palette(language, text, MAX_HIGHLIGHT_BYTES, |kind| {
-        color(kind, theme).map(|rgb| [rgb.r, rgb.g, rgb.b])
+        token_color(kind, theme).map(|rgb| [rgb.r, rgb.g, rgb.b])
     })
 }
 
@@ -29,32 +29,7 @@ pub fn shell_tokens(text: &str) -> Vec<(Kind, &str)> {
 
 /// Colour of a token kind under `theme`, if distinct from plain foreground text.
 pub fn token_color(kind: Kind, theme: &Theme) -> Option<Rgb> {
-    color(kind, theme)
-}
-
-/// Colour of a token. Comments sit between the background and the foreground, because the
-/// "bright black" of many themes is too faint to read.
-fn color(kind: Kind, theme: &Theme) -> Option<Rgb> {
-    let ansi = |index: usize| Some(theme.ansi[index]);
-    match kind {
-        Kind::Plain => None,
-        Kind::Comment => Some(mix(theme.background, theme.foreground, 0.55)),
-        Kind::String | Kind::Added => ansi(2),
-        Kind::Number | Kind::Type => ansi(3),
-        Kind::Function | Kind::Key => ansi(4),
-        Kind::Keyword => ansi(5),
-        Kind::Variable | Kind::Flag | Kind::Hunk => ansi(6),
-        Kind::Removed => ansi(1),
-    }
-}
-
-fn mix(from: Rgb, to: Rgb, amount: f32) -> Rgb {
-    let part = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * amount).round() as u8;
-    Rgb {
-        r: part(from.r, to.r),
-        g: part(from.g, to.g),
-        b: part(from.b, to.b),
-    }
+    kor_ui::highlight::token_color(kind, theme)
 }
 
 #[cfg(test)]
@@ -85,7 +60,7 @@ mod tests {
     #[test]
     fn comment_colour_differs_from_background_and_foreground() {
         let theme = Theme::kornord_dark();
-        let comment = color(Kind::Comment, &theme).unwrap();
+        let comment = token_color(Kind::Comment, &theme).unwrap();
         assert_ne!(comment, theme.background);
         assert_ne!(comment, theme.foreground);
     }

@@ -733,9 +733,14 @@ impl Settings {
             palette.minimum_contrast = ratio;
         }
         // A theme's own divider colour wins; otherwise the config setting applies.
-        palette.divider = match theme.accents.divider {
+        let divider = match theme.accents.divider {
             Some(colour) => colour,
             None => parse_hex("split-divider-color", &self.split_divider_color)?,
+        };
+        palette.divider = alacritty_terminal::vte::ansi::Rgb {
+            r: divider.r,
+            g: divider.g,
+            b: divider.b,
         };
         Ok(palette)
     }
@@ -1263,6 +1268,14 @@ mod tests {
         Theme::builtin()
     }
 
+    fn to_ansi(c: kor_theme::Rgb) -> Rgb {
+        Rgb {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+
     #[test]
     fn extended_palette_defaults_resolves_and_round_trips() {
         use alacritty_terminal::{term::color::Colors, vte::ansi::Color};
@@ -1274,13 +1287,13 @@ mod tests {
         let mut settings = Settings::default();
         assert_eq!(color(&settings), Rgb { r: 0, g: 0, b: 255 });
         settings.adapt_extended_colors = true;
-        assert_eq!(color(&settings), Theme::kornord_dark().ansi[12]);
+        assert_eq!(color(&settings), to_ansi(Theme::kornord_dark().ansi[12]));
         settings.theme = Theme::dracula().name;
-        assert_eq!(color(&settings), Theme::dracula().ansi[12]);
+        assert_eq!(color(&settings), to_ansi(Theme::dracula().ansi[12]));
         let saved = serde_yaml_ng::to_string(&settings).unwrap();
         let loaded = Settings::parse(&saved).unwrap();
         assert_eq!(loaded, settings);
-        assert_eq!(color(&loaded), Theme::dracula().ansi[12]);
+        assert_eq!(color(&loaded), to_ansi(Theme::dracula().ansi[12]));
     }
 
     #[test]
@@ -1349,7 +1362,7 @@ mod tests {
                 .resolved_palette(&themes())
                 .unwrap()
                 .background,
-            Theme::kornord_dark().background
+            to_ansi(Theme::kornord_dark().background)
         );
     }
 
@@ -1422,10 +1435,16 @@ mod tests {
         let settings = Settings::parse(text).unwrap();
         let themes = themes();
         let palette = settings.resolved_palette(&themes).unwrap();
-        assert_eq!(palette.background, Theme::kornord_dark().background);
+        assert_eq!(
+            palette.background,
+            to_ansi(Theme::kornord_dark().background)
+        );
         let plain = Settings::parse("theme: Nord\n").unwrap();
         let palette = plain.resolved_palette(&themes).unwrap();
-        assert_eq!(palette.background, Theme::kornord_dark().background);
+        assert_eq!(
+            palette.background,
+            to_ansi(Theme::kornord_dark().background)
+        );
     }
 
     #[test]
@@ -1443,7 +1462,7 @@ mod tests {
                 b: 0x30
             }
         );
-        assert_eq!(palette.foreground, Theme::dracula().foreground);
+        assert_eq!(palette.foreground, to_ansi(Theme::dracula().foreground));
     }
 
     #[test]
@@ -1473,7 +1492,7 @@ profiles:
         assert_eq!(main.font.family, FontSettings::default().family);
         assert_eq!(
             main.resolved_palette(&themes()).unwrap().background,
-            Theme::dracula().background
+            to_ansi(Theme::dracula().background)
         );
         assert_eq!(main.working_directory, Some(PathBuf::from("/srv/work")));
 
@@ -1483,7 +1502,7 @@ profiles:
         assert_eq!(extra[0].1.scrollback_lines, Some(2500));
         assert_eq!(
             extra[0].1.resolved_palette(&themes()).unwrap().background,
-            Theme::kornord_dark().background
+            to_ansi(Theme::kornord_dark().background)
         );
 
         let serialized = serde_yaml_ng::to_string(&main).unwrap();
@@ -1578,12 +1597,9 @@ profiles:
         let mut names: Vec<&str> = written.iter().map(|t| t.name.as_str()).collect();
         names.sort();
         assert_eq!(names, ["Dracula (migrated)", "Nord (migrated)"]);
-        assert!(written.iter().all(|t| t.background
-            == Rgb {
-                r: 0x10,
-                g: 0x20,
-                b: 0x30
-            }));
+        assert!(written
+            .iter()
+            .all(|t| t.background == kor_theme::Rgb::new(0x10, 0x20, 0x30)));
     }
 
     #[test]

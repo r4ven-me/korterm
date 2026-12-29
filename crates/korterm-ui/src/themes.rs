@@ -1,113 +1,52 @@
-//! Theme lookup: built-in themes plus `*.yaml` files in `$XDG_CONFIG_HOME/korterm/themes`.
+//! Theme lookup backed by `kor_theme::yaml`: built-in themes plus `*.yaml` files in
+//! `$XDG_CONFIG_HOME/korterm/themes`.
 //!
 //! A user theme with the same name as a built-in one replaces it. Invalid
 //! files are reported and skipped, so one bad file does not hide the others.
 
 use std::path::Path;
 
-use alacritty_terminal::vte::ansi::Rgb;
-use korterm_render::theme::Accents;
+use kor_theme::Rgb;
 use korterm_render::Theme;
-use serde::{Deserialize, Serialize};
 
 use crate::settings::SettingsError;
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-struct ThemeFile {
-    name: String,
-    foreground: String,
-    background: String,
-    cursor: String,
-    ansi: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    selection_background: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    selection_foreground: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    search_match: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    search_current: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scrollbar_track: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scrollbar_thumb: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    scrollbar_hot: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    divider: Option<String>,
-    #[serde(
-        default,
-        rename = "minimum-contrast",
-        skip_serializing_if = "Option::is_none"
-    )]
-    minimum_contrast: Option<f32>,
-}
+/// Largest theme file accepted; real themes are a few hundred bytes.
+const MAX_THEME_BYTES: u64 = kor_theme::yaml::MAX_THEME_BYTES;
 
-fn optional_colour(key: &str, value: &Option<String>) -> Result<Option<Rgb>, SettingsError> {
-    value
-        .as_deref()
-        .map(|text| parse_hex(key, text))
-        .transpose()
+fn map_theme_error(err: kor_theme::ThemeError) -> SettingsError {
+    match err {
+        kor_theme::ThemeError::Io(io_err) => SettingsError::Read(io_err),
+        kor_theme::ThemeError::Read(kor_core::files::ReadBoundedError::Io(io_err)) => {
+            SettingsError::Read(io_err)
+        }
+        kor_theme::ThemeError::Read(kor_core::files::ReadBoundedError::NotRegularFile) => {
+            SettingsError::Invalid(
+                crate::i18n::text("not a regular file", "не является обычным файлом").into(),
+            )
+        }
+        kor_theme::ThemeError::Read(kor_core::files::ReadBoundedError::TooLarge { max_bytes }) => {
+            SettingsError::Invalid(if crate::i18n::is_russian() {
+                format!("размер файла превышает {max_bytes} байт")
+            } else {
+                format!("file is larger than {max_bytes} bytes")
+            })
+        }
+        kor_theme::ThemeError::Parse(err) => SettingsError::Parse(err),
+        kor_theme::ThemeError::Invalid(msg) => SettingsError::Invalid(msg),
+    }
 }
 
 /// The theme as a file, with every color written out, so that it reads back the same.
 pub fn to_yaml(theme: &Theme) -> Result<String, SettingsError> {
-    let hex = |colour: Rgb| format!("#{:02x}{:02x}{:02x}", colour.r, colour.g, colour.b);
-    let accent = |colour: Option<Rgb>| colour.map(hex);
-    let accents = theme.accents;
-    let file = ThemeFile {
-        name: theme.name.clone(),
-        foreground: hex(theme.foreground),
-        background: hex(theme.background),
-        cursor: hex(theme.cursor),
-        ansi: theme.ansi.iter().map(|colour| hex(*colour)).collect(),
-        selection_background: accent(accents.selection_background),
-        selection_foreground: accent(accents.selection_foreground),
-        search_match: accent(accents.search_match),
-        search_current: accent(accents.search_current),
-        scrollbar_track: accent(accents.scrollbar_track),
-        scrollbar_thumb: accent(accents.scrollbar_thumb),
-        scrollbar_hot: accent(accents.scrollbar_hot),
-        divider: accent(accents.divider),
-        minimum_contrast: accents.minimum_contrast,
-    };
-    serde_yaml_ng::to_string(&file).map_err(SettingsError::Parse)
+    kor_theme::yaml::to_yaml(theme).map_err(map_theme_error)
 }
 
 /// Built-in themes overridden or extended by user files in `dir`.
 /// Returns the themes and one message per file that could not be used.
 pub fn load(dir: &Path) -> (Vec<Theme>, Vec<String>) {
-    let mut themes = Theme::builtin();
-    let mut warnings = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (themes, warnings);
-    };
-    let mut paths: Vec<_> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
-    paths.sort();
-    for path in paths {
-        let is_yaml = matches!(
-            path.extension().and_then(|e| e.to_str()),
-            Some("yaml" | "yml")
-        );
-        if !is_yaml {
-            continue;
-        }
-        match read_theme_file(&path).and_then(|text| parse(&text)) {
-            Ok(theme) => match themes.iter_mut().find(|t| t.name == theme.name) {
-                Some(existing) => *existing = theme,
-                None => themes.push(theme),
-            },
-            // Debug formatting escapes control characters, so a hostile file name
-            // cannot inject terminal sequences into stderr.
-            Err(err) => warnings.push(format!("{path:?}: {err}")),
-        }
-    }
-    (themes, warnings)
+    kor_theme::yaml::load_dir(dir)
 }
-
-/// Largest theme file accepted; real themes are a few hundred bytes.
-const MAX_THEME_BYTES: u64 = 64 * 1024;
 
 /// Reads a regular theme file of at most `MAX_THEME_BYTES` without blocking on FIFOs or devices.
 pub(crate) fn read_theme_file(path: &Path) -> Result<String, SettingsError> {
@@ -116,94 +55,30 @@ pub(crate) fn read_theme_file(path: &Path) -> Result<String, SettingsError> {
 
 /// Parses one theme file.
 pub fn parse(text: &str) -> Result<Theme, SettingsError> {
-    let file: ThemeFile = serde_yaml_ng::from_str(text).map_err(SettingsError::Parse)?;
-    if file.name.trim().is_empty() {
-        return Err(SettingsError::Invalid(
-            crate::i18n::text(
-                "theme name must not be empty",
-                "название темы не должно быть пустым",
-            )
-            .into(),
-        ));
-    }
-    if file.ansi.len() != 16 {
-        return Err(SettingsError::Invalid(if crate::i18n::is_russian() {
-            format!(
-                "ansi должен содержать 16 цветов, получено {}",
-                file.ansi.len()
-            )
-        } else {
-            format!("ansi must list 16 colors, got {}", file.ansi.len())
-        }));
-    }
-    let mut ansi = [Rgb { r: 0, g: 0, b: 0 }; 16];
-    for (slot, value) in ansi.iter_mut().zip(&file.ansi) {
-        *slot = parse_hex("ansi", value)?;
-    }
-    let accents = Accents {
-        selection_background: optional_colour("selection-background", &file.selection_background)?,
-        selection_foreground: optional_colour("selection-foreground", &file.selection_foreground)?,
-        search_match: optional_colour("search-match", &file.search_match)?,
-        search_current: optional_colour("search-current", &file.search_current)?,
-        scrollbar_track: optional_colour("scrollbar-track", &file.scrollbar_track)?,
-        scrollbar_thumb: optional_colour("scrollbar-thumb", &file.scrollbar_thumb)?,
-        scrollbar_hot: optional_colour("scrollbar-hot", &file.scrollbar_hot)?,
-        divider: optional_colour("divider", &file.divider)?,
-        minimum_contrast: file.minimum_contrast,
-    };
-    Ok(Theme {
-        name: file.name,
-        foreground: parse_hex("foreground", &file.foreground)?,
-        background: parse_hex("background", &file.background)?,
-        cursor: parse_hex("cursor", &file.cursor)?,
-        ansi,
-        accents,
-    })
+    kor_theme::yaml::parse(text).map_err(map_theme_error)
 }
 
 /// Writes `theme` as `<name>.yaml` in `dir`, creating the directory. Characters that do not fit a
 /// file name become underscores.
 pub fn write_user_theme(dir: &Path, theme: &Theme) -> Result<std::path::PathBuf, SettingsError> {
-    let text = to_yaml(theme)?;
-    let stem: String = theme
-        .name
-        .chars()
-        .map(|c| {
-            if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let path = dir.join(format!("{stem}.yaml"));
-    korterm_core::files::write_private(&path, &text).map_err(SettingsError::Read)?;
-    Ok(path)
+    kor_theme::yaml::write_user_theme(dir, theme).map_err(map_theme_error)
 }
 
 /// Parses `#rrggbb` (the `#` is optional).
 pub fn parse_hex(key: &str, value: &str) -> Result<Rgb, SettingsError> {
-    let digits = value.strip_prefix('#').unwrap_or(value);
-    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(SettingsError::Invalid(if crate::i18n::is_russian() {
+    kor_theme::parse_hex(value).map_err(|_| {
+        SettingsError::Invalid(if crate::i18n::is_russian() {
             format!("{key} должен быть цветом #rrggbb, получено {value:?}")
         } else {
             format!("{key} must be a #rrggbb color, got {value:?}")
-        }));
-    }
-    let channel = |range: std::ops::Range<usize>| {
-        u8::from_str_radix(&digits[range], 16).expect("validated hex digits")
-    };
-    Ok(Rgb {
-        r: channel(0..2),
-        g: channel(2..4),
-        b: channel(4..6),
+        })
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use korterm_render::theme::Accents;
 
     const VALID: &str = r##"
 name: Test
@@ -222,22 +97,8 @@ ansi: ["#000000","#010101","#020202","#030303","#040404","#050505","#060606","#0
             VALID
         ))
         .unwrap();
-        assert_eq!(
-            with.accents.divider,
-            Some(Rgb {
-                r: 0x11,
-                g: 0x22,
-                b: 0x33
-            })
-        );
-        assert_eq!(
-            with.accents.scrollbar_hot,
-            Some(Rgb {
-                r: 0x44,
-                g: 0x55,
-                b: 0x66
-            })
-        );
+        assert_eq!(with.accents.divider, Some(Rgb::new(0x11, 0x22, 0x33)));
+        assert_eq!(with.accents.scrollbar_hot, Some(Rgb::new(0x44, 0x55, 0x66)));
         assert_eq!(with.accents.search_match, None);
     }
 
@@ -248,8 +109,8 @@ ansi: ["#000000","#010101","#020202","#030303","#040404","#050505","#060606","#0
             assert_eq!(parse(&text).unwrap(), theme, "round trip of {}", theme.name);
         }
         let mut theme = korterm_render::Theme::kornord_dark();
-        theme.accents.divider = Some(Rgb { r: 1, g: 2, b: 3 });
-        theme.accents.selection_background = Some(Rgb { r: 9, g: 8, b: 7 });
+        theme.accents.divider = Some(Rgb::new(1, 2, 3));
+        theme.accents.selection_background = Some(Rgb::new(9, 8, 7));
         let text = to_yaml(&theme).unwrap();
         assert_eq!(parse(&text).unwrap(), theme);
     }
@@ -258,14 +119,7 @@ ansi: ["#000000","#010101","#020202","#030303","#040404","#050505","#060606","#0
     fn valid_theme_parses() {
         let theme = parse(VALID).unwrap();
         assert_eq!(theme.name, "Test");
-        assert_eq!(
-            theme.ansi[15],
-            Rgb {
-                r: 0x0f,
-                g: 0x0f,
-                b: 0x0f
-            }
-        );
+        assert_eq!(theme.ansi[15], Rgb::new(0x0f, 0x0f, 0x0f));
     }
 
     #[test]
@@ -293,7 +147,7 @@ ansi: ["#000000","#010101","#020202","#030303","#040404","#050505","#060606","#0
         let (themes, warnings) = load(&dir);
         assert!(warnings.is_empty());
         let nord = themes.iter().find(|t| t.name == "Nord").unwrap();
-        assert_eq!(nord.background, Rgb { r: 0, g: 0, b: 0 });
+        assert_eq!(nord.background, Rgb::BLACK);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -7,10 +7,12 @@
 
 use std::cell::RefCell;
 
-use alacritty_terminal::vte::ansi::Rgb;
 use gtk4::prelude::*;
 use gtk4::{gdk, glib};
+use kor_theme::{blend_rgb, ensure_contrast as contrast_color, scale_rgb, Rgb};
 use korterm_render::Theme;
+
+pub use kor_theme::GtkPaletteOverrides as GtkColors;
 
 use crate::settings::InterfaceColors;
 
@@ -104,93 +106,24 @@ thread_local! {
     });
 }
 
-/// The colours of the GTK theme that the interface needs. A colour the theme does not define is
-/// `None`, and the terminal theme supplies it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct GtkColors {
-    pub background: Option<Rgb>,
-    pub foreground: Option<Rgb>,
-    pub error: Option<Rgb>,
-    pub success: Option<Rgb>,
-    pub warning: Option<Rgb>,
-    pub selected: Option<Rgb>,
-}
-
 /// A theme for the interface made of `terminal` with the GTK theme's colours put over it: its
 /// background and foreground are the ends of the ramp the surfaces sit on, and its accents
 /// (red, green, yellow, blue and cyan) are the theme's error, success, warning and selection
 /// colours.
 pub fn gtk_theme(terminal: &Theme, colors: &GtkColors) -> Theme {
-    let mut theme = terminal.clone();
-    if let Some(colour) = colors.background {
-        theme.background = colour;
-    }
-    if let Some(colour) = colors.foreground {
-        theme.foreground = colour;
-    }
-    for (slots, colour) in [
-        (&[1, 9][..], colors.error),
-        (&[2][..], colors.success),
-        (&[3][..], colors.warning),
-        (&[4, 6][..], colors.selected),
-    ] {
-        if let Some(colour) = colour {
-            for &slot in slots {
-                theme.ansi[slot] = colour;
-            }
-        }
-    }
-    theme
+    terminal.with_gtk_overrides(colors)
 }
 
-/// Reads the colours from the GTK theme that is in force now. `None` without a display.
-#[allow(deprecated)]
-fn read_gtk_colors() -> Option<GtkColors> {
-    gdk::Display::default()?;
-    let probe = gtk4::Label::new(None);
-    let context = probe.style_context();
-    let look = |name: &str| context.lookup_color(name);
-    let background = look("theme_bg_color")
-        .or_else(|| look("bg_color"))
-        .map(|c| rgba_to_rgb(c, None));
-    let over = |name: &str| look(name).map(|c| rgba_to_rgb(c, background));
-    Some(GtkColors {
-        background,
-        foreground: over("theme_fg_color")
-            .or_else(|| over("fg_color"))
-            .or_else(|| over("theme_text_color")),
-        error: over("error_color"),
-        success: over("success_color"),
-        warning: over("warning_color"),
-        selected: over("theme_selected_bg_color"),
-    })
-}
-
-/// The opaque colour of `colour`. A translucent colour is blended over `backdrop`, so that
-/// `rgba(0, 0, 0, 0.87)` on a light theme reads as the dark grey it looks like on screen.
-/// Without a backdrop the colour is taken as it is.
-fn rgba_to_rgb(colour: gdk::RGBA, backdrop: Option<Rgb>) -> Rgb {
-    let channel = |v: f32, under: Option<u8>| -> u8 {
-        let under = f32::from(under.unwrap_or(0));
-        let a = if backdrop.is_some() {
-            colour.alpha()
-        } else {
-            1.0
-        };
-        ((v * 255.0) * a + under * (1.0 - a))
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Rgb {
-        r: channel(colour.red(), backdrop.map(|b| b.r)),
-        g: channel(colour.green(), backdrop.map(|b| b.g)),
-        b: channel(colour.blue(), backdrop.map(|b| b.b)),
+fn to_kor_interface_colors(mode: InterfaceColors) -> kor_ui::theme::InterfaceColors {
+    match mode {
+        InterfaceColors::Gtk => kor_ui::theme::InterfaceColors::Gtk,
+        InterfaceColors::Terminal => kor_ui::theme::InterfaceColors::Theme,
     }
 }
 
 fn effective_theme(terminal: &Theme, mode: InterfaceColors) -> Theme {
     match mode {
-        InterfaceColors::Gtk => read_gtk_colors()
+        InterfaceColors::Gtk => kor_ui::theme::read_gtk_colors()
             .map_or_else(|| terminal.clone(), |colors| gtk_theme(terminal, &colors)),
         _ => terminal.clone(),
     }
@@ -448,64 +381,14 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
     })
 }
 
-fn blend_rgb(fg: Rgb, bg: Rgb, alpha: f32) -> Rgb {
-    let a = alpha.clamp(0.0, 1.0);
-    let mix = |f: u8, b: u8| -> u8 {
-        (f32::from(f) * a + f32::from(b) * (1.0 - a))
-            .round()
-            .clamp(0.0, 255.0) as u8
-    };
-    Rgb {
-        r: mix(fg.r, bg.r),
-        g: mix(fg.g, bg.g),
-        b: mix(fg.b, bg.b),
-    }
-}
-
-fn scale_rgb(colour: Rgb, factor: f32) -> Rgb {
-    Rgb {
-        r: (f32::from(colour.r) * factor).round().clamp(0.0, 255.0) as u8,
-        g: (f32::from(colour.g) * factor).round().clamp(0.0, 255.0) as u8,
-        b: (f32::from(colour.b) * factor).round().clamp(0.0, 255.0) as u8,
-    }
-}
-
 fn parse_rgb(hex: &str) -> Rgb {
-    let value = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or_default();
-    Rgb {
-        r: (value >> 16) as u8,
-        g: (value >> 8) as u8,
-        b: value as u8,
-    }
-}
-
-fn contrast_color(base: Rgb, surfaces: &[Rgb], ratio: f32) -> Rgb {
-    let weakest = |candidate| {
-        surfaces
-            .iter()
-            .map(|&surface| korterm_render::contrast_ratio(candidate, surface))
-            .fold(f32::INFINITY, f32::min)
-    };
-    if weakest(base) >= ratio {
-        return base;
-    }
-    let adjusted = surfaces
-        .iter()
-        .map(|&surface| korterm_render::with_contrast(base, surface, ratio))
-        .max_by(|&a, &b| weakest(a).total_cmp(&weakest(b)))
-        .unwrap_or(base);
-    if weakest(adjusted) >= ratio {
-        return adjusted;
-    }
-    [adjusted, parse_rgb("#000000"), parse_rgb("#ffffff")]
-        .into_iter()
-        .max_by(|&a, &b| weakest(a).total_cmp(&weakest(b)))
-        .unwrap_or(base)
+    kor_theme::parse_hex(hex).unwrap_or(Rgb::BLACK)
 }
 
 /// Sets whether newly created windows and dialogs use the desktop's native window frame.
 pub fn set_native_frame(enabled: bool) {
     STATE.with(|state| state.borrow_mut().native_frame = enabled);
+    kor_ui::theme::set_native_frame(enabled);
 }
 
 /// Returns whether newly created windows and dialogs should use the desktop's native window frame.
@@ -579,6 +462,7 @@ fn module_theme<'a>(
 /// installed. `terminal` is the theme of the default profile.
 pub fn set_theme(terminal: &Theme, mode: InterfaceColors) {
     watch_gtk_theme();
+    kor_ui::theme::set_theme(terminal, to_kor_interface_colors(mode));
     let effective = effective_theme(terminal, mode);
     let changed = STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -615,9 +499,13 @@ pub fn mark_window(window: &impl IsA<gtk4::Widget>) {
     } else {
         window.remove_css_class(OWN_COLORS_CLASS);
     }
+    kor_ui::theme::mark_window(window);
 }
 
 fn mark_all_windows() {
+    if !gtk4::is_initialized() || gdk::Display::default().is_none() {
+        return;
+    }
     for window in gtk4::Window::list_toplevels() {
         mark_window(&window);
     }
@@ -655,12 +543,16 @@ fn apply(state: &mut State, effective: Theme) -> bool {
 
 /// Follows the GTK theme: a new theme, or a switch between its light and dark variant.
 fn watch_gtk_theme() {
-    if STATE.with(|state| std::mem::replace(&mut state.borrow_mut().watching, true)) {
+    if !gtk4::is_initialized() || gdk::Display::default().is_none() {
+        return;
+    }
+    if STATE.with(|state| state.borrow().watching) {
         return;
     }
     let Some(settings) = gtk4::Settings::default() else {
         return;
     };
+    STATE.with(|state| state.borrow_mut().watching = true);
     // GTK loads the new theme in its own handler; the colours are read once that is done.
     let later = || {
         glib::idle_add_local_once(refresh);
@@ -945,7 +837,7 @@ mod tests {
             &nord,
             &GtkColors {
                 background: Some(parse_rgb("#f8f8f9")),
-                foreground: Some(rgba_to_rgb(
+                foreground: Some(kor_ui::theme::rgba_to_rgb(
                     gdk::RGBA::new(0.0, 0.0, 0.0, 0.87),
                     Some(parse_rgb("#f8f8f9")),
                 )),
@@ -1128,5 +1020,31 @@ mod tests {
     fn missing_gtk_colours_leave_the_terminal_theme_whole() {
         let terminal = Theme::dracula();
         assert_eq!(gtk_theme(&terminal, &GtkColors::default()), terminal);
+    }
+
+    #[test]
+    fn set_theme_and_native_frame_sync_kor_ui_theme_engine() {
+        let (prev_terminal, prev_mode, prev_frame) = STATE.with(|state| {
+            let state = state.borrow();
+            (state.terminal.clone(), state.mode, state.native_frame)
+        });
+        let dracula = Theme::dracula();
+        set_native_frame(true);
+        set_theme(&dracula, InterfaceColors::Gtk);
+        assert!(kor_ui::theme::native_frame());
+        assert_eq!(
+            kor_ui::theme::interface_colors(),
+            kor_ui::theme::InterfaceColors::Gtk
+        );
+        assert_eq!(kor_ui::theme::palette_theme(), dracula);
+
+        set_native_frame(prev_frame);
+        set_theme(&prev_terminal, prev_mode);
+        assert_eq!(kor_ui::theme::native_frame(), prev_frame);
+        assert_eq!(
+            kor_ui::theme::interface_colors(),
+            to_kor_interface_colors(prev_mode)
+        );
+        assert_eq!(kor_ui::theme::palette_theme(), prev_terminal);
     }
 }

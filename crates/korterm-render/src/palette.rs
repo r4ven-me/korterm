@@ -9,6 +9,18 @@ fn rgb(r: u8, g: u8, b: u8) -> Rgb {
     Rgb { r, g, b }
 }
 
+fn to_ansi_rgb(c: kor_theme::Rgb) -> Rgb {
+    Rgb {
+        r: c.r,
+        g: c.g,
+        b: c.b,
+    }
+}
+
+fn to_theme_rgb(c: Rgb) -> kor_theme::Rgb {
+    kor_theme::Rgb::new(c.r, c.g, c.b)
+}
+
 /// 60% of `red` and 40% of `yellow`: an orange between the two.
 fn mix(red: Rgb, yellow: Rgb) -> Rgb {
     let blend = |a: u8, b: u8| (f32::from(a) * 0.6 + f32::from(b) * 0.4).round() as u8;
@@ -53,83 +65,23 @@ pub struct Palette {
 
 /// Relative luminance of an sRGB colour (WCAG), from 0 (black) to 1 (white).
 fn luminance(c: Rgb) -> f32 {
-    static LINEAR: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
-    let table = LINEAR.get_or_init(|| {
-        std::array::from_fn(|i| {
-            let v = i as f32 / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        })
-    });
-    0.2126 * table[c.r as usize] + 0.7152 * table[c.g as usize] + 0.0722 * table[c.b as usize]
+    kor_theme::luminance(to_theme_rgb(c))
 }
 
 /// The contrast ratio of two colours, from 1 (equal) to 21 (black on white).
 pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
-    let (la, lb) = (luminance(a), luminance(b));
-    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    kor_theme::contrast_ratio(to_theme_rgb(a), to_theme_rgb(b))
 }
 
 /// `fg` moved away from `bg`, darker on a light background and lighter on a dark one, by the
 /// smallest step that gives `ratio` of contrast. `fg` itself when it has enough. The hue and
 /// the saturation stay, so a green text is still a vivid green, only deeper.
 pub fn with_contrast(fg: Rgb, bg: Rgb, ratio: f32) -> Rgb {
-    if ratio <= 1.0 || fg == bg || contrast_ratio(fg, bg) >= ratio {
-        return fg;
-    }
-    let (hue, saturation, lightness) = to_hsl(fg);
-    let towards = if luminance(bg) > 0.18 { 0.0 } else { 1.0 };
-    let at = |t: f32| from_hsl(hue, saturation, lightness + (towards - lightness) * t);
-    let (mut low, mut high) = (0.0_f32, 1.0_f32);
-    for _ in 0..8 {
-        let mid = (low + high) / 2.0;
-        if contrast_ratio(at(mid), bg) >= ratio {
-            high = mid;
-        } else {
-            low = mid;
-        }
-    }
-    at(high)
-}
-
-/// Hue (0 to 6), saturation and lightness (0 to 1) of a colour.
-fn to_hsl(c: Rgb) -> (f32, f32, f32) {
-    let [r, g, b] = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
-    let max = r.max(g).max(b);
-    let min = r.min(g).min(b);
-    let lightness = (max + min) / 2.0;
-    let delta = max - min;
-    if delta == 0.0 {
-        return (0.0, 0.0, lightness);
-    }
-    let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
-    let hue = if max == r {
-        ((g - b) / delta).rem_euclid(6.0)
-    } else if max == g {
-        (b - r) / delta + 2.0
-    } else {
-        (r - g) / delta + 4.0
-    };
-    (hue, saturation, lightness)
-}
-
-fn from_hsl(hue: f32, saturation: f32, lightness: f32) -> Rgb {
-    let chroma = (1.0 - (2.0 * lightness - 1.0).abs()) * saturation;
-    let x = chroma * (1.0 - (hue.rem_euclid(2.0) - 1.0).abs());
-    let (r, g, b) = match hue as u32 {
-        0 => (chroma, x, 0.0),
-        1 => (x, chroma, 0.0),
-        2 => (0.0, chroma, x),
-        3 => (0.0, x, chroma),
-        4 => (x, 0.0, chroma),
-        _ => (chroma, 0.0, x),
-    };
-    let m = lightness - chroma / 2.0;
-    let byte = |v: f32| ((v + m) * 255.0).round().clamp(0.0, 255.0) as u8;
-    rgb(byte(r), byte(g), byte(b))
+    to_ansi_rgb(kor_theme::with_contrast(
+        to_theme_rgb(fg),
+        to_theme_rgb(bg),
+        ratio,
+    ))
 }
 
 impl Default for Palette {
@@ -220,26 +172,31 @@ impl Palette {
     /// Builds the palette for a theme.
     pub fn from_theme(theme: &Theme) -> Self {
         let mut palette = Self::xterm();
-        palette.indexed[..16].copy_from_slice(&theme.ansi);
-        palette.foreground = theme.foreground;
-        palette.background = theme.background;
-        palette.cursor = theme.cursor;
+        for (dst, &src) in palette.indexed[..16].iter_mut().zip(&theme.ansi) {
+            *dst = to_ansi_rgb(src);
+        }
+        palette.foreground = to_ansi_rgb(theme.foreground);
+        palette.background = to_ansi_rgb(theme.background);
+        palette.cursor = to_ansi_rgb(theme.cursor);
         // Selection is the theme's frost colour (ANSI cyan, Nord's #88c0d0) with dark text: the
         // theme background, so the selected text stays readable.
-        palette.selection_background = Some(theme.ansi[6]);
-        palette.selection_foreground = Some(theme.background);
-        palette.search_match = theme.ansi[3];
-        palette.search_current = mix(theme.ansi[9], theme.ansi[3]);
+        palette.selection_background = Some(to_ansi_rgb(theme.ansi[6]));
+        palette.selection_foreground = Some(to_ansi_rgb(theme.background));
+        palette.search_match = to_ansi_rgb(theme.ansi[3]);
+        palette.search_current = mix(to_ansi_rgb(theme.ansi[9]), to_ansi_rgb(theme.ansi[3]));
         // The scrollbar is drawn for Nord; on another theme it sits on that theme's ramp.
-        palette.scrollbar_track = theme.from_nord_neutral(palette.scrollbar_track);
-        palette.scrollbar_thumb = theme.from_nord_neutral(palette.scrollbar_thumb);
-        palette.scrollbar_hot = theme.from_nord_neutral(palette.scrollbar_hot);
+        palette.scrollbar_track =
+            to_ansi_rgb(theme.from_nord_neutral(to_theme_rgb(palette.scrollbar_track)));
+        palette.scrollbar_thumb =
+            to_ansi_rgb(theme.from_nord_neutral(to_theme_rgb(palette.scrollbar_thumb)));
+        palette.scrollbar_hot =
+            to_ansi_rgb(theme.from_nord_neutral(to_theme_rgb(palette.scrollbar_hot)));
         let accents = theme.accents;
         if let Some(colour) = accents.selection_background {
-            palette.selection_background = Some(colour);
+            palette.selection_background = Some(to_ansi_rgb(colour));
         }
         if let Some(colour) = accents.selection_foreground {
-            palette.selection_foreground = Some(colour);
+            palette.selection_foreground = Some(to_ansi_rgb(colour));
         }
         for (slot, value) in [
             (&mut palette.search_match, accents.search_match),
@@ -250,7 +207,7 @@ impl Palette {
             (&mut palette.divider, accents.divider),
         ] {
             if let Some(colour) = value {
-                *slot = colour;
+                *slot = to_ansi_rgb(colour);
             }
         }
         if let Some(ratio) = accents.minimum_contrast {
@@ -354,11 +311,14 @@ mod tests {
         assert_eq!(p.indexed[16..], Palette::xterm().indexed[16..]);
         assert_eq!(p.resolve(Color::Indexed(21), &overrides), rgb(0, 0, 255));
         p.adapt_extended_colors();
-        assert_eq!(p.resolve(Color::Indexed(21), &overrides), theme.ansi[12]);
+        assert_eq!(
+            p.resolve(Color::Indexed(21), &overrides),
+            to_ansi_rgb(theme.ansi[12])
+        );
         for index in 0..16 {
             assert_eq!(
                 p.resolve(Color::Indexed(index), &overrides),
-                theme.ansi[index as usize]
+                to_ansi_rgb(theme.ansi[index as usize])
             );
         }
         let explicit = rgb(1, 2, 255);
@@ -526,6 +486,25 @@ mod tests {
 
     #[test]
     fn lifted_colours_keep_their_hue_and_stay_vivid() {
+        fn to_hsl(c: Rgb) -> (f32, f32, f32) {
+            let [r, g, b] = [c.r, c.g, c.b].map(|v| f32::from(v) / 255.0);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let lightness = (max + min) / 2.0;
+            let delta = max - min;
+            if delta == 0.0 {
+                return (0.0, 0.0, lightness);
+            }
+            let saturation = delta / (1.0 - (2.0 * lightness - 1.0).abs());
+            let hue = if max == r {
+                ((g - b) / delta).rem_euclid(6.0)
+            } else if max == g {
+                (b - r) / delta + 2.0
+            } else {
+                (r - g) / delta + 4.0
+            };
+            (hue, saturation, lightness)
+        }
         let bg = rgb(0xe5, 0xe9, 0xf0);
         let cyan = rgb(0x88, 0xc0, 0xd0);
         let fixed = with_contrast(cyan, bg, 4.0);
@@ -539,10 +518,10 @@ mod tests {
     #[test]
     fn adapted_conventional_light_theme_keeps_dark_anchor() {
         let mut theme = Theme::kornord_light();
-        theme.background = rgb(0xff, 0xff, 0xff);
-        theme.foreground = rgb(0x1f, 0x1f, 0x1f);
-        theme.ansi[0] = rgb(0x1f, 0x1f, 0x1f);
-        theme.ansi[15] = rgb(0xf4, 0xf4, 0xf4);
+        theme.background = kor_theme::Rgb::from_hex(0xffffff);
+        theme.foreground = kor_theme::Rgb::from_hex(0x1f1f1f);
+        theme.ansi[0] = kor_theme::Rgb::from_hex(0x1f1f1f);
+        theme.ansi[15] = kor_theme::Rgb::from_hex(0xf4f4f4);
         let mut palette = Palette::from_theme(&theme);
         palette.adapt_extended_colors();
         assert!(

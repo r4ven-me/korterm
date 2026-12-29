@@ -12,5 +12,6 @@ alacritty_terminal = "=0.26.0"
 fontdb = "0.24"
 freetype-rs = "0.38"
 glow = "0.18"
+kor-theme.workspace = true
 libloading = "0.9"
 yeslogic-fontconfig-sys = "6"

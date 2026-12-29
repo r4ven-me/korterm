@@ -13,6 +13,7 @@ gdk4-x11 = { version = "0.11", features = ["xlib"] }
 gtk4 = { version = "0.11", features = ["v4_10"] }
 kor-core.workspace = true
 kor-desktop.workspace = true
+kor-theme.workspace = true
 kor-ui.workspace = true
 korterm-core = { path = "../korterm-core" }
 korterm-ai = { path = "../korterm-ai" }

@@ -6931,7 +6931,7 @@ mod tests {
 
     #[test]
     fn message_link_colors_have_text_contrast_in_dark_and_light_themes() {
-        fn luminance(color: alacritty_terminal::vte::ansi::Rgb) -> f64 {
+        fn luminance(color: kor_theme::Rgb) -> f64 {
             let linear = |channel: u8| {
                 let value = f64::from(channel) / 255.0;
                 if value <= 0.04045 {
@@ -6947,8 +6947,7 @@ mod tests {
             korterm_render::Theme::kornord_dark(),
             korterm_render::Theme::kornord_light(),
         ] {
-            let rgb =
-                |r, g, b| theme.from_nord_neutral(alacritty_terminal::vte::ansi::Rgb { r, g, b });
+            let rgb = |r, g, b| theme.from_nord_neutral(kor_theme::Rgb { r, g, b });
             let link = luminance(rgb(0xec, 0xef, 0xf4));
             for background in [rgb(0x48, 0x62, 0x78), rgb(0x46, 0x6c, 0x59)] {
                 let background = luminance(background);
@@ -6960,16 +6959,16 @@ mod tests {
 
     #[test]
     fn command_card_run_button_colors_keep_contrast_across_themes() {
-        fn parse_hex(s: &str) -> alacritty_terminal::vte::ansi::Rgb {
+        fn parse_hex(s: &str) -> kor_theme::Rgb {
             let hex = s.trim_start_matches('#');
             let value = u32::from_str_radix(hex, 16).unwrap();
-            alacritty_terminal::vte::ansi::Rgb {
+            kor_theme::Rgb {
                 r: (value >> 16) as u8,
                 g: (value >> 8) as u8,
                 b: value as u8,
             }
         }
-        fn extract_hex(block: &str, prop: &str) -> alacritty_terminal::vte::ansi::Rgb {
+        fn extract_hex(block: &str, prop: &str) -> kor_theme::Rgb {
             let line = block
                 .lines()
                 .find(|l| l.trim_start().starts_with(prop))
@@ -6977,17 +6976,13 @@ mod tests {
             let pos = line.find('#').expect("hex color");
             parse_hex(&line[pos..pos + 7])
         }
-        fn mix(
-            fg: alacritty_terminal::vte::ansi::Rgb,
-            bg: alacritty_terminal::vte::ansi::Rgb,
-            alpha: f32,
-        ) -> alacritty_terminal::vte::ansi::Rgb {
+        fn mix(fg: kor_theme::Rgb, bg: kor_theme::Rgb, alpha: f32) -> kor_theme::Rgb {
             let ch = |a: u8, b: u8| {
                 (f32::from(a) * alpha + f32::from(b) * (1.0 - alpha))
                     .round()
                     .clamp(0.0, 255.0) as u8
             };
-            alacritty_terminal::vte::ansi::Rgb {
+            kor_theme::Rgb {
                 r: ch(fg.r, bg.r),
                 g: ch(fg.g, bg.g),
                 b: ch(fg.b, bg.b),

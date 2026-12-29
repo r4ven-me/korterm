@@ -5382,21 +5382,9 @@ mod tests {
         let gtk_dark = crate::chrome_theme::gtk_theme(
             &korterm_render::Theme::kornord_dark(),
             &crate::chrome_theme::GtkColors {
-                background: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x43,
-                    g: 0x4c,
-                    b: 0x5e,
-                }),
-                foreground: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0xd8,
-                    g: 0xde,
-                    b: 0xe9,
-                }),
-                selected: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x4c,
-                    g: 0x78,
-                    b: 0xa8,
-                }),
+                background: Some(kor_theme::Rgb::new(0x43, 0x4c, 0x5e)),
+                foreground: Some(kor_theme::Rgb::new(0xd8, 0xde, 0xe9)),
+                selected: Some(kor_theme::Rgb::new(0x4c, 0x78, 0xa8)),
                 ..crate::chrome_theme::GtkColors::default()
             },
         );
@@ -5417,21 +5405,9 @@ mod tests {
         let gtk_light = crate::chrome_theme::gtk_theme(
             &korterm_render::Theme::kornord_dark(),
             &crate::chrome_theme::GtkColors {
-                background: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0xf6,
-                    g: 0xf5,
-                    b: 0xf4,
-                }),
-                foreground: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x2e,
-                    g: 0x34,
-                    b: 0x36,
-                }),
-                selected: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x35,
-                    g: 0x84,
-                    b: 0xe4,
-                }),
+                background: Some(kor_theme::Rgb::new(0xf6, 0xf5, 0xf4)),
+                foreground: Some(kor_theme::Rgb::new(0x2e, 0x34, 0x36)),
+                selected: Some(kor_theme::Rgb::new(0x35, 0x84, 0xe4)),
                 ..crate::chrome_theme::GtkColors::default()
             },
         );
@@ -5482,21 +5458,9 @@ mod tests {
         let gtk_light = crate::chrome_theme::gtk_theme(
             &korterm_render::Theme::kornord_dark(),
             &crate::chrome_theme::GtkColors {
-                background: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0xf6,
-                    g: 0xf5,
-                    b: 0xf4,
-                }),
-                foreground: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x2e,
-                    g: 0x34,
-                    b: 0x36,
-                }),
-                selected: Some(alacritty_terminal::vte::ansi::Rgb {
-                    r: 0x35,
-                    g: 0x84,
-                    b: 0xe4,
-                }),
+                background: Some(kor_theme::Rgb::new(0xf6, 0xf5, 0xf4)),
+                foreground: Some(kor_theme::Rgb::new(0x2e, 0x34, 0x36)),
+                selected: Some(kor_theme::Rgb::new(0x35, 0x84, 0xe4)),
                 ..crate::chrome_theme::GtkColors::default()
             },
         );
@@ -5517,7 +5481,7 @@ mod tests {
     #[test]
     fn desktop_kornord_keeps_previous_active_tab_and_panel_shades() {
         use crate::chrome_theme::{gtk_theme, recolor, GtkColors};
-        use alacritty_terminal::vte::ansi::Rgb;
+        use kor_theme::Rgb;
         use korterm_render::Theme;
 
         let nord = Theme::kornord_dark();
@@ -5543,7 +5507,7 @@ mod tests {
 
     #[test]
     fn header_button_accent_text_is_readable_and_labels_inherit_colour() {
-        use alacritty_terminal::vte::ansi::Rgb;
+        use kor_theme::Rgb;
 
         let block = |css: &str, marker: &str| -> String {
             let start = css.find(marker).expect("selector in CSS");

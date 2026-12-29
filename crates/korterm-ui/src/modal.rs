@@ -1530,7 +1530,7 @@ pub(crate) fn alert(parent: Option<&gtk4::Window>, title: &str, detail: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::vte::ansi::Rgb;
+    use kor_theme::Rgb;
 
     fn hex_rgb(hex: u32) -> Rgb {
         Rgb {

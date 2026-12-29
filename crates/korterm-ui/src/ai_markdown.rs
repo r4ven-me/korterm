@@ -80,7 +80,7 @@ pub fn apply_shell_code(label: &gtk4::Label, command: &str, isolate_ltr: bool) {
 fn ensure_shell_tag(
     buffer: &gtk4::TextBuffer,
     kind: crate::ai_highlight::Kind,
-    rgb: alacritty_terminal::vte::ansi::Rgb,
+    rgb: kor_theme::Rgb,
 ) -> gtk4::TextTag {
     let name = format!("korterm-shell-{kind:?}");
     let color = format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b);

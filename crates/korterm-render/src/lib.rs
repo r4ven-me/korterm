@@ -14,6 +14,7 @@ pub mod theme;
 
 pub use atlas::{Atlas, CellMetrics, GlyphInfo};
 pub use gl::GlRenderer;
-pub use palette::{contrast_ratio, with_contrast, Palette};
+pub use kor_theme::{contrast_ratio, with_contrast};
+pub use palette::Palette;
 pub use scene::{build_vertices, grid_size, CellPaint, Frame, Vertex};
 pub use theme::{theme_name_index, Theme};

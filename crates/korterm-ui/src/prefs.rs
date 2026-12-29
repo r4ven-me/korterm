@@ -6,7 +6,7 @@ use std::rc::Rc;
 use gtk4::glib;
 use gtk4::prelude::*;
 
-use alacritty_terminal::vte::ansi::Rgb;
+use kor_theme::Rgb;
 use korterm_render::{Palette, Theme};
 
 use crate::i18n::text;
@@ -2186,20 +2186,23 @@ const SLOTS: [(Slot, &str, &str); 11] = [
 
 /// The colour a slot shows: the theme's own value, or the default the palette derives from it.
 fn shown(theme: &Theme, slot: Slot) -> Rgb {
+    let from_ansi = |c: alacritty_terminal::vte::ansi::Rgb| Rgb::new(c.r, c.g, c.b);
     let palette = Palette::from_theme(theme);
     match slot {
-        Slot::Foreground => palette.foreground,
-        Slot::Background => palette.background,
-        Slot::Cursor => palette.cursor,
+        Slot::Foreground => from_ansi(palette.foreground),
+        Slot::Background => from_ansi(palette.background),
+        Slot::Cursor => from_ansi(palette.cursor),
         Slot::Ansi(index) => theme.ansi[index],
-        Slot::Selection => palette.selection_background.unwrap_or(palette.background),
-        Slot::SelectionText => palette.selection_foreground.unwrap_or(palette.foreground),
-        Slot::SearchMatch => palette.search_match,
-        Slot::SearchCurrent => palette.search_current,
-        Slot::ScrollTrack => palette.scrollbar_track,
-        Slot::ScrollThumb => palette.scrollbar_thumb,
-        Slot::ScrollHot => palette.scrollbar_hot,
-        Slot::Divider => palette.divider,
+        Slot::Selection => from_ansi(palette.selection_background.unwrap_or(palette.background)),
+        Slot::SelectionText => {
+            from_ansi(palette.selection_foreground.unwrap_or(palette.foreground))
+        }
+        Slot::SearchMatch => from_ansi(palette.search_match),
+        Slot::SearchCurrent => from_ansi(palette.search_current),
+        Slot::ScrollTrack => from_ansi(palette.scrollbar_track),
+        Slot::ScrollThumb => from_ansi(palette.scrollbar_thumb),
+        Slot::ScrollHot => from_ansi(palette.scrollbar_hot),
+        Slot::Divider => from_ansi(palette.divider),
     }
 }
 

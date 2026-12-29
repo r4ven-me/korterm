@@ -8447,7 +8447,12 @@ mod tests {
         // Resolve colours before the snapshot applies inverse and selection.
         palette = settings.resolved_palette(&themes).unwrap();
         let paint = snapshot(&tab.panes[0].session, &palette, false, None);
-        let blue = to_f32(korterm_render::Theme::kornord_dark().ansi[12]);
+        let blue_rgb = korterm_render::Theme::kornord_dark().ansi[12];
+        let blue = to_f32(alacritty_terminal::vte::ansi::Rgb {
+            r: blue_rgb.r,
+            g: blue_rgb.g,
+            b: blue_rgb.b,
+        });
         assert_eq!(paint.cells[0].fg, blue);
         assert_eq!(paint.cells[1].bg, blue);
         assert_eq!(paint.cells[1].fg, to_f32(palette.background));
@@ -8485,7 +8490,12 @@ mod tests {
                     .palette
                     .resolve(Color::Indexed(21), &Colors::default()),
                 if enabled {
-                    Theme::kornord_dark().ansi[12]
+                    let c = Theme::kornord_dark().ansi[12];
+                    alacritty_terminal::vte::ansi::Rgb {
+                        r: c.r,
+                        g: c.g,
+                        b: c.b,
+                    }
                 } else {
                     alacritty_terminal::vte::ansi::Rgb { r: 0, g: 0, b: 255 }
                 }

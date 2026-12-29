@@ -1511,13 +1511,8 @@ fn build_card(
         grip.set_margin_end(4);
         grip.set_margin_bottom(4);
         grip.set_draw_func(|_, cr, w, h| {
-            let color = crate::chrome_theme::active_theme().from_nord_neutral(
-                alacritty_terminal::vte::ansi::Rgb {
-                    r: 0xc5,
-                    g: 0xcc,
-                    b: 0xd9,
-                },
-            );
+            let color = crate::chrome_theme::active_theme()
+                .from_nord_neutral(kor_theme::Rgb::new(0xc5, 0xcc, 0xd9));
             cr.set_source_rgba(
                 f64::from(color.r) / 255.0,
                 f64::from(color.g) / 255.0,
@@ -1565,7 +1560,7 @@ fn build_card(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::vte::ansi::Rgb;
+    use kor_theme::Rgb;
 
     fn hex_rgb(hex: u32) -> Rgb {
         Rgb {
