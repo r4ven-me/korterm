@@ -8633,7 +8633,7 @@ mod tests {
         }
     }
 
-    fn headless_terminal() -> Terminal {
+    pub(super) fn headless_terminal() -> Terminal {
         let mut settings = Settings::default();
         settings.shortcuts = shortcut::ACTIONS
             .iter()

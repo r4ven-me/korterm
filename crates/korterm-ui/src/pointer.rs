@@ -746,7 +746,12 @@ pub fn install(
     add_action(window, "paste", {
         let terminal = Rc::clone(&terminal);
         let area = area.clone();
-        move || crate::paste(&area, Rc::clone(&terminal))
+        move || {
+            // The context menu has closed, so GTK may have restored focus to the search field.
+            // Return it synchronously, before reading the clipboard or opening a confirmation.
+            area.grab_focus();
+            crate::paste(&area, Rc::clone(&terminal));
+        }
     });
 }
 
@@ -1355,22 +1360,72 @@ mod tests {
         assert_eq!(items[3].action, "win.ai-prompt-3");
     }
 
+    fn settle() {
+        let context = gtk4::glib::MainContext::default();
+        let until = Instant::now() + std::time::Duration::from_millis(150);
+        while Instant::now() < until {
+            while context.pending() {
+                context.iteration(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run separately on the test VM"]
+    fn gtk_context_menu_paste_returns_focus_to_terminal() {
+        gtk4::init().expect("GTK display");
+        let terminal = Rc::new(std::cell::RefCell::new(crate::tests::headless_terminal()));
+        let window = gtk4::ApplicationWindow::builder()
+            .default_width(400)
+            .default_height(300)
+            .build();
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let search = gtk4::SearchEntry::new();
+        let area = gtk4::GLArea::builder()
+            .focusable(true)
+            .vexpand(true)
+            .build();
+        column.append(&search);
+        column.append(&area);
+        window.set_child(Some(&column));
+        install(&area, &column, &window, Rc::clone(&terminal));
+        let menu = context_menu(&column);
+        fill_context_menu(&menu, &window, &terminal);
+        menu.set_pointing_to(Some(&gdk::Rectangle::new(100, 100, 1, 1)));
+        window.present();
+        settle();
+        assert!(search.grab_focus());
+        // Use an empty clipboard to verify that focus does not depend on async paste delivery.
+        area.clipboard().set_text("");
+        menu.popup();
+        settle();
+        assert!(menu.is_mapped());
+        let column = menu.child().unwrap();
+        let paste = std::iter::successors(column.first_child(), |row| row.next_sibling())
+            .filter_map(|row| row.downcast::<gtk4::Button>().ok())
+            .find(|button| {
+                button
+                    .child()
+                    .and_then(|row| row.last_child())
+                    .and_downcast::<gtk4::Label>()
+                    .is_some_and(|label| label.text() == crate::i18n::text("Paste", "Вставить"))
+            })
+            .expect("Paste menu item");
+        paste.emit_clicked();
+        settle();
+        assert!(!menu.is_mapped());
+        assert_eq!(
+            gtk4::prelude::GtkWindowExt::focus(&window),
+            Some(area.upcast())
+        );
+        menu.unparent();
+        window.close();
+    }
+
     #[test]
     #[ignore = "requires a GTK display; run separately under Xvfb"]
     fn gtk_closing_submenu_closes_context_menu() {
-        use std::time::{Duration, Instant};
-
-        fn settle() {
-            let context = gtk4::glib::MainContext::default();
-            let until = Instant::now() + Duration::from_millis(150);
-            while Instant::now() < until {
-                while context.pending() {
-                    context.iteration(false);
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
-
         gtk4::init().expect("GTK display");
         let area = gtk4::GLArea::new();
         let window = gtk4::Window::new();
