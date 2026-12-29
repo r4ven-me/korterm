@@ -688,11 +688,11 @@ impl HostsPanel {
         )));
         search.set_hexpand(true);
         let add = flat_button(
-            "korterm-tabler-plus-symbolic",
+            "korkit-tabler-plus-symbolic",
             text("New host", "Новый узел"),
         );
         let more = gtk4::MenuButton::new();
-        let more_icon = gtk4::Image::from_icon_name("korterm-tabler-dots-vertical-symbolic");
+        let more_icon = gtk4::Image::from_icon_name("korkit-tabler-dots-vertical-symbolic");
         tabler_icons::apply_role(&more_icon, tabler_icons::Role::Toolbar);
         more.set_child(Some(&more_icon));
         crate::chrome::set_tooltip(&more, text("More", "Ещё"));
@@ -800,29 +800,29 @@ impl HostsPanel {
             vec![
                 item(
                     text("New host…", "Новый узел…"),
-                    "korterm-tabler-plus-symbolic",
+                    "korkit-tabler-plus-symbolic",
                     bind(&inner, |inner| new_host(inner, None)),
                 ),
                 item(
                     text("New group…", "Новая группа…"),
-                    "korterm-tabler-folder-plus-symbolic",
+                    "korkit-tabler-folder-plus-symbolic",
                     bind(&inner, new_group),
                 ),
                 MenuItem::Separator,
                 item(
                     text("Collapse all groups", "Свернуть все группы"),
-                    "korterm-tabler-chevron-right-symbolic",
+                    "korkit-tabler-chevron-right-symbolic",
                     bind(&inner, |inner| set_all_collapsed(inner, true)),
                 ),
                 item(
                     text("Expand all groups", "Развернуть все группы"),
-                    "korterm-tabler-chevron-down-symbolic",
+                    "korkit-tabler-chevron-down-symbolic",
                     bind(&inner, |inner| set_all_collapsed(inner, false)),
                 ),
                 MenuItem::Separator,
                 item(
                     text("Reload", "Обновить"),
-                    "korterm-tabler-refresh-symbolic",
+                    "korkit-tabler-refresh-symbolic",
                     bind(&inner, reload),
                 ),
             ],
@@ -1390,16 +1390,16 @@ fn group_header(
     head.add_css_class(&format!("grp-{index}"));
     crate::chrome::set_tooltip(&head, name);
     let chevron = gtk4::Image::from_icon_name(if collapsed {
-        "korterm-tabler-chevron-right-symbolic"
+        "korkit-tabler-chevron-right-symbolic"
     } else {
-        "korterm-tabler-chevron-down-symbolic"
+        "korkit-tabler-chevron-down-symbolic"
     });
     chevron.add_css_class("group-chevron");
     tabler_icons::apply_role(&chevron, tabler_icons::Role::Action);
     head.append(&chevron);
     let icon = icon
         .and_then(|icon| tabler_icons::role_image(icon, tabler_icons::Role::Action))
-        .unwrap_or_else(|| tabler_icons::named_image("korterm-tabler-folder-symbolic"));
+        .unwrap_or_else(|| tabler_icons::named_image("korkit-tabler-folder-symbolic"));
     icon.add_css_class("group-icon");
     head.append(&icon);
     let label = gtk4::Label::new(Some(name));
@@ -1737,7 +1737,7 @@ fn base_card(title: &str, subtitle: &str, has_password: bool, icon: Option<&str>
     let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     top.append(&name);
     if has_password {
-        let key = tabler_icons::named_image("korterm-tabler-key-symbolic");
+        let key = tabler_icons::named_image("korkit-tabler-key-symbolic");
         key.add_css_class("host-key");
         crate::chrome::set_tooltip(
             &key,
@@ -2644,7 +2644,7 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
     let mut items = vec![
         item(
             text("Connect", "Подключиться"),
-            "korterm-tabler-server-symbolic",
+            "korkit-tabler-server-symbolic",
             on(connect),
         ),
         item(
@@ -2652,25 +2652,25 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
                 "Open SFTP in file manager",
                 "Открыть SFTP в файловом менеджере",
             ),
-            "korterm-tabler-folder-share-symbolic",
+            "korkit-tabler-folder-share-symbolic",
             on(open_sftp),
         ),
         MenuItem::Separator,
         item(
             text("Edit…", "Редактировать…"),
-            "korterm-tabler-edit-symbolic",
+            "korkit-tabler-edit-symbolic",
             on(edit_host),
         ),
         item(
             text("Set icon…", "Выбрать значок…"),
-            "korterm-tabler-icons-symbolic",
+            "korkit-tabler-icons-symbolic",
             on(set_host_icon),
         ),
     ];
     if entry.editable {
         items.push(item(
             text("Duplicate…", "Дублировать…"),
-            "korterm-tabler-copy-symbolic",
+            "korkit-tabler-copy-symbolic",
             on(duplicate_host),
         ));
     }
@@ -2680,7 +2680,7 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         let target = card.downgrade();
         items.push(item(
             text("Move to group…", "Переместить в группу…"),
-            "korterm-tabler-folder-symbolic",
+            "korkit-tabler-folder-symbolic",
             Rc::new(move || {
                 if let (Some(inner), Some(card)) = (weak.upgrade(), target.upgrade()) {
                     move_menu(&inner, &card, x, y, &name);
@@ -2694,7 +2694,7 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         let weak = Rc::downgrade(inner);
         items.push(item(
             text("Copy address", "Копировать адрес"),
-            "korterm-tabler-copy-symbolic",
+            "korkit-tabler-copy-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     copy_text(&inner, &address);
@@ -2705,7 +2705,7 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         let weak = Rc::downgrade(inner);
         items.push(item(
             text("Copy ssh command", "Копировать команду ssh"),
-            "korterm-tabler-terminal-2-symbolic",
+            "korkit-tabler-terminal-2-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     copy_text(&inner, &command);
@@ -2717,7 +2717,7 @@ fn host_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         items.push(MenuItem::Separator);
         items.push(danger(
             text("Delete…", "Удалить…"),
-            "korterm-tabler-trash-symbolic",
+            "korkit-tabler-trash-symbolic",
             on(delete_host),
         ));
     }
@@ -2737,7 +2737,7 @@ fn move_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         let target = group.clone();
         items.push(item(
             &group,
-            "korterm-tabler-folder-symbolic",
+            "korkit-tabler-folder-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     move_to_group(&inner, &host, Some(&target));
@@ -2750,7 +2750,7 @@ fn move_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
         let host = name.to_string();
         items.push(item(
             text("No group", "Без группы"),
-            "korterm-tabler-circle-off-symbolic",
+            "korkit-tabler-circle-off-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     move_to_group(&inner, &host, None);
@@ -2761,7 +2761,7 @@ fn move_menu(inner: &Rc<Inner>, card: &gtk4::Box, x: f64, y: f64, name: &str) {
     if items.is_empty() {
         items.push(item(
             text("No other groups yet", "Других групп пока нет"),
-            "korterm-tabler-info-circle-symbolic",
+            "korkit-tabler-info-circle-symbolic",
             Rc::new(|| {}),
         ));
     }
@@ -2845,12 +2845,12 @@ fn group_menu(inner: &Rc<Inner>, head: &gtk4::Box, x: f64, y: f64, name: &str) {
     let mut items = vec![
         item(
             text("New host here…", "Новый узел в этой группе…"),
-            "korterm-tabler-plus-symbolic",
+            "korkit-tabler-plus-symbolic",
             on(|inner, group| new_host(inner, Some(group.to_string()))),
         ),
         item(
             text("Edit group…", "Редактировать группу…"),
-            "korterm-tabler-edit-symbolic",
+            "korkit-tabler-edit-symbolic",
             on(|inner, group| {
                 let (color, shown) = {
                     let state = inner.state.borrow();
@@ -2865,7 +2865,7 @@ fn group_menu(inner: &Rc<Inner>, head: &gtk4::Box, x: f64, y: f64, name: &str) {
         ),
         item(
             text("Set icon…", "Выбрать значок…"),
-            "korterm-tabler-icons-symbolic",
+            "korkit-tabler-icons-symbolic",
             on(set_group_icon),
         ),
     ];
@@ -2879,8 +2879,8 @@ fn group_menu(inner: &Rc<Inner>, head: &gtk4::Box, x: f64, y: f64, name: &str) {
             text("Move down", "Переместить ниже"),
         ),
         (
-            "korterm-tabler-arrow-up-symbolic",
-            "korterm-tabler-arrow-down-symbolic",
+            "korkit-tabler-arrow-up-symbolic",
+            "korkit-tabler-arrow-down-symbolic",
         ),
         on(move_group_up),
         on(move_group_down),
@@ -2888,7 +2888,7 @@ fn group_menu(inner: &Rc<Inner>, head: &gtk4::Box, x: f64, y: f64, name: &str) {
     items.push(MenuItem::Separator);
     items.push(danger(
         text("Delete group…", "Удалить группу…"),
-        "korterm-tabler-trash-symbolic",
+        "korkit-tabler-trash-symbolic",
         on(delete_group),
     ));
     popup_menu(head, x, y, items);

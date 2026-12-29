@@ -1,278 +1,14 @@
-//! A small client of the freedesktop Secret Service (GNOME Keyring, KWallet and the others that
-//! speak it), over the session bus with `gio`. It keeps the passwords of SSH hosts as items
-//! with the attributes `application=korterm`, `kind=ssh-password` and `host=<name>`.
+//! KorTerm credential schema backed by `kor_desktop::keyring::SecretStore`.
 //!
-//! Everything is asynchronous and meant for the main loop (`glib::spawn_future_local`). The
-//! session with the service is the "plain" one, which is safe on the local bus: the secret
-//! crosses a socket only the user can reach. The passwords are held in `Zeroizing` buffers while
-//! this code has them; D-Bus messages and the service's own memory are out of its reach.
+//! Preserves existing Secret Service attribute schemas (`host`, `identity-file`, `ai-profile`,
+//! `search-backend`, `search-endpoint`) under `application=korterm` for backward compatibility.
 
-use std::cell::Cell;
-use std::collections::HashMap;
-use std::fmt;
-use std::rc::Rc;
-use std::time::Duration;
-
-use gtk4::gio::{self, prelude::*};
-use gtk4::glib::{self, variant::ObjectPath, Variant};
 use zeroize::Zeroizing;
 
-const SERVICE: &str = "org.freedesktop.secrets";
-const SERVICE_PATH: &str = "/org/freedesktop/secrets";
-const SERVICE_IFACE: &str = "org.freedesktop.Secret.Service";
-const COLLECTION_IFACE: &str = "org.freedesktop.Secret.Collection";
-const ITEM_IFACE: &str = "org.freedesktop.Secret.Item";
-const PROMPT_IFACE: &str = "org.freedesktop.Secret.Prompt";
-const PROPERTIES_IFACE: &str = "org.freedesktop.DBus.Properties";
-const SESSION_IFACE: &str = "org.freedesktop.Secret.Session";
-/// How long a call may take, in milliseconds. An unlock prompt is not a call: it is waited for
-/// separately, for as long as `PROMPT_WAIT` allows.
-const CALL_TIMEOUT_MS: i32 = 30_000;
-const PROMPT_WAIT: Duration = Duration::from_secs(120);
-const PROMPT_STEP: Duration = Duration::from_millis(200);
-/// "No object", which the service answers where there is no prompt or no collection.
-const NONE_PATH: &str = "/";
+pub use kor_desktop::keyring::KeyringError;
 
-#[derive(Debug)]
-pub enum KeyringError {
-    /// There is no keyring to talk to: no session bus, no service, no default collection.
-    Unavailable(String),
-    /// There is one, and it refused or failed.
-    Failed(String),
-}
-
-impl KeyringError {
-    pub fn is_unavailable(&self) -> bool {
-        matches!(self, KeyringError::Unavailable(_))
-    }
-}
-
-impl fmt::Display for KeyringError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            KeyringError::Unavailable(why) => write!(
-                f,
-                "{} ({why})",
-                crate::i18n::text("no keyring is available", "хранилище ключей недоступно")
-            ),
-            KeyringError::Failed(why) => write!(
-                f,
-                "{}: {why}",
-                crate::i18n::text("the keyring failed", "ошибка хранилища ключей")
-            ),
-        }
-    }
-}
-
-/// A D-Bus error that says the service is not there, as opposed to one it raised itself.
-fn classify(err: &glib::Error) -> KeyringError {
-    let text = err.message().to_string();
-    let missing = err.matches(gio::DBusError::ServiceUnknown)
-        || err.matches(gio::DBusError::NameHasNoOwner)
-        || text.contains("ServiceUnknown")
-        || text.contains("NameHasNoOwner")
-        || text.contains("not provided by any .service");
-    if missing {
-        KeyringError::Unavailable(text)
-    } else {
-        KeyringError::Failed(text)
-    }
-}
-
-/// A connection to the service, with the session and the collection the items live in.
-struct Link {
-    bus: gio::DBusConnection,
-    session: ObjectPath,
-    collection: String,
-}
-
-async fn call(
-    bus: &gio::DBusConnection,
-    path: &str,
-    interface: &str,
-    method: &str,
-    parameters: Option<Variant>,
-    reply: &str,
-) -> Result<Variant, KeyringError> {
-    let reply_type = glib::VariantTy::new(reply).map_err(|err| {
-        KeyringError::Failed(if crate::i18n::is_russian() {
-            format!("некорректный тип ответа {reply}: {err}")
-        } else {
-            format!("bad reply type {reply}: {err}")
-        })
-    })?;
-    bus.call_future(
-        Some(SERVICE),
-        path,
-        interface,
-        method,
-        parameters.as_ref(),
-        Some(reply_type),
-        gio::DBusCallFlags::NONE,
-        CALL_TIMEOUT_MS,
-    )
-    .await
-    .map_err(|err| classify(&err))
-}
-
-fn object_path(text: &str) -> Result<ObjectPath, KeyringError> {
-    ObjectPath::try_from(text.to_string()).map_err(|_| {
-        KeyringError::Failed(if crate::i18n::is_russian() {
-            format!("служба прислала некорректный путь объекта: {text}")
-        } else {
-            format!("the service sent a bad object path: {text}")
-        })
-    })
-}
-
-fn path_at(reply: &Variant, index: usize) -> String {
-    reply
-        .child_value(index)
-        .str()
-        .unwrap_or(NONE_PATH)
-        .to_string()
-}
-
-/// Waits for the user to finish a prompt of the service (typically "unlock the keyring").
-async fn run_prompt(bus: &gio::DBusConnection, prompt: &str) -> Result<(), KeyringError> {
-    // `Some(true)` once the prompt was dismissed, `Some(false)` once it was accepted.
-    let outcome: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
-    let subscription = {
-        let outcome = Rc::clone(&outcome);
-        bus.subscribe_to_signal(
-            None,
-            Some(PROMPT_IFACE),
-            Some("Completed"),
-            Some(prompt),
-            None,
-            gio::DBusSignalFlags::NONE,
-            move |signal| {
-                let dismissed = signal
-                    .parameters
-                    .child_value(0)
-                    .get::<bool>()
-                    .unwrap_or(true);
-                outcome.set(Some(dismissed));
-            },
-        )
-    };
-    call(
-        bus,
-        prompt,
-        PROMPT_IFACE,
-        "Prompt",
-        Some(("",).to_variant()),
-        "()",
-    )
-    .await?;
-    let mut waited = Duration::ZERO;
-    while outcome.get().is_none() && waited < PROMPT_WAIT {
-        glib::timeout_future(PROMPT_STEP).await;
-        waited += PROMPT_STEP;
-    }
-    drop(subscription);
-    match outcome.get() {
-        Some(false) => Ok(()),
-        Some(true) => Err(KeyringError::Failed(
-            crate::i18n::text("the prompt was dismissed", "запрос был отклонён").into(),
-        )),
-        None => Err(KeyringError::Failed(
-            crate::i18n::text("the prompt timed out", "время ожидания запроса истекло").into(),
-        )),
-    }
-}
-
-/// Unlocks the collection if it is locked.
-async fn unlock(bus: &gio::DBusConnection, collection: &str) -> Result<(), KeyringError> {
-    let locked = call(
-        bus,
-        collection,
-        PROPERTIES_IFACE,
-        "Get",
-        Some((COLLECTION_IFACE, "Locked").to_variant()),
-        "(v)",
-    )
-    .await?
-    .child_value(0)
-    .as_variant()
-    .and_then(|v| v.get::<bool>())
-    .unwrap_or(false);
-    if !locked {
-        return Ok(());
-    }
-    let reply = call(
-        bus,
-        SERVICE_PATH,
-        SERVICE_IFACE,
-        "Unlock",
-        Some((vec![object_path(collection)?],).to_variant()),
-        "(aoo)",
-    )
-    .await?;
-    let prompt = path_at(&reply, 1);
-    if prompt != NONE_PATH {
-        run_prompt(bus, &prompt).await?;
-    }
-    Ok(())
-}
-
-async fn open() -> Result<Link, KeyringError> {
-    let bus = gio::bus_get_future(gio::BusType::Session)
-        .await
-        .map_err(|err| KeyringError::Unavailable(err.message().to_string()))?;
-    let reply = call(
-        &bus,
-        SERVICE_PATH,
-        SERVICE_IFACE,
-        "OpenSession",
-        Some(Variant::tuple_from_iter([
-            "plain".to_variant(),
-            Variant::from_variant(&"".to_variant()),
-        ])),
-        "(vo)",
-    )
-    .await?;
-    let session = object_path(&path_at(&reply, 1))?;
-    let reply = call(
-        &bus,
-        SERVICE_PATH,
-        SERVICE_IFACE,
-        "ReadAlias",
-        Some(("default",).to_variant()),
-        "(o)",
-    )
-    .await?;
-    let collection = path_at(&reply, 0);
-    if collection == NONE_PATH {
-        return Err(KeyringError::Unavailable(
-            crate::i18n::text(
-                "there is no default keyring",
-                "хранилище ключей по умолчанию отсутствует",
-            )
-            .into(),
-        ));
-    }
-    unlock(&bus, &collection).await?;
-    Ok(Link {
-        bus,
-        session,
-        collection,
-    })
-}
-
-impl Link {
-    /// Ends the session with the service, so that they do not pile up there, one for each call.
-    async fn close(self) {
-        let _ = call(
-            &self.bus,
-            self.session.as_str(),
-            SESSION_IFACE,
-            "Close",
-            None,
-            "()",
-        )
-        .await;
-    }
+fn store_handle() -> kor_desktop::keyring::SecretStore {
+    kor_desktop::keyring::SecretStore::new("korterm")
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -300,31 +36,24 @@ enum SecretId<'a> {
 }
 
 impl SecretId<'_> {
-    fn attributes(self) -> Result<HashMap<String, String>, KeyringError> {
-        let mut attributes = HashMap::from([
-            ("application".to_string(), "korterm".to_string()),
-            (
-                "kind".to_string(),
-                match self {
-                    Self::Password { .. } => "ssh-password",
-                    Self::IdentityPassphrase { .. } => "ssh-identity-passphrase",
-                    Self::RecordingPassword => "recording-password",
-                    Self::AiApiKey { .. } => "ai-api-key-v2",
-                    Self::SearchApiKey { .. } => "ai-search-api-key-v3",
-                    Self::LegacySearchApiKey => "ai-search-api-key",
-                }
-                .to_string(),
-            ),
-        ]);
+    fn kind(self) -> &'static str {
         match self {
-            Self::Password { host } => {
-                attributes.insert("host".into(), host.to_string());
-            }
+            Self::Password { .. } => "ssh-password",
+            Self::IdentityPassphrase { .. } => "ssh-identity-passphrase",
+            Self::RecordingPassword => "recording-password",
+            Self::AiApiKey { .. } => "ai-api-key-v2",
+            Self::SearchApiKey { .. } => "ai-search-api-key-v3",
+            Self::LegacySearchApiKey => "ai-search-api-key",
+        }
+    }
+
+    fn extra_attributes(self) -> Result<Vec<(&'static str, String)>, KeyringError> {
+        match self {
+            Self::Password { host } => Ok(vec![("host", host.to_string())]),
             Self::IdentityPassphrase {
                 host,
                 identity_file,
             } => {
-                attributes.insert("host".into(), host.to_string());
                 let path = identity_file.to_str().ok_or_else(|| {
                     KeyringError::Failed(
                         crate::i18n::text(
@@ -334,18 +63,25 @@ impl SecretId<'_> {
                         .into(),
                     )
                 })?;
-                attributes.insert("identity-file".into(), path.to_string());
+                Ok(vec![
+                    ("host", host.to_string()),
+                    ("identity-file", path.to_string()),
+                ])
             }
-            Self::RecordingPassword | Self::LegacySearchApiKey => {}
-            Self::SearchApiKey { backend, endpoint } => {
-                attributes.insert("search-backend".into(), backend.to_string());
-                attributes.insert("search-endpoint".into(), endpoint.to_string());
-            }
-            Self::AiApiKey { profile } => {
-                attributes.insert("ai-profile".into(), profile.to_string());
-            }
+            Self::RecordingPassword | Self::LegacySearchApiKey => Ok(Vec::new()),
+            Self::SearchApiKey { backend, endpoint } => Ok(vec![
+                ("search-backend", backend.to_string()),
+                ("search-endpoint", endpoint.to_string()),
+            ]),
+            Self::AiApiKey { profile } => Ok(vec![("ai-profile", profile.to_string())]),
         }
-        Ok(attributes)
+    }
+
+    #[cfg(test)]
+    fn attributes(self) -> Result<std::collections::HashMap<String, String>, KeyringError> {
+        let extra = self.extra_attributes()?;
+        let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        store_handle().scoped_attributes(self.kind(), &refs)
     }
 
     fn label(self) -> String {
@@ -388,26 +124,8 @@ impl SecretId<'_> {
     }
 }
 
-async fn search(link: &Link, id: SecretId<'_>) -> Result<Vec<String>, KeyringError> {
-    let reply = call(
-        &link.bus,
-        &link.collection,
-        COLLECTION_IFACE,
-        "SearchItems",
-        Some((id.attributes()?,).to_variant()),
-        "(ao)",
-    )
-    .await?;
-    let items = reply.child_value(0);
-    Ok((0..items.n_children())
-        .filter_map(|i| items.child_value(i).str().map(str::to_string))
-        .collect())
-}
-
 pub async fn available() -> Result<(), KeyringError> {
-    let link = open().await?;
-    link.close().await;
-    Ok(())
+    store_handle().available().await
 }
 
 pub async fn lookup(host: &str) -> Result<Option<Zeroizing<String>>, KeyringError> {
@@ -486,38 +204,9 @@ pub async fn lookup_ai_api_key(
 }
 
 async fn lookup_secret(id: SecretId<'_>) -> Result<Option<Zeroizing<String>>, KeyringError> {
-    let link = open().await?;
-    let found = lookup_in(&link, id).await;
-    link.close().await;
-    found
-}
-
-async fn lookup_in(
-    link: &Link,
-    id: SecretId<'_>,
-) -> Result<Option<Zeroizing<String>>, KeyringError> {
-    let Some(item) = search(link, id).await?.into_iter().next() else {
-        return Ok(None);
-    };
-    let reply = call(
-        &link.bus,
-        &item,
-        ITEM_IFACE,
-        "GetSecret",
-        Some((link.session.clone(),).to_variant()),
-        "((oayays))",
-    )
-    .await?;
-    let value: Zeroizing<Vec<u8>> = Zeroizing::new(
-        reply
-            .child_value(0)
-            .child_value(2)
-            .get()
-            .unwrap_or_default(),
-    );
-    Ok(Some(Zeroizing::new(
-        String::from_utf8_lossy(&value).into_owned(),
-    )))
+    let extra = id.extra_attributes()?;
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    store_handle().lookup_scoped(id.kind(), &refs).await
 }
 
 pub async fn store(host: &str, secret: &str) -> Result<(), KeyringError> {
@@ -559,47 +248,11 @@ pub async fn store_ai_api_key(
 }
 
 async fn store_secret(id: SecretId<'_>, secret: &str) -> Result<(), KeyringError> {
-    let link = open().await?;
-    let stored = store_in(&link, id, secret).await;
-    link.close().await;
-    stored
-}
-
-async fn store_in(link: &Link, id: SecretId<'_>, secret: &str) -> Result<(), KeyringError> {
-    let mut properties: HashMap<String, Variant> = HashMap::new();
-    properties.insert(
-        "org.freedesktop.Secret.Item.Label".into(),
-        id.label().to_variant(),
-    );
-    properties.insert(
-        "org.freedesktop.Secret.Item.Attributes".into(),
-        id.attributes()?.to_variant(),
-    );
-    let value = Zeroizing::new(secret.as_bytes().to_vec());
-    let secret = Variant::tuple_from_iter([
-        link.session.to_variant(),
-        Vec::<u8>::new().to_variant(),
-        value.to_vec().to_variant(),
-        "text/plain".to_variant(),
-    ]);
-    let reply = call(
-        &link.bus,
-        &link.collection,
-        COLLECTION_IFACE,
-        "CreateItem",
-        Some(Variant::tuple_from_iter([
-            properties.to_variant(),
-            secret,
-            true.to_variant(),
-        ])),
-        "(oo)",
-    )
-    .await?;
-    let prompt = path_at(&reply, 1);
-    if prompt != NONE_PATH {
-        run_prompt(&link.bus, &prompt).await?;
-    }
-    Ok(())
+    let extra = id.extra_attributes()?;
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    store_handle()
+        .store_scoped(id.kind(), &refs, &id.label(), secret)
+        .await
 }
 
 pub async fn remove(host: &str) -> Result<(), KeyringError> {
@@ -631,26 +284,16 @@ pub async fn remove_ai_api_key(profile: &korterm_ai::Profile) -> Result<(), Keyr
 }
 
 async fn remove_secret(id: SecretId<'_>) -> Result<(), KeyringError> {
-    let link = open().await?;
-    let removed = remove_in(&link, id).await;
-    link.close().await;
-    removed
-}
-
-async fn remove_in(link: &Link, id: SecretId<'_>) -> Result<(), KeyringError> {
-    for item in search(link, id).await? {
-        let reply = call(&link.bus, &item, ITEM_IFACE, "Delete", None, "(o)").await?;
-        let prompt = path_at(&reply, 0);
-        if prompt != NONE_PATH {
-            run_prompt(&link.bus, &prompt).await?;
-        }
-    }
-    Ok(())
+    let extra = id.extra_attributes()?;
+    let refs: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    store_handle().remove_scoped(id.kind(), &refs).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gtk4::glib;
+    use std::collections::HashMap;
 
     #[test]
     fn password_kinds_use_disjoint_attributes() {
@@ -839,22 +482,5 @@ mod tests {
             persisted,
             "fresh-process lookup failed (requires GNU timeout)"
         );
-    }
-
-    #[test]
-    fn a_missing_service_is_told_from_a_failing_one() {
-        let missing = glib::Error::new(
-            gio::DBusError::ServiceUnknown,
-            "The name org.freedesktop.secrets was not provided by any .service files",
-        );
-        assert!(classify(&missing).is_unavailable());
-        let refused = glib::Error::new(gio::DBusError::AccessDenied, "denied");
-        assert!(!classify(&refused).is_unavailable());
-    }
-
-    #[test]
-    fn object_paths_are_checked() {
-        assert!(object_path("/org/freedesktop/secrets/aliases/default").is_ok());
-        assert!(object_path("not a path").is_err());
     }
 }

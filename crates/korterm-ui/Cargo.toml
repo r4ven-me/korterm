@@ -20,7 +20,6 @@ korterm-quick = { path = "../korterm-quick" }
 korterm-record = { path = "../korterm-record" }
 korterm-render = { path = "../korterm-render" }
 korterm-ssh = { path = "../korterm-ssh" }
-ksni = { version = "0.3.6", features = ["blocking"] }
 libc = "0.2"
 libloading = "0.9"
 serde = { version = "1", features = ["derive"] }

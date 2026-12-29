@@ -1,4 +1,4 @@
-//! Embedded Tabler icons and the shared host/quick-command icon picker.
+//! KorTerm icon roles, custom session icon resource, and picker backed by `kor_ui::icons`.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -7,23 +7,15 @@ use std::sync::OnceLock;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
-const RESOURCE_PATH: &str = "/me/r4ven/KorTerm/icons";
-const CATALOG_PATH: &str = "/me/r4ven/KorTerm/tabler/icons.tsv";
-#[cfg(test)]
-const ICON_RESOURCE_DIR: &str = "/me/r4ven/KorTerm/icons/scalable/actions";
-const ICON_PREFIX: &str = "korterm-tabler-";
-const ICON_SUFFIX: &str = "-symbolic";
+pub use kor_ui::icons::{contains, named_image, set_interface_scale, themed_name};
 
-const STYLE: &str = r#"
-/* Only opted-in roles control size; nested images use the same role as direct children. */
-image.korterm-icon-toolbar, image.korterm-icon-action {
-    -gtk-icon-size: 22px;
-}
-image.korterm-icon-compact { -gtk-icon-size: 16px; }
-image.korterm-icon-host { -gtk-icon-size: 28px; }
-image.korterm-icon-picker { -gtk-icon-size: 30px; }
-image.korterm-icon { opacity: 1; }
-image.korterm-icon:disabled { opacity: 0.45; }
+const CUSTOM_RESOURCE_PATH: &str = "/me/r4ven/KorTerm/icons";
+#[cfg(test)]
+const CUSTOM_ICON_RESOURCE_DIR: &str = "/me/r4ven/KorTerm/icons/scalable/actions";
+#[cfg(test)]
+const KORKIT_ICON_RESOURCE_DIR: &str = "/me/r4ven/KorKit/icons/scalable/actions";
+
+const PICKER_STYLE: &str = r#"
 .icon-tile {
     border: 1px solid transparent;
     border-radius: 8px;
@@ -37,81 +29,35 @@ image.korterm-icon:disabled { opacity: 0.45; }
 }
 "#;
 
-#[derive(Debug)]
-struct Icon {
-    name: String,
-    search: String,
-}
-
-static REGISTERED: OnceLock<()> = OnceLock::new();
-static CATALOG: OnceLock<Vec<Icon>> = OnceLock::new();
-
-thread_local! {
-    static INTERFACE_SCALE: std::cell::Cell<u32> = const { std::cell::Cell::new(100) };
-}
+static CUSTOM_REGISTERED: OnceLock<()> = OnceLock::new();
 
 type Chosen = Rc<RefCell<Option<Box<dyn FnOnce(Option<String>)>>>>;
 
-fn register_resources() {
-    REGISTERED.get_or_init(|| {
-        let bytes =
-            glib::Bytes::from_static(include_bytes!("../resources/korterm-icons.gresource"));
-        let resource = gio::Resource::from_data(&bytes)
-            .expect("failed to load the embedded Tabler icon resources");
+fn register_custom_resources() {
+    CUSTOM_REGISTERED.get_or_init(|| {
+        let bytes = glib::Bytes::from_static(include_bytes!(
+            "../resources/korterm-custom-icons.gresource"
+        ));
+        let resource =
+            gio::Resource::from_data(&bytes).expect("failed to load KorTerm custom icon resources");
         gio::resources_register(&resource);
     });
 }
 
-/// Registers the resource bundle and its icon-theme path. Call after GTK has a display.
+/// Registers KorKit's Tabler icons, KorTerm's custom icons, role sizing CSS, and picker styles.
+/// Call after GTK has a display.
 pub fn init() {
-    register_resources();
+    kor_ui::icons::init();
+    register_custom_resources();
     let display = gdk::Display::default().expect("GTK has no default display");
-    gtk4::IconTheme::for_display(&display).add_resource_path(RESOURCE_PATH);
+    gtk4::IconTheme::for_display(&display).add_resource_path(CUSTOM_RESOURCE_PATH);
     let provider = gtk4::CssProvider::new();
-    provider.load_from_data(STYLE);
+    provider.load_from_data(PICKER_STYLE);
     gtk4::style_context_add_provider_for_display(
         &display,
         &provider,
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
-}
-
-fn catalog() -> &'static [Icon] {
-    register_resources();
-    CATALOG.get_or_init(|| {
-        let bytes = gio::resources_lookup_data(CATALOG_PATH, gio::ResourceLookupFlags::NONE)
-            .expect("embedded Tabler icon catalog is missing");
-        let text =
-            std::str::from_utf8(bytes.as_ref()).expect("embedded Tabler icon catalog is not UTF-8");
-        text.lines()
-            .filter_map(|line| {
-                let (name, search) = line.split_once('\t')?;
-                Some(Icon {
-                    name: name.to_string(),
-                    search: search.to_string(),
-                })
-            })
-            .collect()
-    })
-}
-
-/// Whether an identifier belongs to the bundled, pinned Tabler catalog.
-pub fn contains(icon: &str) -> bool {
-    catalog()
-        .binary_search_by_key(&icon, |entry| entry.name.as_str())
-        .is_ok()
-}
-
-fn themed_name(icon: &str) -> Option<String> {
-    contains(icon).then(|| format!("{ICON_PREFIX}{icon}{ICON_SUFFIX}"))
-}
-
-fn preservable_unknown(icon: &str) -> bool {
-    !icon.is_empty()
-        && icon.len() <= 128
-        && icon
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -124,87 +70,38 @@ pub enum Role {
 }
 
 impl Role {
+    fn into_kor(self) -> kor_ui::icons::Role {
+        match self {
+            Self::Compact => kor_ui::icons::Role::Compact,
+            Self::Toolbar => kor_ui::icons::Role::Toolbar,
+            Self::Action => kor_ui::icons::Role::Action,
+            Self::Host => kor_ui::icons::Role::Card,
+            Self::Picker => kor_ui::icons::Role::Picker,
+        }
+    }
+
+    #[cfg(test)]
     fn size(self) -> i32 {
-        match self {
-            Self::Compact => 16,
-            Self::Toolbar | Self::Action => 22,
-            Self::Host => 28,
-            Self::Picker => 30,
-        }
+        self.into_kor().size()
     }
 
+    #[cfg(test)]
     fn class(self) -> &'static str {
-        match self {
-            Self::Compact => "korterm-icon-compact",
-            Self::Toolbar => "korterm-icon-toolbar",
-            Self::Action => "korterm-icon-action",
-            Self::Host => "korterm-icon-host",
-            Self::Picker => "korterm-icon-picker",
-        }
+        self.into_kor().class()
     }
 
+    #[cfg(test)]
     fn scaled_size(self, percent: u32) -> i32 {
-        let percent = percent.clamp(100, 120);
-        ((self.size() * percent as i32) / 100).max(self.size())
+        self.into_kor().scaled_size(percent)
     }
 }
 
 pub fn apply_role(image: &gtk4::Image, role: Role) {
-    for old in [
-        Role::Compact,
-        Role::Toolbar,
-        Role::Action,
-        Role::Host,
-        Role::Picker,
-    ] {
-        image.remove_css_class(old.class());
-    }
-    image.add_css_class("korterm-icon");
-    image.add_css_class(role.class());
-    image.set_pixel_size(INTERFACE_SCALE.with(|scale| role.scaled_size(scale.get())));
-}
-
-/// Scales app-owned icon roles and updates images in windows that are already open.
-pub(crate) fn set_interface_scale(percent: u32) {
-    INTERFACE_SCALE.with(|scale| scale.set(percent));
-    for window in gtk4::Window::list_toplevels() {
-        update_role_images(&window);
-    }
-}
-
-fn update_role_images(widget: &gtk4::Widget) {
-    if let Some(image) = widget.downcast_ref::<gtk4::Image>() {
-        let role = [
-            Role::Compact,
-            Role::Toolbar,
-            Role::Action,
-            Role::Host,
-            Role::Picker,
-        ]
-        .into_iter()
-        .find(|role| image.has_css_class(role.class()));
-        if let Some(role) = role {
-            image.set_pixel_size(INTERFACE_SCALE.with(|scale| role.scaled_size(scale.get())));
-        }
-    }
-    let mut child = widget.first_child();
-    while let Some(current) = child {
-        child = current.next_sibling();
-        update_role_images(&current);
-    }
+    kor_ui::icons::apply_role(image, role.into_kor());
 }
 
 pub fn role_image(icon: &str, role: Role) -> Option<gtk4::Image> {
-    let image = image(icon, role.size())?;
-    apply_role(&image, role);
-    Some(image)
-}
-
-/// Creates an action image from a full icon-theme name, including non-catalog icons.
-pub fn named_image(name: &str) -> gtk4::Image {
-    let image = gtk4::Image::from_icon_name(name);
-    apply_role(&image, Role::Action);
-    image
+    kor_ui::icons::role_image(icon, role.into_kor())
 }
 
 /// Creates an icon-only button with the same size as nested action images.
@@ -314,7 +211,7 @@ pub fn pick(
         )
     ));
     let unknown = current
-        .filter(|icon| !contains(icon) && preservable_unknown(icon))
+        .filter(|icon| !contains(icon) && kor_ui::icons::preservable_unknown(icon))
         .map(str::to_string);
     if let Some(icon) = &unknown {
         source.append(&format!(
@@ -322,8 +219,8 @@ pub fn pick(
             crate::i18n::text("current unavailable icon", "текущий недоступный значок")
         ));
     }
-    for icon in catalog() {
-        source.append(&format!("{}\t{}", icon.name, icon.search));
+    for (name, search_terms) in kor_ui::icons::catalog_entries() {
+        source.append(&format!("{name}\t{search_terms}"));
     }
 
     let query = Rc::new(RefCell::new(Vec::<String>::new()));
@@ -394,7 +291,7 @@ pub fn pick(
         };
         // GridView переиспользует плитки. Нативная подсказка не добавляет дочерний popover.
         if value.is_empty() {
-            icon.set_icon_name(Some("korterm-tabler-circle-off-symbolic"));
+            icon.set_icon_name(Some("korkit-tabler-circle-off-symbolic"));
             label.set_text(crate::i18n::text("No icon", "Без значка"));
             tile.set_tooltip_text(Some(crate::i18n::text(
                 "Use no custom icon",
@@ -406,7 +303,7 @@ pub fn pick(
             label.set_text(&title);
             tile.set_tooltip_text(Some(&title));
         } else {
-            icon.set_icon_name(Some("korterm-tabler-alert-triangle-symbolic"));
+            icon.set_icon_name(Some("korkit-tabler-alert-triangle-symbolic"));
             let title = if crate::i18n::is_russian() {
                 format!("{value} (недоступен)")
             } else {
@@ -432,11 +329,8 @@ pub fn pick(
         .build();
     root.append(&scroller);
 
-    if let Some(current) = current.filter(|icon| contains(icon)) {
-        if let Ok(position) = catalog().binary_search_by_key(&current, |entry| entry.name.as_str())
-        {
-            selection.set_selected((position + 1) as u32);
-        }
+    if let Some(position) = current.and_then(kor_ui::icons::catalog_position) {
+        selection.set_selected((position + 1) as u32);
     } else if unknown.is_some() {
         selection.set_selected(1);
     } else {
@@ -598,12 +492,16 @@ mod tests {
             "sparkles",
             "menu-2",
         ] {
-            assert!(theme.has_icon(&format!("{ICON_PREFIX}{icon}{ICON_SUFFIX}")));
+            assert!(theme.has_icon(&format!(
+                "{}{icon}{}",
+                kor_ui::icons::ICON_PREFIX,
+                kor_ui::icons::ICON_SUFFIX
+            )));
         }
-        let image = named_image("korterm-tabler-copy-symbolic");
+        let image = named_image("korkit-tabler-copy-symbolic");
         assert_eq!(image.pixel_size(), Role::Action.size());
         assert!(image.has_css_class(Role::Action.class()));
-        let button = named_button("korterm-tabler-plus-symbolic");
+        let button = named_button("korkit-tabler-plus-symbolic");
         let child = button.child().unwrap().downcast::<gtk4::Image>().unwrap();
         assert_eq!(child.pixel_size(), Role::Toolbar.size());
         assert!(child.has_css_class(Role::Toolbar.class()));
@@ -630,15 +528,20 @@ mod tests {
         assert_eq!(legacy_role(22).unwrap().size(), 22);
         assert!(legacy_role(18).is_none());
         for role in [Role::Toolbar, Role::Action, Role::Host, Role::Picker] {
-            assert!(STYLE.contains(role.class()));
+            assert!(kor_ui::icons::ICON_ROLE_STYLE.contains(role.class()));
         }
-        assert!(!STYLE.contains("button > image"));
-        assert!(!STYLE.contains("color: #eceff4"));
+        assert!(!kor_ui::icons::ICON_ROLE_STYLE.contains("button > image"));
+        assert!(!kor_ui::icons::ICON_ROLE_STYLE.contains("@kor_"));
+        assert!(!PICKER_STYLE.contains("button > image"));
+        assert!(!PICKER_STYLE.contains("color: #eceff4"));
     }
 
     #[test]
     fn catalog_is_sorted_unique_and_has_expected_icons() {
-        assert!(catalog().windows(2).all(|pair| pair[0].name < pair[1].name));
+        let names: Vec<&str> = kor_ui::icons::catalog_entries()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
         for icon in ["database", "server", "terminal"] {
             assert!(contains(icon), "missing {icon}");
         }
@@ -646,14 +549,14 @@ mod tests {
 
     #[test]
     fn new_session_symbolic_icon_is_embedded() {
-        register_resources();
-        let path = format!("{ICON_RESOURCE_DIR}/korterm-terminal-plus-symbolic.svg");
+        register_custom_resources();
+        let path = format!("{CUSTOM_ICON_RESOURCE_DIR}/korterm-terminal-plus-symbolic.svg");
         assert!(gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).is_ok());
     }
 
     #[test]
     fn application_ui_icons_and_gtk_control_aliases_are_embedded() {
-        register_resources();
+        assert!(contains("alert-triangle"));
         for icon in [
             "alert-triangle",
             "arrow-down",
@@ -680,7 +583,6 @@ mod tests {
             "folder-plus",
             "folder-share",
             "icons",
-            "history",
             "info-circle",
             "key",
             "keyboard",
@@ -713,7 +615,7 @@ mod tests {
             "pan-end-symbolic-rtl",
             "pan-up-symbolic",
         ] {
-            let path = format!("{ICON_RESOURCE_DIR}/{alias}.svg");
+            let path = format!("{KORKIT_ICON_RESOURCE_DIR}/{alias}.svg");
             assert!(
                 gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).is_ok(),
                 "missing GTK control alias {alias}"
@@ -727,28 +629,27 @@ mod tests {
             assert!(!contains(icon));
             assert!(themed_name(icon).is_none());
         }
-        assert!(preservable_unknown("future-server-2"));
-        assert!(!preservable_unknown("../server"));
-        assert!(!preservable_unknown("server\tother"));
+        assert!(kor_ui::icons::preservable_unknown("future-server-2"));
+        assert!(!kor_ui::icons::preservable_unknown("../server"));
+        assert!(!kor_ui::icons::preservable_unknown("server\tother"));
     }
 
     #[test]
     fn every_catalog_entry_has_an_embedded_svg() {
-        register_resources();
-        for icon in catalog() {
+        for (name, _) in kor_ui::icons::catalog_entries() {
             let path = format!(
-                "{ICON_RESOURCE_DIR}/{ICON_PREFIX}{}{ICON_SUFFIX}.svg",
-                icon.name
+                "{KORKIT_ICON_RESOURCE_DIR}/{}{name}{}.svg",
+                kor_ui::icons::ICON_PREFIX,
+                kor_ui::icons::ICON_SUFFIX
             );
             assert!(
                 gio::resources_lookup_data(&path, gio::ResourceLookupFlags::NONE).is_ok(),
-                "missing resource for {}",
-                icon.name
+                "missing resource for {name}"
             );
         }
         for path in [
-            "/me/r4ven/KorTerm/tabler/LICENSE",
-            "/me/r4ven/KorTerm/tabler/VERSION",
+            "/me/r4ven/KorKit/tabler/LICENSE",
+            "/me/r4ven/KorKit/tabler/VERSION",
         ] {
             assert!(gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE).is_ok());
         }

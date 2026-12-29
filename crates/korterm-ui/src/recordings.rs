@@ -162,7 +162,7 @@ pub fn open(ui: &Rc<Ui>) {
         .build();
 
     let native_frame = crate::chrome_theme::native_frame();
-    let refresh = crate::tabler_icons::named_button("korterm-tabler-refresh-symbolic");
+    let refresh = crate::tabler_icons::named_button("korkit-tabler-refresh-symbolic");
     refresh.set_size_request(28, 28);
     let refresh_tip = text("Refresh", "Обновить");
     crate::chrome::set_tooltip(&refresh, refresh_tip);
@@ -478,7 +478,7 @@ fn row(
         status_label.add_css_class(class);
     }
 
-    let view = crate::tabler_icons::named_button("korterm-tabler-player-play-symbolic");
+    let view = crate::tabler_icons::named_button("korkit-tabler-player-play-symbolic");
     view.set_size_request(28, 28);
     let view_tip = text(
         "Read-only playback — Space: pause/resume, R: restart",
@@ -486,7 +486,7 @@ fn row(
     );
     crate::chrome::set_tooltip(&view, view_tip);
     view.update_property(&[gtk4::accessible::Property::Label(view_tip)]);
-    let delete = crate::tabler_icons::named_button("korterm-tabler-trash-symbolic");
+    let delete = crate::tabler_icons::named_button("korkit-tabler-trash-symbolic");
     delete.set_size_request(28, 28);
     let delete_tip = text("Delete…", "Удалить…");
     crate::chrome::set_tooltip(&delete, delete_tip);

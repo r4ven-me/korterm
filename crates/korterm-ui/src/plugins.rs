@@ -126,7 +126,7 @@ pub fn page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
         toggle.set_valign(gtk4::Align::Center);
         toggle.update_property(&[gtk4::accessible::Property::Label(plugin_title)]);
 
-        let gear = crate::tabler_icons::named_button("korterm-tabler-settings-symbolic");
+        let gear = crate::tabler_icons::named_button("korkit-tabler-settings-symbolic");
         gear.add_css_class("flat");
         gear.set_size_request(28, 28);
         gear.set_valign(gtk4::Align::Center);
@@ -1525,15 +1525,15 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         button
     };
     let add = button(
-        "korterm-tabler-plus-symbolic",
+        "korkit-tabler-plus-symbolic",
         text("Add a command", "Добавить команду"),
     );
     let change = button(
-        "korterm-tabler-edit-symbolic",
+        "korkit-tabler-edit-symbolic",
         text("Edit the command", "Изменить команду"),
     );
     let copy = button(
-        "korterm-tabler-copy-symbolic",
+        "korkit-tabler-copy-symbolic",
         text("Duplicate the command", "Дублировать команду"),
     );
     let visibility =
@@ -1555,7 +1555,7 @@ fn configure_quick(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Widget {
         label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     }
     let delete = button(
-        "korterm-tabler-trash-symbolic",
+        "korkit-tabler-trash-symbolic",
         text("Delete from list", "Полностью удалить из списка"),
     );
     let tools = gtk4::Box::new(gtk4::Orientation::Vertical, 4);

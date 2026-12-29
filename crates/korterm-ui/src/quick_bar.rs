@@ -414,7 +414,7 @@ impl QuickBar {
 
         // The list is parented to the terminal column instead of this button so its shortcut
         // works even while the bar is hidden.
-        let all = tabler_icons::named_button("korterm-tabler-list-symbolic");
+        let all = tabler_icons::named_button("korkit-tabler-list-symbolic");
         all.add_css_class("flat");
         all.add_css_class("quick-list-button");
         all.add_css_class("quick-bar-button");
@@ -468,7 +468,7 @@ impl QuickBar {
         add.add_css_class("flat");
         {
             let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-            row.append(&tabler_icons::named_image("korterm-tabler-plus-symbolic"));
+            row.append(&tabler_icons::named_image("korkit-tabler-plus-symbolic"));
             row.append(&gtk4::Label::new(Some(text(
                 "Add command…",
                 "Добавить команду…",
@@ -699,12 +699,12 @@ impl QuickBar {
                     let items = vec![
                         item(
                             text("Add command…", "Добавить команду…"),
-                            "korterm-tabler-plus-symbolic",
+                            "korkit-tabler-plus-symbolic",
                             bind(&inner, new_command),
                         ),
                         item(
                             text("New group…", "Новая группа…"),
-                            "korterm-tabler-folder-plus-symbolic",
+                            "korkit-tabler-folder-plus-symbolic",
                             bind(&inner, new_group),
                         ),
                     ];
@@ -947,7 +947,7 @@ fn give_back_focus(inner: &Rc<Inner>) {
 }
 
 fn list_size_controls(scroll: &gtk4::ScrolledWindow) -> (gtk4::Button, gtk4::Box) {
-    let button = tabler_icons::named_button("korterm-tabler-grip-horizontal-symbolic");
+    let button = tabler_icons::named_button("korkit-tabler-grip-horizontal-symbolic");
     let label = text("Resize command list", "Изменить размер списка команд");
     button.add_css_class("flat");
     button.set_size_request(28, 28);
@@ -2481,11 +2481,11 @@ fn group_button(
         .icon
         .as_deref()
         .and_then(|icon| tabler_icons::role_image(icon, tabler_icons::Role::Toolbar))
-        .unwrap_or_else(|| tabler_icons::named_image("korterm-tabler-folder-symbolic"));
+        .unwrap_or_else(|| tabler_icons::named_image("korkit-tabler-folder-symbolic"));
     row.append(&icon);
     row.append(&label);
     row.append(&tabler_icons::named_image(
-        "korterm-tabler-chevron-up-symbolic",
+        "korkit-tabler-chevron-up-symbolic",
     ));
     let button = gtk4::MenuButton::new();
     button.set_direction(gtk4::ArrowType::Up);
@@ -2976,7 +2976,7 @@ fn make_list_row(
     let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
     column.set_hexpand(true);
     content.append(&column);
-    let more = tabler_icons::named_button("korterm-tabler-dots-vertical-symbolic");
+    let more = tabler_icons::named_button("korkit-tabler-dots-vertical-symbolic");
     more.add_css_class("flat");
     more.set_size_request(28, 28);
     more.set_valign(gtk4::Align::Center);
@@ -3323,7 +3323,7 @@ fn command_menu(
     let mut items = vec![
         item(
             text("Run", "Запустить"),
-            "korterm-tabler-player-play-symbolic",
+            "korkit-tabler-player-play-symbolic",
             bind(inner, move |inner| {
                 let owner = run_owner.as_ref().and_then(glib::WeakRef::upgrade);
                 activate_expected_command(inner, location, &run_command, Send::Run, owner.as_ref())
@@ -3331,7 +3331,7 @@ fn command_menu(
         ),
         item(
             text("Type without Enter", "Ввести без Enter"),
-            "korterm-tabler-keyboard-symbolic",
+            "korkit-tabler-keyboard-symbolic",
             bind(inner, move |inner| {
                 let owner = type_owner.as_ref().and_then(glib::WeakRef::upgrade);
                 activate_expected_command(
@@ -3346,17 +3346,17 @@ fn command_menu(
         MenuItem::Separator,
         item(
             text("Edit…", "Изменить…"),
-            "korterm-tabler-edit-symbolic",
+            "korkit-tabler-edit-symbolic",
             close_owner_then(on(edit_command)),
         ),
         item(
             text("Set icon…", "Выбрать значок…"),
-            "korterm-tabler-icons-symbolic",
+            "korkit-tabler-icons-symbolic",
             close_owner_then(on(set_command_icon)),
         ),
         item(
             text("Duplicate", "Дублировать"),
-            "korterm-tabler-copy-symbolic",
+            "korkit-tabler-copy-symbolic",
             on(|inner, location, command| {
                 change_at(inner, location, command, |list, at| {
                     list.duplicate_command(at)
@@ -3370,7 +3370,7 @@ fn command_menu(
         let parent = parent.downgrade();
         items.push(item(
             text("Move to group…", "Переместить в группу…"),
-            "korterm-tabler-folder-symbolic",
+            "korkit-tabler-folder-symbolic",
             Rc::new(move || {
                 if let (Some(inner), Some(parent)) = (weak.upgrade(), parent.upgrade()) {
                     move_to_group_menu(&inner, &parent, x, y, location, &command);
@@ -3381,12 +3381,12 @@ fn command_menu(
     items.push(MenuItem::Separator);
     items.push(item(
         text("Add command…", "Добавить команду…"),
-        "korterm-tabler-plus-symbolic",
+        "korkit-tabler-plus-symbolic",
         close_owner_then(bind(inner, new_command)),
     ));
     items.push(item(
         text("New group…", "Новая группа…"),
-        "korterm-tabler-folder-plus-symbolic",
+        "korkit-tabler-folder-plus-symbolic",
         close_owner_then(bind(inner, new_group)),
     ));
     items.push(MenuItem::Separator);
@@ -3396,7 +3396,7 @@ fn command_menu(
         } else {
             text("Remove from bar", "Убрать с панели")
         },
-        "korterm-tabler-list-symbolic",
+        "korkit-tabler-list-symbolic",
         on(|inner, location, command| {
             change_at(inner, location, command, |list, at| {
                 list.set_hidden_from_bar(at, !command.hidden_from_bar)
@@ -3405,7 +3405,7 @@ fn command_menu(
     ));
     items.push(danger(
         text("Delete from list…", "Полностью удалить из списка…"),
-        "korterm-tabler-trash-symbolic",
+        "korkit-tabler-trash-symbolic",
         close_owner_then(on(delete_command)),
     ));
     popup_menu_owned(parent, x, y, items, owner);
@@ -3508,7 +3508,7 @@ fn move_to_group_menu(
         let target = name.clone();
         items.push(item(
             &name,
-            "korterm-tabler-folder-symbolic",
+            "korkit-tabler-folder-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     change_at(&inner, location, &command, |list, at| {
@@ -3540,7 +3540,7 @@ fn move_to_group_menu(
         let command = command.clone();
         items.push(item(
             text("No group", "Без группы"),
-            "korterm-tabler-circle-off-symbolic",
+            "korkit-tabler-circle-off-symbolic",
             Rc::new(move || {
                 if let Some(inner) = weak.upgrade() {
                     change_at(&inner, location, &command, |list, at| {
@@ -3553,7 +3553,7 @@ fn move_to_group_menu(
     if items.is_empty() {
         items.push(item(
             text("No other groups yet", "Других групп пока нет"),
-            "korterm-tabler-info-circle-symbolic",
+            "korkit-tabler-info-circle-symbolic",
             Rc::new(|| {}),
         ));
     }
@@ -3630,23 +3630,23 @@ fn group_menu(
     let items = vec![
         item(
             text("Add command…", "Добавить команду…"),
-            "korterm-tabler-plus-symbolic",
+            "korkit-tabler-plus-symbolic",
             add,
         ),
         item(
             text("Rename group…", "Переименовать группу…"),
-            "korterm-tabler-edit-symbolic",
+            "korkit-tabler-edit-symbolic",
             rename,
         ),
         item(
             text("Set icon…", "Выбрать значок…"),
-            "korterm-tabler-icons-symbolic",
+            "korkit-tabler-icons-symbolic",
             icon,
         ),
         MenuItem::Separator,
         danger(
             text("Delete group…", "Удалить группу…"),
-            "korterm-tabler-trash-symbolic",
+            "korkit-tabler-trash-symbolic",
             delete,
         ),
     ];
@@ -4622,9 +4622,9 @@ mod tests {
 
         // Group images keep a folder fallback and use the shared icon size.
         for (icon, expected) in [
-            (None, "korterm-tabler-folder-symbolic"),
-            (Some("server"), "korterm-tabler-server-symbolic"),
-            (Some("unknown-icon"), "korterm-tabler-folder-symbolic"),
+            (None, "korkit-tabler-folder-symbolic"),
+            (Some("server"), "korkit-tabler-server-symbolic"),
+            (Some("unknown-icon"), "korkit-tabler-folder-symbolic"),
         ] {
             let group = korterm_quick::Group {
                 name: "Full group name".into(),
@@ -4646,10 +4646,10 @@ mod tests {
                     .unwrap()
                     .icon_name()
                     .as_deref(),
-                Some("korterm-tabler-chevron-up-symbolic")
+                Some("korkit-tabler-chevron-up-symbolic")
             );
             assert!(gtk4::IconTheme::for_display(&WidgetExt::display(&button))
-                .has_icon("korterm-tabler-chevron-up-symbolic"));
+                .has_icon("korkit-tabler-chevron-up-symbolic"));
             assert_eq!(button.direction(), gtk4::ArrowType::Up);
             assert_eq!(
                 button.popover().unwrap().position(),
@@ -5245,12 +5245,12 @@ mod tests {
                 .iter()
                 .filter_map(|item| match item {
                     Item::Group(group) => Some((
-                        format!("korterm-tabler-{}-symbolic", group.icon.as_deref().unwrap()),
+                        format!("korkit-tabler-{}-symbolic", group.icon.as_deref().unwrap()),
                         group
                             .commands
                             .iter()
                             .map(|cmd| {
-                                format!("korterm-tabler-{}-symbolic", cmd.icon.as_deref().unwrap())
+                                format!("korkit-tabler-{}-symbolic", cmd.icon.as_deref().unwrap())
                             })
                             .collect::<Vec<_>>(),
                     )),
@@ -5262,7 +5262,7 @@ mod tests {
                 .iter()
                 .filter_map(|item| match item {
                     Item::Command(cmd) => Some(format!(
-                        "korterm-tabler-{}-symbolic",
+                        "korkit-tabler-{}-symbolic",
                         cmd.icon.as_deref().unwrap()
                     )),
                     Item::Group(_) => None,

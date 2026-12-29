@@ -869,7 +869,7 @@ fn build_host_dialog(form: HostForm) -> gtk4::Window {
     );
     let pick = gtk4::MenuButton::new();
     pick.set_child(Some(&crate::tabler_icons::named_image(
-        "korterm-tabler-chevron-down-symbolic",
+        "korkit-tabler-chevron-down-symbolic",
     )));
     crate::chrome::set_tooltip(&pick, text("Existing groups", "Существующие группы"));
     pick.set_sensitive(!groups.is_empty());

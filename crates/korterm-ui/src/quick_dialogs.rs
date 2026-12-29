@@ -420,7 +420,7 @@ pub fn editor(form: CommandForm) {
     let copy = gtk4::Button::new();
     copy.add_css_class("korterm-copy-button");
     let copy_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let copy_icon = crate::tabler_icons::named_image("korterm-tabler-copy-symbolic");
+    let copy_icon = crate::tabler_icons::named_image("korkit-tabler-copy-symbolic");
     copy_icon.set_pixel_size(14);
     let copy_text = gtk4::Label::new(Some(text("Copy", "Копировать")));
     copy_content.append(&copy_icon);

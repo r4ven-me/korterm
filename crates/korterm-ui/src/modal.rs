@@ -1116,8 +1116,8 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Start);
     let badge_icon = crate::tabler_icons::named_image(match spec.style {
-        ConfirmStyle::Primary => "korterm-tabler-alert-triangle-symbolic",
-        ConfirmStyle::Destructive => "korterm-tabler-trash-symbolic",
+        ConfirmStyle::Primary => "korkit-tabler-alert-triangle-symbolic",
+        ConfirmStyle::Destructive => "korkit-tabler-trash-symbolic",
     });
     badge_icon.set_pixel_size(18);
     badge_icon.set_halign(gtk4::Align::Center);
@@ -1466,7 +1466,7 @@ pub(crate) fn alert(parent: Option<&gtk4::Window>, title: &str, detail: &str) {
     badge.set_hexpand(false);
     badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Start);
-    let badge_icon = crate::tabler_icons::named_image("korterm-tabler-alert-triangle-symbolic");
+    let badge_icon = crate::tabler_icons::named_image("korkit-tabler-alert-triangle-symbolic");
     badge_icon.set_pixel_size(18);
     badge_icon.set_halign(gtk4::Align::Center);
     badge_icon.set_valign(gtk4::Align::Center);

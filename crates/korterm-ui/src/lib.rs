@@ -1175,10 +1175,13 @@ pub fn run(
                 return glib::ControlFlow::Break;
             };
             for _ in 0..16 {
-                let command = match tray_rx.try_recv() {
-                    Ok(command) => command,
+                let action = match tray_rx.try_recv() {
+                    Ok(action) => action,
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
+                };
+                let Some(command) = tray::Command::from_action(action) else {
+                    continue;
                 };
                 // Tray commands act on the first window.
                 let ui = windows.borrow().first().cloned();

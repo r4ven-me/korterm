@@ -1233,7 +1233,7 @@ fn build_card(
     badge.set_hexpand(false);
     badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Center);
-    let badge_icon = crate::tabler_icons::named_image("korterm-tabler-terminal-2-symbolic");
+    let badge_icon = crate::tabler_icons::named_image("korkit-tabler-terminal-2-symbolic");
     badge_icon.set_pixel_size(18);
     badge_icon.set_hexpand(true);
     badge_icon.set_halign(gtk4::Align::Center);
@@ -1264,7 +1264,7 @@ fn build_card(
         let target_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         target_row.add_css_class("confirm-target-pill");
         target_row.set_halign(gtk4::Align::Start);
-        let dot_icon = crate::tabler_icons::named_image("korterm-tabler-terminal-symbolic");
+        let dot_icon = crate::tabler_icons::named_image("korkit-tabler-terminal-symbolic");
         dot_icon.set_pixel_size(13);
         target_row.append(&dot_icon);
         let target_label = gtk4::Label::new(Some(&format!("\u{202d}{target_line}\u{202c}")));
@@ -1296,7 +1296,7 @@ fn build_card(
     let copy = gtk4::Button::new();
     copy.add_css_class("confirm-copy-button");
     let copy_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-    let copy_icon = crate::tabler_icons::named_image("korterm-tabler-copy-symbolic");
+    let copy_icon = crate::tabler_icons::named_image("korkit-tabler-copy-symbolic");
     copy_icon.set_pixel_size(14);
     let copy_text = gtk4::Label::new(Some(text("Copy", "Копировать")));
     copy_content.append(&copy_icon);
@@ -1428,7 +1428,7 @@ fn build_card(
     run.add_css_class("suggested-action");
     let run_content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     run_content.set_halign(gtk4::Align::Center);
-    let run_icon = crate::tabler_icons::named_image("korterm-tabler-player-play-symbolic");
+    let run_icon = crate::tabler_icons::named_image("korkit-tabler-player-play-symbolic");
     run_icon.set_pixel_size(14);
     run_content.append(&run_icon);
     run_content.append(&gtk4::Label::new(Some(text("Run", "Запустить"))));

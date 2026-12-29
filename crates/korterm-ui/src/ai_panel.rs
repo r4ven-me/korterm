@@ -858,7 +858,7 @@ impl AiPanel {
         chat_picker.set_list_factory(Some(&dropdown_label_factory(-1, Some(48))));
         chat_picker.set_tooltip_text(Some(text("Conversations", "Диалоги")));
         chat_header.append(&chat_picker);
-        let new_chat = crate::tabler_icons::named_button("korterm-tabler-plus-symbolic");
+        let new_chat = crate::tabler_icons::named_button("korkit-tabler-plus-symbolic");
         new_chat.add_css_class("flat");
         new_chat.update_property(&[gtk4::accessible::Property::Label(text(
             "New conversation",
@@ -960,7 +960,7 @@ impl AiPanel {
         conversation_menu.set_child(Some(&menu_stack));
         let manage = gtk4::MenuButton::new();
         manage.set_child(Some(&crate::tabler_icons::named_image(
-            "korterm-tabler-history-symbolic",
+            "korkit-tabler-history-symbolic",
         )));
         manage.add_css_class("flat");
         manage.update_property(&[gtk4::accessible::Property::Label(text(
@@ -1000,7 +1000,7 @@ impl AiPanel {
         profile_picker.add_css_class("ai-profile-picker");
         profile_picker.add_css_class("ai-picker");
         header.append(&profile_picker);
-        let rebind = crate::tabler_icons::named_button("korterm-tabler-refresh-symbolic");
+        let rebind = crate::tabler_icons::named_button("korkit-tabler-refresh-symbolic");
         rebind.add_css_class("flat");
         rebind.update_property(&[gtk4::accessible::Property::Label(text(
             "Read the focused pane from now on",
@@ -1137,11 +1137,11 @@ impl AiPanel {
 
         let capture_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         let capture_start = attachment_button(
-            "korterm-tabler-player-play-symbolic",
+            "korkit-tabler-player-play-symbolic",
             text("Start capture", "Начать захват"),
         );
         let capture_stop = attachment_button(
-            "korterm-tabler-player-stop-symbolic",
+            "korkit-tabler-player-stop-symbolic",
             text("Stop capture", "Завершить захват"),
         );
         capture_start.add_css_class("flat");
@@ -1164,7 +1164,7 @@ impl AiPanel {
         let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
         buttons.add_css_class("ai-toolbar");
         let attach_visible = attachment_button(
-            "korterm-tabler-device-desktop-symbolic",
+            "korkit-tabler-device-desktop-symbolic",
             text("Analyze screen", "Разобрать экран"),
         );
         attach_visible.add_css_class("flat");
@@ -1174,7 +1174,7 @@ impl AiPanel {
         )));
         buttons.append(&attach_visible);
         let attach_selection = attachment_button(
-            "korterm-tabler-select-all-symbolic",
+            "korkit-tabler-select-all-symbolic",
             text("Explain selection", "Объяснить выделенное"),
         );
         attach_selection.add_css_class("flat");
@@ -2922,7 +2922,7 @@ impl Inner {
                 },
             ));
             actions.append(&view);
-            let delete = crate::tabler_icons::named_button("korterm-tabler-trash-symbolic");
+            let delete = crate::tabler_icons::named_button("korkit-tabler-trash-symbolic");
             delete.add_css_class("flat");
             delete.set_tooltip_text(Some(text(
                 "Delete saved conversation",
@@ -3368,7 +3368,7 @@ impl Inner {
                     inner.edit_attachment(index);
                 }
             });
-            let remove = crate::tabler_icons::named_button("korterm-tabler-x-symbolic");
+            let remove = crate::tabler_icons::named_button("korkit-tabler-x-symbolic");
             remove.add_css_class("flat");
             remove.add_css_class("close-action");
             crate::chrome::set_tooltip(&remove, text("Remove attachment", "Удалить вложение"));
@@ -5221,7 +5221,7 @@ impl Inner {
         block.add_css_class("ai-message-assistant");
         let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         caption_row.set_halign(gtk4::Align::Center);
-        let icon = gtk4::Image::from_icon_name("korterm-tabler-sparkles-symbolic");
+        let icon = gtk4::Image::from_icon_name("korkit-tabler-sparkles-symbolic");
         icon.set_pixel_size(14);
         caption_row.append(&icon);
         let caption_label = gtk4::Label::new(Some(text("Assistant", "Помощник")));
@@ -5278,7 +5278,7 @@ impl Inner {
             block.add_css_class("ai-message-user");
             let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
             caption_row.set_halign(gtk4::Align::Center);
-            let icon = gtk4::Image::from_icon_name("korterm-tabler-user-symbolic");
+            let icon = gtk4::Image::from_icon_name("korkit-tabler-user-symbolic");
             icon.set_pixel_size(14);
             caption_row.append(&icon);
             let caption_label = gtk4::Label::new(Some(text("You", "Вы")));

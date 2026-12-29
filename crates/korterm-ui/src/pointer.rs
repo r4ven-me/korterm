@@ -1073,7 +1073,7 @@ fn prompt_entries(prompts: &[korterm_ai::prompts::Prompt]) -> Vec<ContextEntry> 
         .enumerate()
         .map(|(index, prompt)| ContextItem {
             label: prompt.title.clone(),
-            icon: "korterm-tabler-sparkles-symbolic",
+            icon: "korkit-tabler-sparkles-symbolic",
             action: format!("win.ai-prompt-{index}"),
             active: false,
         })
@@ -1092,41 +1092,41 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
     let mut items = vec![
         context_item(
             crate::i18n::text("Copy", "Копировать"),
-            "korterm-tabler-copy-symbolic",
+            "korkit-tabler-copy-symbolic",
             "win.copy",
         ),
         context_item(
             crate::i18n::text("Paste", "Вставить"),
-            "korterm-tabler-clipboard-symbolic",
+            "korkit-tabler-clipboard-symbolic",
             "win.paste",
         ),
         context_item(
             crate::i18n::text("Select All", "Выделить всё"),
-            "korterm-tabler-select-all-symbolic",
+            "korkit-tabler-select-all-symbolic",
             "win.select-all",
         ),
     ];
     if !terminal.borrow().session().is_replay() {
         items.push(context_item(
             crate::i18n::text("Clear scrollback", "Очистить историю"),
-            "korterm-tabler-clear-all-symbolic",
+            "korkit-tabler-clear-all-symbolic",
             "win.clear-scrollback",
         ));
     }
     items.extend([
         context_item(
             crate::i18n::text("New tab", "Новая вкладка"),
-            "korterm-tabler-square-plus-symbolic",
+            "korkit-tabler-square-plus-symbolic",
             "win.new-tab",
         ),
         context_item(
             crate::i18n::text("Split one above another", "Разделить по вертикали"),
-            "korterm-tabler-layout-rows-symbolic",
+            "korkit-tabler-layout-rows-symbolic",
             "win.split-stack",
         ),
         context_item(
             crate::i18n::text("Split side by side", "Разделить по горизонтали"),
-            "korterm-tabler-columns-2-symbolic",
+            "korkit-tabler-columns-2-symbolic",
             "win.split-side",
         ),
     ]);
@@ -1135,28 +1135,28 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
         (
             "Swap pane up",
             "Переместить панель вверх",
-            "korterm-tabler-arrow-up-symbolic",
+            "korkit-tabler-arrow-up-symbolic",
             "win.swap-pane-up",
             crate::layout::Side::Top,
         ),
         (
             "Swap pane down",
             "Переместить панель вниз",
-            "korterm-tabler-arrow-down-symbolic",
+            "korkit-tabler-arrow-down-symbolic",
             "win.swap-pane-down",
             crate::layout::Side::Bottom,
         ),
         (
             "Swap pane left",
             "Переместить панель влево",
-            "korterm-tabler-arrow-left-symbolic",
+            "korkit-tabler-arrow-left-symbolic",
             "win.swap-pane-left",
             crate::layout::Side::Left,
         ),
         (
             "Swap pane right",
             "Переместить панель вправо",
-            "korterm-tabler-arrow-right-symbolic",
+            "korkit-tabler-arrow-right-symbolic",
             "win.swap-pane-right",
             crate::layout::Side::Right,
         ),
@@ -1173,7 +1173,7 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
     if crate::has_several_panes(&terminal.borrow()) {
         items.push(context_item(
             crate::i18n::text("Kill pane", "Завершить панель"),
-            "korterm-tabler-skull-symbolic",
+            "korkit-tabler-skull-symbolic",
             "win.kill-pane",
         ));
     }
@@ -1188,12 +1188,12 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
     if ai_selection {
         items.push(context_item(
             crate::i18n::text("Add to AI chat", "Добавить в AI-диалог"),
-            "korterm-tabler-sparkles-symbolic",
+            "korkit-tabler-sparkles-symbolic",
             "win.ai-add-selection",
         ));
         items.push(context_item(
             crate::i18n::text("Save commands with AI", "Сохранить команды через AI"),
-            "korterm-tabler-device-floppy-symbolic",
+            "korkit-tabler-device-floppy-symbolic",
             "win.ai-save-selection-commands",
         ));
         let prompts = crate::settings::config_dir()
@@ -1206,7 +1206,7 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
     }
     items.push(context_item(
         crate::i18n::text("Preferences…", "Настройки…"),
-        "korterm-tabler-settings-symbolic",
+        "korkit-tabler-settings-symbolic",
         "win.preferences",
     ));
     items
@@ -1271,7 +1271,7 @@ fn fill_context_menu(menu: &gtk4::Popover, window: &gtk4::ApplicationWindow, ter
                 label.set_hexpand(true);
                 row.append(&label);
                 row.append(&crate::tabler_icons::named_image(
-                    "korterm-tabler-chevron-right-symbolic",
+                    "korkit-tabler-chevron-right-symbolic",
                 ));
                 button.set_child(Some(&row));
 

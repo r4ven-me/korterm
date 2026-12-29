@@ -201,14 +201,14 @@ impl Bar {
             crate::i18n::text("Regular expression", "Регулярное выражение"),
         );
         let previous = flat_button(
-            "korterm-tabler-arrow-up-symbolic",
+            "korkit-tabler-arrow-up-symbolic",
             crate::i18n::text(
                 "Previous match (Shift+Enter)",
                 "Предыдущее совпадение (Shift+Enter)",
             ),
         );
         let next = flat_button(
-            "korterm-tabler-arrow-down-symbolic",
+            "korkit-tabler-arrow-down-symbolic",
             crate::i18n::text("Next match (Enter)", "Следующее совпадение (Enter)"),
         );
         let status = gtk4::Label::new(None);
@@ -216,7 +216,7 @@ impl Bar {
         status.set_width_chars(16);
         status.set_xalign(0.0);
         let close = flat_button(
-            "korterm-tabler-x-symbolic",
+            "korkit-tabler-x-symbolic",
             crate::i18n::text("Close (Escape)", "Закрыть (Escape)"),
         );
         close.add_css_class("close-action");

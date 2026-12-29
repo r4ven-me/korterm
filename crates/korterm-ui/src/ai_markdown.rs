@@ -365,7 +365,7 @@ pub fn command_card(
     header_row.append(&target);
 
     let quick_button = icon_button(
-        "korterm-tabler-plus-symbolic",
+        "korkit-tabler-plus-symbolic",
         crate::i18n::text("Save", "Сохранить"),
         crate::i18n::text(
             "Review and save this command in the quick commands list.",
@@ -433,7 +433,7 @@ pub fn command_card(
     actions.set_halign(gtk4::Align::End);
     actions.set_valign(gtk4::Align::Center);
     let copy = icon_button(
-        "korterm-tabler-copy-symbolic",
+        "korkit-tabler-copy-symbolic",
         crate::i18n::text("Copy", "Копировать"),
         crate::i18n::text(COPY_TIP.0, COPY_TIP.1),
     );
@@ -456,7 +456,7 @@ pub fn command_card(
     actions.append(&copy);
     if let Some(insert) = insert {
         let button = icon_button(
-            "korterm-tabler-arrow-down-symbolic",
+            "korkit-tabler-arrow-down-symbolic",
             crate::i18n::text("Insert", "Вставить"),
             crate::i18n::text(
                 "Insert this text into the bound terminal without Enter.",
@@ -469,7 +469,7 @@ pub fn command_card(
     }
     if let Some(run) = run {
         let button = icon_button(
-            "korterm-tabler-player-play-symbolic",
+            "korkit-tabler-player-play-symbolic",
             crate::i18n::text("Run", "Запустить"),
             crate::i18n::text(
                 "Send this text and one Enter to the bound terminal.",
@@ -815,7 +815,7 @@ mod tests {
     fn gtk_command_button_uses_unified_hover_preview() {
         gtk4::init().unwrap();
         let button = icon_button(
-            "korterm-tabler-copy-symbolic",
+            "korkit-tabler-copy-symbolic",
             "Copy",
             "Copies the command. Nothing is run.",
         );

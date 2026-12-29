@@ -879,22 +879,22 @@ impl Chrome {
         let header = gtk4::HeaderBar::new();
         header.set_show_title_buttons(true);
         let new_tab = flat_button(
-            "korterm-tabler-plus-symbolic",
+            "korkit-tabler-plus-symbolic",
             crate::i18n::text("New tab", "Новая вкладка"),
         );
         header.pack_start(&new_tab);
         let split_stack = flat_button(
-            "korterm-tabler-layout-rows-symbolic",
+            "korkit-tabler-layout-rows-symbolic",
             crate::i18n::text("Split one above another", "Разделить по вертикали"),
         );
         header.pack_start(&split_stack);
         let split_side = flat_button(
-            "korterm-tabler-columns-2-symbolic",
+            "korkit-tabler-columns-2-symbolic",
             crate::i18n::text("Split side by side", "Разделить по горизонтали"),
         );
         header.pack_start(&split_side);
         let find = flat_button(
-            "korterm-tabler-search-symbolic",
+            "korkit-tabler-search-symbolic",
             crate::i18n::text("Find (Ctrl+Shift+F)", "Найти (Ctrl+Shift+F)"),
         );
         header.pack_start(&find);
@@ -905,7 +905,7 @@ impl Chrome {
 
         let menu = gtk4::MenuButton::new();
         menu.set_child(Some(&crate::tabler_icons::named_image(
-            "korterm-tabler-menu-2-symbolic",
+            "korkit-tabler-menu-2-symbolic",
         )));
         set_tooltip(&menu, crate::i18n::text("Menu", "Меню"));
         style_header_menu_button(&menu);
@@ -914,13 +914,13 @@ impl Chrome {
         menu.set_menu_model(Some(&app_menu()));
         header.pack_end(&menu);
         let new_window = flat_button(
-            "korterm-tabler-browser-plus-symbolic",
+            "korkit-tabler-browser-plus-symbolic",
             crate::i18n::text("New window (Ctrl+Shift+N)", "Новое окно (Ctrl+Shift+N)"),
         );
         header.pack_end(&new_window);
         let record = gtk4::MenuButton::new();
         record.set_child(Some(&crate::tabler_icons::named_image(
-            "korterm-tabler-player-record-symbolic",
+            "korkit-tabler-player-record-symbolic",
         )));
         set_tooltip(
             &record,
@@ -930,19 +930,19 @@ impl Chrome {
         record.set_menu_model(Some(&record_menu()));
         header.pack_end(&record);
         let hosts = flat_button(
-            "korterm-tabler-server-symbolic",
+            "korkit-tabler-server-symbolic",
             crate::i18n::text("SSH hosts", "SSH-узлы"),
         );
         hosts.set_action_name(Some("win.toggle-hosts"));
         header.pack_end(&hosts);
         let quick = flat_button(
-            "korterm-tabler-terminal-2-symbolic",
+            "korkit-tabler-terminal-2-symbolic",
             crate::i18n::text("Quick commands", "Быстрые команды"),
         );
         quick.set_action_name(Some("win.toggle-quick-bar"));
         header.pack_end(&quick);
         let ai = flat_button(
-            "korterm-tabler-sparkles-symbolic",
+            "korkit-tabler-sparkles-symbolic",
             crate::i18n::text("AI assistant", "AI-помощник"),
         );
         ai.set_action_name(Some("win.toggle-ai-panel"));
@@ -1665,7 +1665,7 @@ impl PlaybackControls {
                 crate::PlaybackKey::TogglePause,
             ),
             replay: button(
-                "korterm-tabler-refresh-symbolic",
+                "korkit-tabler-refresh-symbolic",
                 crate::PlaybackKey::Restart,
             ),
             state: Cell::new(None),
@@ -1731,7 +1731,7 @@ impl PlaybackControls {
         self.pause.set_sensitive(!finished);
         let (icon, hint) = if paused && !finished {
             (
-                "korterm-tabler-player-play-symbolic",
+                "korkit-tabler-player-play-symbolic",
                 crate::i18n::text("Resume playback", "Продолжить воспроизведение"),
             )
         } else {
@@ -1894,7 +1894,7 @@ fn build_row(
         }
 
         let close_button = crate::tabler_icons::named_role_button(
-            "korterm-tabler-x-symbolic",
+            "korkit-tabler-x-symbolic",
             crate::tabler_icons::Role::Compact,
         );
         close_button.add_css_class("flat");
@@ -2030,7 +2030,7 @@ fn build_row(
     }
     row.add_controller(focus);
     let new_tab = crate::tabler_icons::named_role_button(
-        "korterm-tabler-plus-symbolic",
+        "korkit-tabler-plus-symbolic",
         if level.is_some() {
             crate::tabler_icons::Role::Compact
         } else {
@@ -4496,7 +4496,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             folder.icon_name().as_deref(),
-            Some("korterm-tabler-folder-open-symbolic")
+            Some("korkit-tabler-folder-open-symbolic")
         );
         assert_eq!(
             content
@@ -5298,7 +5298,7 @@ mod tests {
         let image = pause.child().and_downcast::<gtk4::Image>().unwrap();
         assert_eq!(
             image.icon_name().as_deref(),
-            Some("korterm-tabler-player-play-symbolic")
+            Some("korkit-tabler-player-play-symbolic")
         );
         chrome.sync_playback_controls(|_, _| {
             Some(korterm_core::ReplayStatus {
