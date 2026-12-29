@@ -56,6 +56,10 @@ fn contains_rtl_char(text: &str) -> bool {
     })
 }
 
+fn needs_ltr_isolation(text: &str) -> bool {
+    contains_rtl_char(text) || text.chars().any(is_bidi_override)
+}
+
 fn wrap_ltr_lines(text: &str) -> String {
     text.split('\n')
         .map(|line| {
@@ -342,8 +346,6 @@ pub fn command_card(
     let command = &suggestion.command;
     let frame = gtk4::Frame::new(None);
     frame.add_css_class("ai-command-card");
-    frame.set_margin_top(10);
-    frame.set_margin_bottom(10);
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     column.set_margin_top(8);
     column.set_margin_bottom(8);
@@ -391,7 +393,7 @@ pub fn command_card(
     code.set_direction(gtk4::TextDirection::Ltr);
     code.add_css_class("monospace");
     code.add_css_class("ai-command-code");
-    apply_shell_code(&code, command, contains_rtl_char(command));
+    apply_shell_code(&code, command, needs_ltr_isolation(command));
     column.append(&code);
 
     let details = gtk4::Expander::new(Some(crate::i18n::text("Details", "Подробности")));
@@ -1042,5 +1044,13 @@ mod tests {
         assert!(markup.contains(">a &lt; b</span>"));
         assert!(markup.contains("<a href=\"https://example.com\"><b><u>safe</u></b></a>"));
         assert!(!markup.contains("href=\"file:"));
+    }
+
+    #[test]
+    fn needs_ltr_isolation_catches_ascii_bidi_overrides_and_wrap_strips_them() {
+        let spoofed = "echo \u{202e}abc";
+        assert!(needs_ltr_isolation(spoofed));
+        assert!(!needs_ltr_isolation("echo abc"));
+        assert!(!wrap_ltr_lines(spoofed).contains('\u{202e}'));
     }
 }

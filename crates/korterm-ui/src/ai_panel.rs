@@ -298,6 +298,8 @@ popover.ai-dialog-menu > arrow {
     background-color: alpha(currentColor, 0.04);
     border: 1px solid alpha(currentColor, 0.3);
     border-radius: 8px;
+    margin-top: 10px;
+    margin-bottom: 10px;
 }
 .ai-panel .ai-command-code {
     background-color: alpha(currentColor, 0.08);
@@ -603,7 +605,7 @@ fn provider_messages(conversation: &[ChatMessage]) -> Vec<Message> {
                 .filter(|m| m.role == korterm_ai::Role::Assistant)
             {
                 if !next.content.trim().is_empty() {
-                    if !prev.content.is_empty() {
+                    if !prev.content.trim().is_empty() {
                         prev.content.push_str("\n\n");
                     }
                     prev.content.push_str(&next.content);
@@ -2656,29 +2658,36 @@ impl Inner {
             archived.title,
             korterm_ai::history::Binding::default(),
         );
+        let conversation: Vec<ChatMessage> = archived
+            .turns
+            .into_iter()
+            .map(|turn| ChatMessage {
+                role: turn.role,
+                content: turn.content,
+                attachments: turn
+                    .attachments
+                    .into_iter()
+                    .map(|attachment| Attachment {
+                        title: attachment.title,
+                        text: attachment.text,
+                    })
+                    .collect(),
+                tool_command: turn.tool_command,
+            })
+            .collect();
+        let has_terminal_tool_output = conversation.iter().any(|message| {
+            message
+                .tool_command
+                .as_ref()
+                .is_some_and(tool_command_captured_output)
+        });
         self.load_state(LiveState {
             id: fresh.id,
             title: fresh.title,
             retry_start: None,
-            conversation: archived
-                .turns
-                .into_iter()
-                .map(|turn| ChatMessage {
-                    role: turn.role,
-                    content: turn.content,
-                    attachments: turn
-                        .attachments
-                        .into_iter()
-                        .map(|attachment| Attachment {
-                            title: attachment.title,
-                            text: attachment.text,
-                        })
-                        .collect(),
-                    tool_command: turn.tool_command,
-                })
-                .collect(),
+            conversation,
             attachments: Vec::new(),
-            has_terminal_tool_output: false,
+            has_terminal_tool_output,
             draft: String::new(),
             tunnel: None,
         });
@@ -3480,6 +3489,33 @@ impl Inner {
 
     /// Stops the running request at once, keeping what already streamed as the answer.
     fn stop_clicked(&self) {
+        // Read any already-completed tool result before aborting the capture, so abort's
+        // synthetic "refused: request cancelled" message never overwrites the UI status line.
+        let active_tool_ui = {
+            let running = self.running.borrow();
+            running.as_ref().and_then(|running| {
+                running
+                    .tools
+                    .as_ref()
+                    .and_then(|tools| match &tools.active {
+                        Some(ActiveTool::Pending {
+                            rx,
+                            command_ui: Some((label, idx)),
+                            ..
+                        }) => {
+                            let finished_status = match rx.try_recv() {
+                                Ok(Ok(result)) => Some(format_tool_status_line(&result)),
+                                Ok(Err(err)) => {
+                                    Some(format_tool_status_line(&format!("error: {err}")))
+                                }
+                                Err(_) => None,
+                            };
+                            Some((label.clone(), *idx, finished_status))
+                        }
+                        _ => None,
+                    })
+            })
+        };
         self.invalidate_pending_commands();
         self.abort_command_capture(Some("refused: request cancelled"));
         self.request_generation
@@ -3508,31 +3544,18 @@ impl Inner {
                 korterm_ai::safe_assistant_text(&partial),
             ));
         }
-        let active_tool_ui = {
-            let running = self.running.borrow();
-            running.as_ref().and_then(|running| {
-                running
-                    .tools
-                    .as_ref()
-                    .and_then(|tools| match &tools.active {
-                        Some(ActiveTool::Pending {
-                            command_ui: Some((label, idx)),
-                            ..
-                        }) => Some((label.clone(), *idx)),
-                        _ => None,
-                    })
-            })
-        };
-        if let Some((label, idx)) = active_tool_ui {
-            let cancelled = text("↳ cancelled", "↳ отменено");
+        if let Some((label, idx, finished_status)) = active_tool_ui {
+            let status =
+                finished_status.unwrap_or_else(|| text("↳ cancelled", "↳ отменено").to_string());
             if !label.get_visible() || label.text().is_empty() {
-                label.set_text(cancelled);
+                label.set_text(&status);
                 label.set_visible(true);
+                self.scroll_to_bottom();
             }
             if let Some(entry) = self.conversation.borrow_mut().get_mut(idx) {
                 if let Some(tc) = entry.tool_command.as_mut() {
                     if tc.status.is_empty() {
-                        tc.status = cancelled.to_string();
+                        tc.status = status;
                     }
                 }
             }
@@ -4189,11 +4212,13 @@ impl Inner {
         agent.web_fetch &= agent.web_search.enabled;
         // Never allow terminal data to be turned into search queries by the model.
         if !self.attachments.borrow().is_empty()
-            || self
-                .conversation
-                .borrow()
-                .iter()
-                .any(|message| !message.attachments.is_empty())
+            || self.conversation.borrow().iter().any(|message| {
+                !message.attachments.is_empty()
+                    || message
+                        .tool_command
+                        .as_ref()
+                        .is_some_and(tool_command_captured_output)
+            })
             || self
                 .sent_draft
                 .borrow()
@@ -4322,7 +4347,7 @@ impl Inner {
         let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
         wrapper.add_css_class("ai-tool-command");
         let suggestion = korterm_ai::CommandSuggestion {
-            command: command.to_string(),
+            command: bounded_stored_command(command),
             purpose: String::new(),
             risks: Vec::new(),
         };
@@ -4431,13 +4456,11 @@ impl Inner {
             if let Some(command) = extract_run_command_arg(&call) {
                 // Keep the model's requested command text even if the user edits it in the
                 // confirmation overlay; store only the short single-line outcome status.
-                let status_label = self.append_tool_command_card(&command, None);
+                let stored_command = bounded_stored_command(&command);
+                let status_label = self.append_tool_command_card(&stored_command, None);
                 let conv_index = {
                     let mut conversation = self.conversation.borrow_mut();
-                    conversation.push(ChatMessage::tool_command(
-                        bounded_stored_command(&command),
-                        String::new(),
-                    ));
+                    conversation.push(ChatMessage::tool_command(stored_command, String::new()));
                     conversation.len() - 1
                 };
                 match self.start_tool(&call) {
@@ -4813,20 +4836,12 @@ impl Inner {
             }
             self.has_terminal_tool_output.set(true);
             if replacements > 0 {
-                self.append_tool_note(text(
-                    "↳ Secrets masked in attached command output.",
-                    "↳ Секреты скрыты в прикреплённом выводе команды.",
-                ));
                 self.set_status(text(
                     "Command output attached (secrets masked).",
                     "Вывод команды прикреплён (секреты скрыты).",
                 ));
             }
         } else if replacements > 0 {
-            self.append_tool_note(text(
-                "↳ Secrets masked in edited command.",
-                "↳ Секреты скрыты в изменённой команде.",
-            ));
             self.set_status(text(
                 "Edited command reported (secrets masked).",
                 "Изменённая команда передана (секреты скрыты).",
@@ -5441,15 +5456,21 @@ fn extract_run_command_arg(call: &korterm_ai::ToolCall) -> Option<String> {
     (!command.trim().is_empty()).then(|| command.to_string())
 }
 
+const TRUNCATED_COMMAND_SUFFIX: &str = "\n… [truncated]";
+
 fn bounded_stored_command(command: &str) -> String {
     if command.len() <= MAX_STORED_TOOL_COMMAND_BYTES {
         return command.to_string();
     }
-    let mut end = MAX_STORED_TOOL_COMMAND_BYTES;
+    let mut end = MAX_STORED_TOOL_COMMAND_BYTES.saturating_sub(TRUNCATED_COMMAND_SUFFIX.len());
     while end > 0 && !command.is_char_boundary(end) {
         end -= 1;
     }
-    command[..end].to_string()
+    format!("{}{TRUNCATED_COMMAND_SUFFIX}", &command[..end])
+}
+
+fn tool_command_captured_output(command: &korterm_ai::history::ToolCommand) -> bool {
+    command.status.starts_with("↳ output captured (")
 }
 
 fn first_line(result: &str) -> &str {
@@ -5701,7 +5722,7 @@ fn archived_transcript_text(conversation: &korterm_ai::history::Conversation) ->
         if let Some(tc) = &turn.tool_command {
             text_value.push_str(text("Command request", "Запрос команды"));
             text_value.push_str(":\n");
-            text_value.push_str(&tc.command);
+            text_value.push_str(&bounded_stored_command(&tc.command));
             if !tc.status.is_empty() {
                 text_value.push('\n');
                 text_value.push_str(&tc.status);
@@ -9247,7 +9268,7 @@ mod tests {
         editor
             .expect("confirm command editor")
             .buffer()
-            .set_text("edited command");
+            .set_text("custom-modified-cmd");
         confirm_run();
         assert!(panel.inner.command_capture_bar.is_visible());
         gtk_wait_until(|| {
@@ -9345,9 +9366,145 @@ mod tests {
 
         panel.inner.save_history();
         let loaded = korterm_ai::history::History::load(&history_path).unwrap();
+        let serialized = serde_json::to_string(&loaded).unwrap();
+        assert!(serialized.contains("original command"));
+        assert!(!serialized.contains("custom-modified-cmd"));
+        assert!(!serialized.contains("ignored"));
         *panel.inner.history.borrow_mut() = loaded;
+        {
+            let mut profiles = panel.inner.profiles.borrow_mut();
+            profiles.agent.web_search.enabled = true;
+            profiles.agent.web_fetch = true;
+        }
         panel.inner.continue_archived(&saved_id);
         check_card(&panel);
+        assert!(!panel.inner.effective_agent().web_search.enabled);
+        assert!(!panel.inner.effective_agent().web_fetch);
+
+        window.close();
+    }
+
+    #[test]
+    fn bounded_stored_command_marks_truncation_only_above_limit() {
+        let exact = "a".repeat(MAX_STORED_TOOL_COMMAND_BYTES);
+        assert_eq!(bounded_stored_command(&exact), exact);
+
+        let oversized = format!(
+            "{}й{}",
+            "a".repeat(MAX_STORED_TOOL_COMMAND_BYTES - 17),
+            "z".repeat(40)
+        );
+        let truncated = bounded_stored_command(&oversized);
+        assert!(truncated.len() <= MAX_STORED_TOOL_COMMAND_BYTES);
+        assert!(truncated.ends_with(TRUNCATED_COMMAND_SUFFIX));
+    }
+
+    #[test]
+    fn tool_command_captured_output_distinguishes_captured_from_refused_and_queued() {
+        let status = |s: &str| korterm_ai::history::ToolCommand {
+            command: "echo ok".to_string(),
+            status: s.to_string(),
+        };
+        assert!(tool_command_captured_output(&status(
+            "↳ output captured (42 chars)"
+        )));
+        assert!(!tool_command_captured_output(&status(
+            "↳ refused: declined by user"
+        )));
+        assert!(!tool_command_captured_output(&status(
+            "↳ queued only: exact command text"
+        )));
+        assert!(!tool_command_captured_output(&status("")));
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_agent_run_command_stop_preserves_completed_and_cancels_inflight() {
+        let (panel, window, _) = universal_fixture();
+        panel.inner.profiles.borrow_mut().agent.run_command = true;
+        let provider = Rc::new(ControlledProvider::default());
+        let last_status = |panel: &AiPanel| {
+            let mut label_status = None;
+            walk_widgets(panel.inner.messages.upcast_ref(), &mut |widget| {
+                if widget.has_css_class("ai-tool-note") {
+                    if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+                        label_status = Some(label.text().to_string());
+                    }
+                }
+            });
+            let conv_status = panel
+                .inner
+                .conversation
+                .borrow()
+                .iter()
+                .rev()
+                .find_map(|msg| msg.tool_command.as_ref().map(|tc| tc.status.clone()));
+            (label_status, conv_status)
+        };
+
+        // Subcase 1: Stop during an in-flight capture shows localized cancelled status, never
+        // abort_command_capture's synthetic "refused: request cancelled".
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "In-flight stop".into());
+        let call1 =
+            korterm_ai::ToolCall::new("stop-1", "run_command", r#"{"command":"echo inflight"}"#);
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::ToolCalls(vec![call1]))
+            .unwrap();
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::Done(String::new()))
+            .unwrap();
+        panel.inner.poll_stream();
+        panel.inner.poll_tools();
+        confirm_run();
+        assert!(panel.inner.command_capture_bar.is_visible());
+        panel.inner.stop_clicked();
+        let expected_cancelled = text("↳ cancelled", "↳ отменено");
+        let (label1, conv1) = last_status(&panel);
+        assert_eq!(label1.as_deref(), Some(expected_cancelled));
+        assert_eq!(conv1.as_deref(), Some(expected_cancelled));
+
+        // Subcase 2: Stop after capture already sent its result (before poll_tools) preserves the
+        // completed outcome instead of overwriting it with cancelled.
+        window.close();
+        let (panel, window, _) = universal_fixture();
+        panel.inner.profiles.borrow_mut().agent.run_command = true;
+        let provider = Rc::new(ControlledProvider::default());
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "Pre-completed stop".into());
+        let call2 =
+            korterm_ai::ToolCall::new("stop-2", "run_command", r#"{"command":"echo finished"}"#);
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::ToolCalls(vec![call2]))
+            .unwrap();
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::Done(String::new()))
+            .unwrap();
+        panel.inner.poll_stream();
+        panel.inner.poll_tools();
+        confirm_run();
+        assert!(panel.inner.command_capture_bar.is_visible());
+        gtk_wait_until(|| {
+            panel
+                .inner
+                .with_bound_session(|s| s.capture_handle().snapshot().text.contains("ignored"))
+                == Some(true)
+        });
+        gtk_button(
+            panel.inner.command_capture_bar.upcast_ref(),
+            &["Send now", "Отправить сейчас"],
+        )
+        .emit_clicked();
+        panel.inner.stop_clicked();
+        let (label2, conv2) = last_status(&panel);
+        assert!(label2
+            .as_deref()
+            .is_some_and(|s| s.starts_with("↳ output captured (")));
+        assert!(conv2
+            .as_deref()
+            .is_some_and(|s| s.starts_with("↳ output captured (")));
 
         window.close();
     }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Tighten AI `run_command` card spacing inside assistant bubbles, check for already-completed tool results when stopping, remove the duplicate secrets-masked note below cards, mark and bound oversized `run_command` cards on display and persistence, isolate bidi overrides in ASCII command cards, and keep web tools blocked when continuing archived chats that captured terminal output.
 - Render AI agent `run_command` requests as full command cards (with syntax highlighting and Copy/Insert/Run/Save actions) with their status line below, keeping the model's requested command and persisting cards backward-compatibly in conversation history across chat switches and restarts.
 - Ask for confirmation when closing or quitting with an active SSH session even inside a single tab or pane (including quitting from the tray icon, surfacing a hidden window before showing the dialog, and closing an individual tab, pane, or session).
 - Show the active highlight on header toggle buttons immediately at startup when panels (such as the Quick Commands bar or SSH hosts panel) are configured to be visible on launch.
