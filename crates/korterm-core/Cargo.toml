@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 # Pinned: alacritty_terminal has no stability guarantee for external users.
 alacritty_terminal = "=0.26.0"
+kor-core.workspace = true
 libc = "0.2"
 # The poller alacritty_terminal's event loop registers the PTY with; `TappedPty` passes it on.
 polling = "3"

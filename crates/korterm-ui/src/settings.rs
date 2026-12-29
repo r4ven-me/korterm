@@ -676,35 +676,19 @@ pub(crate) fn read_bounded_regular_file(
     path: &Path,
     max_bytes: u64,
 ) -> Result<String, SettingsError> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(SettingsError::Read)?;
-    let meta = file.metadata().map_err(SettingsError::Read)?;
-    if !meta.is_file() {
-        return Err(SettingsError::Invalid(
+    kor_core::files::read_bounded_regular_file(path, max_bytes).map_err(|err| match err {
+        kor_core::files::ReadBoundedError::Io(io_err) => SettingsError::Read(io_err),
+        kor_core::files::ReadBoundedError::NotRegularFile => SettingsError::Invalid(
             crate::i18n::text("not a regular file", "не является обычным файлом").into(),
-        ));
-    }
-    let too_large = || {
-        SettingsError::Invalid(if crate::i18n::is_russian() {
-            format!("размер файла превышает {max_bytes} байт")
-        } else {
-            format!("file is larger than {max_bytes} bytes")
-        })
-    };
-    if meta.len() > max_bytes {
-        return Err(too_large());
-    }
-    let mut text = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut text)
-        .map_err(SettingsError::Read)?;
-    if text.len() as u64 > max_bytes {
-        return Err(too_large());
-    }
-    Ok(text)
+        ),
+        kor_core::files::ReadBoundedError::TooLarge { max_bytes } => {
+            SettingsError::Invalid(if crate::i18n::is_russian() {
+                format!("размер файла превышает {max_bytes} байт")
+            } else {
+                format!("file is larger than {max_bytes} bytes")
+            })
+        }
+    })
 }
 
 fn read_config_file(path: &Path) -> Result<String, SettingsError> {
@@ -1246,21 +1230,7 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 pub(crate) fn config_home() -> Option<PathBuf> {
-    resolve_config_home(
-        std::env::var_os("XDG_CONFIG_HOME")
-            .as_deref()
-            .map(Path::new),
-        std::env::var_os("HOME").as_deref().map(Path::new),
-    )
-}
-
-fn resolve_config_home(xdg: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
-    xdg.filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-        .or_else(|| {
-            home.filter(|path| path.is_absolute())
-                .map(|home| home.join(".config"))
-        })
+    kor_core::paths::config_home()
 }
 
 /// Sets the colours of the legacy `colors:` block on `theme`. The values were checked when the

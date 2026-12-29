@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
 
-use gtk4::{gdk_pixbuf, gio, glib};
+use gtk4::prelude::TextureExt;
+use gtk4::{gdk, gdk_pixbuf, gio, glib};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::StandardItem;
 
@@ -33,8 +34,62 @@ fn monochrome_pixmaps(style: TrayIconStyle) -> Result<Vec<ksni::Icon>, String> {
     Ok(icons)
 }
 
-fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
-    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(svg));
+const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+fn png_icon_at_size(png: &'static [u8], size: i32) -> Result<Option<ksni::Icon>, String> {
+    if size <= 0 {
+        return Err("tray icon size must be positive".into());
+    }
+    let texture =
+        gdk::Texture::from_bytes(&glib::Bytes::from_static(png)).map_err(|err| err.to_string())?;
+    let width = texture.width();
+    let height = texture.height();
+    if width <= 0 || height <= 0 {
+        return Err("tray icon has non-positive dimensions".into());
+    }
+    if width != size || height != size {
+        return Ok(None);
+    }
+    let mut downloader = gdk::TextureDownloader::new(&texture);
+    downloader.set_format(gdk::MemoryFormat::A8r8g8b8);
+    let (pixels, rowstride) = downloader.download_bytes();
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let row_bytes = width_usize
+        .checked_mul(4)
+        .ok_or_else(|| "tray icon dimensions overflow".to_string())?;
+    let min_len = rowstride
+        .checked_mul(height_usize - 1)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| "tray icon stride overflows".to_string())?;
+    let total_bytes = row_bytes
+        .checked_mul(height_usize)
+        .ok_or_else(|| "tray icon buffer size overflows".to_string())?;
+    if rowstride < row_bytes || pixels.len() < min_len {
+        return Err("texture rows are shorter than their pixels".into());
+    }
+    let mut data = Vec::with_capacity(total_bytes);
+    for y in 0..height_usize {
+        let start = y * rowstride;
+        data.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+    Ok(Some(ksni::Icon {
+        width,
+        height,
+        data,
+    }))
+}
+
+fn icon_at_size(bytes: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
+    if size <= 0 {
+        return Err("tray icon size must be positive".into());
+    }
+    if bytes.starts_with(PNG_MAGIC) {
+        if let Some(icon) = png_icon_at_size(bytes, size)? {
+            return Ok(icon);
+        }
+    }
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from_static(bytes));
     let pixbuf =
         gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, size, size, true, gio::Cancellable::NONE)
             .map_err(|err| err.to_string())?;
@@ -45,15 +100,31 @@ fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
             pixbuf.bits_per_sample()
         ));
     }
+    let raw_w = pixbuf.width();
+    let raw_h = pixbuf.height();
+    let raw_stride = pixbuf.rowstride();
+    if raw_w <= 0 || raw_h <= 0 || raw_stride < 0 {
+        return Err("pixbuf has invalid dimensions".into());
+    }
     let pixels = pixbuf.read_pixel_bytes();
-    let width = pixbuf.width() as usize;
-    let height = pixbuf.height() as usize;
-    let rowstride = pixbuf.rowstride() as usize;
-    let row_bytes = width * channels;
-    if rowstride < row_bytes || pixels.len() < rowstride * height.saturating_sub(1) + row_bytes {
+    let width = raw_w as usize;
+    let height = raw_h as usize;
+    let rowstride = raw_stride as usize;
+    let row_bytes = width
+        .checked_mul(channels)
+        .ok_or_else(|| "pixbuf dimensions overflow".to_string())?;
+    let min_len = rowstride
+        .checked_mul(height - 1)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(|| "pixbuf stride overflows".to_string())?;
+    let total_bytes = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "pixbuf buffer size overflows".to_string())?;
+    if rowstride < row_bytes || pixels.len() < min_len {
         return Err("pixbuf rows are shorter than their pixels".into());
     }
-    let mut data = Vec::with_capacity(width * height * 4);
+    let mut data = Vec::with_capacity(total_bytes);
     for y in 0..height {
         let start = y * rowstride;
         for pixel in pixels[start..start + row_bytes].chunks_exact(channels) {
@@ -62,8 +133,8 @@ fn icon_at_size(svg: &'static [u8], size: i32) -> Result<ksni::Icon, String> {
         }
     }
     Ok(ksni::Icon {
-        width: width as i32,
-        height: height as i32,
+        width: raw_w,
+        height: raw_h,
         data,
     })
 }
@@ -94,6 +165,18 @@ fn tray_pixmaps(style: TrayIconStyle, badge: TrayBadgeColor) -> Result<Vec<ksni:
 }
 
 fn paint_badge(icon: &mut ksni::Icon, rgb: [u8; 3]) {
+    if icon.width <= 0 || icon.height <= 0 {
+        return;
+    }
+    let Some(expected) = (icon.width as usize)
+        .checked_mul(icon.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if icon.data.len() < expected {
+        return;
+    }
     let size = icon.width.min(icon.height) as f64;
     let radius = size * 0.22;
     let center_x = icon.width as f64 - radius - size * 0.025;
@@ -175,6 +258,35 @@ mod tests {
         assert!(!header.enabled);
         tray.title = Arc::new(Mutex::new(format_tray_title("Default")));
         assert_eq!(tray.tool_tip().title, "KorTerm — Default");
+    }
+
+    #[test]
+    fn color_tray_pngs_decode_directly_via_gdk_texture() {
+        let sources: [(i32, &'static [u8]); 6] = [
+            (16, include_bytes!("../../../data/icons/tray-16x16.png")),
+            (22, include_bytes!("../../../data/icons/tray-22x22.png")),
+            (24, include_bytes!("../../../data/icons/tray-24x24.png")),
+            (32, include_bytes!("../../../data/icons/tray-32x32.png")),
+            (48, include_bytes!("../../../data/icons/tray-48x48.png")),
+            (64, include_bytes!("../../../data/icons/tray-64x64.png")),
+        ];
+        for (size, bytes) in sources {
+            let icon = png_icon_at_size(bytes, size)
+                .expect("PNG decode should succeed")
+                .expect("bundled tray PNG must match its target size");
+            assert_eq!((icon.width, icon.height), (size, size));
+            assert_eq!(icon.data.len(), (size * size * 4) as usize);
+            assert!(png_icon_at_size(bytes, 0).is_err());
+        }
+        for (width, height, len) in [(0, 16, 0), (-4, 4, 64), (4, -4, 64), (4, 4, 10)] {
+            let mut icon = ksni::Icon {
+                width,
+                height,
+                data: vec![0; len],
+            };
+            paint_badge(&mut icon, [136, 192, 208]);
+            assert!(icon.data.iter().all(|byte| *byte == 0));
+        }
     }
 
     #[test]

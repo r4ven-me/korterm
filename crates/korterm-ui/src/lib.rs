@@ -1279,20 +1279,10 @@ fn toggle_windows(windows: &Windows) {
 /// Edge of the logo in the About window, in pixels.
 const ABOUT_LOGO_SIZE: i32 = 220;
 
-/// The raven icon as a texture, decoded from the copy compiled into the binary, so the About
-/// dialog does not depend on the icon theme.
+/// The raven icon as a texture, decoded directly from the compiled-in PNG via `gdk::Texture`
+/// so the About dialog stays independent of the icon theme and avoids spawning `glycin`.
 fn app_logo() -> Option<gtk4::gdk::Texture> {
-    let stream =
-        gtk4::gio::MemoryInputStream::from_bytes(&gtk4::glib::Bytes::from_static(APP_LOGO));
-    let pixbuf = gtk4::gdk_pixbuf::Pixbuf::from_stream_at_scale(
-        &stream,
-        ABOUT_LOGO_SIZE,
-        ABOUT_LOGO_SIZE,
-        true,
-        None::<&gtk4::gio::Cancellable>,
-    )
-    .ok()?;
-    Some(gtk4::gdk::Texture::for_pixbuf(&pixbuf))
+    kor_ui::icons::decode_embedded_png(APP_LOGO).ok()
 }
 
 /// Shows the window and gives it focus. Muffin only restores a minimized window for an
@@ -3159,10 +3149,9 @@ impl Ui {
     /// A small window with the logo, the name, the links and the license. Its own layout keeps the
     /// logo large and makes the links clickable, which the stock AboutDialog cannot do here.
     fn show_about(&self) {
-        // A picture keeps the logo's proportions by default, so it fits the square box.
-        let logo = gtk4::Picture::new();
-        logo.set_paintable(app_logo().as_ref());
-        logo.set_size_request(ABOUT_LOGO_SIZE, ABOUT_LOGO_SIZE);
+        let logo = gtk4::Image::from_paintable(app_logo().as_ref());
+        logo.set_pixel_size(ABOUT_LOGO_SIZE);
+        logo.set_halign(gtk4::Align::Center);
 
         let name = gtk4::Label::new(Some("Korvus Terminal"));
         name.add_css_class("title-2");

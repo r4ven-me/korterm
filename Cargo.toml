@@ -21,6 +21,11 @@ resolver = "2"
 [workspace.package]
 version = "0.9.25"
 
+[workspace.dependencies]
+kor-core = { git = "https://git.r4ven.me/apps/korkit.git", rev = "5247fa2dec1a221c4b4633767bae1cddd83b2450" } # v0.1.2
+kor-desktop = { git = "https://git.r4ven.me/apps/korkit.git", rev = "5247fa2dec1a221c4b4633767bae1cddd83b2450" } # v0.1.2
+kor-ui = { git = "https://git.r4ven.me/apps/korkit.git", rev = "5247fa2dec1a221c4b4633767bae1cddd83b2450" } # v0.1.2
+
 # Keep routine builds small; enable symbols explicitly when investigating a problem.
 [profile.dev]
 debug = 0
