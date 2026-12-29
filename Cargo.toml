@@ -22,10 +22,10 @@ resolver = "2"
 version = "0.9.25"
 
 [workspace.dependencies]
-kor-core = { git = "https://git.r4ven.me/apps/korkit.git", rev = "13e3a63e609268789f3b24cab243ec97161b78bc" } # v0.1.6
-kor-desktop = { git = "https://git.r4ven.me/apps/korkit.git", rev = "13e3a63e609268789f3b24cab243ec97161b78bc" } # v0.1.6
-kor-theme = { git = "https://git.r4ven.me/apps/korkit.git", rev = "13e3a63e609268789f3b24cab243ec97161b78bc" } # v0.1.6
-kor-ui = { git = "https://git.r4ven.me/apps/korkit.git", rev = "13e3a63e609268789f3b24cab243ec97161b78bc" } # v0.1.6
+kor-core = { git = "https://git.r4ven.me/apps/korkit.git", rev = "bc2836a02fc030e2019212c289d39a33e71c450c" } # v0.1.7
+kor-desktop = { git = "https://git.r4ven.me/apps/korkit.git", rev = "bc2836a02fc030e2019212c289d39a33e71c450c" } # v0.1.7
+kor-theme = { git = "https://git.r4ven.me/apps/korkit.git", rev = "bc2836a02fc030e2019212c289d39a33e71c450c" } # v0.1.7
+kor-ui = { git = "https://git.r4ven.me/apps/korkit.git", rev = "bc2836a02fc030e2019212c289d39a33e71c450c" } # v0.1.7
 
 # Keep routine builds small; enable symbols explicitly when investigating a problem.
 [profile.dev]

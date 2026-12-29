@@ -37,29 +37,10 @@ pub(crate) fn is_command_confirm_active(parent: &gtk4::Window) -> bool {
 }
 
 /// Returns `true` when `parent` currently has any visible modal transient dialog open.
-pub(crate) fn has_modal_transient(parent: &gtk4::Window) -> bool {
-    gtk4::Window::list_toplevels().into_iter().any(|w| {
-        w.downcast::<gtk4::Window>().is_ok_and(|win| {
-            win.is_visible() && win.is_modal() && win.transient_for().as_ref() == Some(parent)
-        })
-    })
-}
-
-/// Brings any visible modal transient dialog for `parent` to front, returning `true` if found.
-pub(crate) fn present_modal_transient(parent: &gtk4::Window) -> bool {
-    let found = gtk4::Window::list_toplevels()
-        .into_iter()
-        .filter_map(|w| w.downcast::<gtk4::Window>().ok())
-        .find(|win| {
-            win.is_visible() && win.is_modal() && win.transient_for().as_ref() == Some(parent)
-        });
-    if let Some(win) = found {
-        win.present();
-        true
-    } else {
-        false
-    }
-}
+pub(crate) use kor_ui::modal::{
+    alert, confirm, has_modal_transient, install_escape, present_modal_transient, wrap_body,
+    ConfirmStyle,
+};
 
 /// Brings an open command confirmation dialog for `parent` to front, returning `true` if found.
 pub(crate) fn present_command_confirm(parent: &gtk4::Window) -> bool {
@@ -829,99 +810,39 @@ scrolledwindow.korterm-code-scroll > junction:backdrop,
 }
 "#;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ConfirmStyle {
-    Primary,
-    Destructive,
-}
-
 /// Ensures the unified modal stylesheet is registered on the default display.
 pub(crate) fn install_style() {
     crate::chrome_theme::register(STYLE);
 }
 
-fn apply_body_style(window: &gtk4::Window) {
+fn apply_legacy_body_style(window: &gtk4::Window) {
     if let Some(child) = window.child() {
         child.add_css_class("korterm-modal-body");
-        if !window.has_css_class("korterm-native-frame") {
-            child.set_overflow(gtk4::Overflow::Hidden);
-        }
     }
 }
 
-/// Wraps `content` in an unmargined container for `window.set_child` so the rounded
-/// `.korterm-modal-body` clip hugs the outer window border rather than `content`'s margins.
-pub(crate) fn wrap_body(content: &impl IsA<gtk4::Widget>) -> gtk4::Box {
-    let shell = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-    shell.append(content);
-    shell
-}
-
-/// Applies KorTerm's modal styling and theme class to `window`.
-/// Uses the native window frame when `native-window-frame` is enabled, otherwise rounded CSD.
-///
-/// Preserves any existing `HeaderBar` titlebar if already set (such as the recordings browser).
+/// Applies KorTerm's modal styling and theme class to `window`, delegating frame/headerbar setup
+/// to `kor_ui::modal::style_window` while preserving KorTerm's CSS rules and class names.
 pub(crate) fn style_window(window: &impl IsA<gtk4::Window>, resizable: bool) {
     let window = window.as_ref();
     let already_styled = window.has_css_class("korterm-modal-window");
     let native_frame = crate::chrome_theme::native_frame();
+    kor_ui::modal::style_window(window, resizable);
     install_style();
     window.add_css_class("korterm-modal-window");
     if native_frame {
         window.add_css_class("korterm-native-frame");
     } else {
         window.remove_css_class("korterm-native-frame");
+        if let Some(titlebar) = window.titlebar() {
+            titlebar.add_css_class("korterm-modal-header");
+        }
     }
     crate::chrome_theme::mark_window(window);
-
-    if !native_frame {
-        if let Some(existing) = window.titlebar() {
-            existing.add_css_class("korterm-modal-header");
-            if existing.has_css_class("korterm-modal-own-header") {
-                if let Ok(header) = existing.downcast::<gtk4::HeaderBar>() {
-                    header.set_decoration_layout(Some(if resizable {
-                        ":minimize,maximize,close"
-                    } else {
-                        ":close"
-                    }));
-                }
-            }
-        } else {
-            let header = gtk4::HeaderBar::new();
-            header.set_show_title_buttons(true);
-            header.set_decoration_layout(Some(if resizable {
-                ":minimize,maximize,close"
-            } else {
-                ":close"
-            }));
-            header.add_css_class("korterm-modal-header");
-            header.add_css_class("korterm-modal-own-header");
-            window.set_titlebar(Some(&header));
-        }
-    }
-
-    apply_body_style(window);
+    apply_legacy_body_style(window);
     if !already_styled {
-        window.connect_child_notify(apply_body_style);
+        window.connect_child_notify(apply_legacy_body_style);
     }
-}
-
-/// Closes `window` when the user presses `Escape`.
-pub(crate) fn install_escape(window: &impl IsA<gtk4::Window>) {
-    let window = window.as_ref();
-    let keys = gtk4::EventControllerKey::new();
-    let weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
-        }
-    });
-    window.add_controller(keys);
 }
 
 /// Options for [`confirm_command`].
@@ -935,18 +856,6 @@ pub(crate) struct CommandConfirm<'a> {
     pub accept_label: &'a str,
     pub style: ConfirmStyle,
     pub require_non_empty: bool,
-}
-
-struct ConfirmSpec<'a> {
-    parent: Option<&'a gtk4::Window>,
-    title: &'a str,
-    detail: Option<&'a str>,
-    command: Option<&'a str>,
-    font: Option<(&'a str, f32)>,
-    cancel_label: &'a str,
-    accept_label: &'a str,
-    style: ConfirmStyle,
-    require_non_empty: bool,
 }
 
 fn command_body_non_empty(text: &str) -> bool {
@@ -981,53 +890,13 @@ impl ConfirmOutcome {
     }
 }
 
-/// Presents a rounded KorTerm confirmation dialog and invokes `on_done(true)` when accepted or
-/// `on_done(false)` on Cancel, Escape, or window close.
-pub(crate) fn confirm(
-    parent: Option<&gtk4::Window>,
-    title: &str,
-    detail: &str,
-    cancel_label: &str,
-    accept_label: &str,
-    style: ConfirmStyle,
-    on_done: impl FnOnce(bool) + 'static,
-) {
-    confirm_inner(
-        ConfirmSpec {
-            parent,
-            title,
-            detail: Some(detail),
-            command: None,
-            font: None,
-            cancel_label,
-            accept_label,
-            style,
-            require_non_empty: false,
-        },
-        ConfirmOutcome::Once(Box::new(move |res| on_done(res.is_some()))),
-    );
-}
-
 /// Presents a resizable confirmation dialog with an editable shell command block.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn confirm_command(
     options: CommandConfirm<'_>,
     on_done: impl FnOnce(Option<String>) + 'static,
 ) {
-    confirm_inner(
-        ConfirmSpec {
-            parent: options.parent,
-            title: options.title,
-            detail: options.detail,
-            command: Some(options.command),
-            font: options.font,
-            cancel_label: options.cancel_label,
-            accept_label: options.accept_label,
-            style: options.style,
-            require_non_empty: options.require_non_empty,
-        },
-        ConfirmOutcome::Once(Box::new(on_done)),
-    );
+    confirm_command_inner(options, ConfirmOutcome::Once(Box::new(on_done)));
 }
 
 /// Presents a non-modal, resizable command confirmation dialog whose accept handler may reject
@@ -1038,18 +907,8 @@ pub(crate) fn confirm_command_checked(
     on_accept: impl FnMut(String) -> Result<(), String> + 'static,
     on_closed: impl FnOnce() + 'static,
 ) {
-    confirm_inner(
-        ConfirmSpec {
-            parent: options.parent,
-            title: options.title,
-            detail: options.detail,
-            command: Some(options.command),
-            font: options.font,
-            cancel_label: options.cancel_label,
-            accept_label: options.accept_label,
-            style: options.style,
-            require_non_empty: options.require_non_empty,
-        },
+    confirm_command_inner(
+        options,
         ConfirmOutcome::Checked {
             on_accept: Box::new(on_accept),
             on_closed: Some(Box::new(on_closed)),
@@ -1057,51 +916,40 @@ pub(crate) fn confirm_command_checked(
     );
 }
 
-fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
-    if gdk::Display::default().is_none() {
+fn confirm_command_inner(options: CommandConfirm<'_>, outcome: ConfirmOutcome) {
+    if gdk::Display::default().is_none() || options.parent.is_some_and(present_command_confirm) {
         outcome.cancel();
         return;
     }
-    let is_command = spec.command.is_some();
-    if is_command && spec.parent.is_some_and(present_command_confirm) {
-        outcome.cancel();
-        return;
-    }
-    let (default_w, default_h) = if is_command {
-        crate::plugins::scaled_dialog_size(
-            spec.parent,
-            720,
-            340,
-            crate::settings::interface_scale_percent(),
-        )
-    } else {
-        (430, -1)
-    };
+    let (default_w, default_h) = crate::plugins::scaled_dialog_size(
+        options.parent,
+        720,
+        340,
+        crate::settings::interface_scale_percent(),
+    );
     let window = gtk4::Window::builder()
-        .title(spec.title)
-        .modal(!is_command)
-        .resizable(is_command)
+        .title(options.title)
+        .modal(false)
+        .resizable(true)
         .default_width(default_w)
         .default_height(default_h)
         .build();
-    if let Some(parent) = spec.parent {
+    if let Some(parent) = options.parent {
         window.set_transient_for(Some(parent));
         window.set_destroy_with_parent(true);
-        if is_command {
-            OPEN_COMMAND_CONFIRMS.with_borrow_mut(|dialogs| {
-                dialogs.retain(|(p, d)| p.upgrade().is_some() && d.upgrade().is_some());
-                dialogs.push((parent.downgrade(), window.downgrade()));
-            });
-        }
+        OPEN_COMMAND_CONFIRMS.with_borrow_mut(|dialogs| {
+            dialogs.retain(|(p, d)| p.upgrade().is_some() && d.upgrade().is_some());
+            dialogs.push((parent.downgrade(), window.downgrade()));
+        });
     }
-    style_window(&window, is_command);
+    style_window(&window, true);
 
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
     body.add_css_class("korterm-modal-dialog-body");
 
     let accent = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     accent.add_css_class("korterm-modal-accent");
-    if spec.style == ConfirmStyle::Destructive {
+    if options.style == ConfirmStyle::Destructive {
         accent.add_css_class("destructive");
     }
     body.append(&accent);
@@ -1109,13 +957,13 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
     let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     badge.add_css_class("korterm-modal-badge");
-    if spec.style == ConfirmStyle::Destructive {
+    if options.style == ConfirmStyle::Destructive {
         badge.add_css_class("destructive");
     }
     badge.set_hexpand(false);
     badge.set_halign(gtk4::Align::Start);
     badge.set_valign(gtk4::Align::Start);
-    let badge_icon = crate::tabler_icons::named_image(match spec.style {
+    let badge_icon = crate::tabler_icons::named_image(match options.style {
         ConfirmStyle::Primary => "korkit-tabler-alert-triangle-symbolic",
         ConfirmStyle::Destructive => "korkit-tabler-trash-symbolic",
     });
@@ -1128,7 +976,7 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
 
     let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     text_col.set_hexpand(true);
-    let heading = gtk4::Label::new(Some(spec.title));
+    let heading = gtk4::Label::new(Some(options.title));
     heading.set_xalign(0.0);
     heading.set_wrap(true);
     heading.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -1136,7 +984,7 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     heading.add_css_class("korterm-modal-title");
     text_col.append(&heading);
 
-    if let Some(detail) = spec.detail.filter(|d| !d.is_empty()) {
+    if let Some(detail) = options.detail.filter(|d| !d.is_empty()) {
         let subtitle = gtk4::Label::new(Some(detail));
         subtitle.set_xalign(0.0);
         subtitle.set_direction(gtk4::TextDirection::Ltr);
@@ -1149,114 +997,108 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     header.append(&text_col);
     body.append(&header);
 
-    let (command_buffer, error_label): (Option<gtk4::TextBuffer>, Option<gtk4::Label>) =
-        if let Some(command) = spec.command {
-            let view = gtk4::TextView::new();
-            view.set_monospace(true);
-            view.set_wrap_mode(gtk4::WrapMode::None);
-            view.set_accepts_tab(false);
-            view.set_left_margin(10);
-            view.set_right_margin(10);
-            view.set_top_margin(8);
-            view.set_bottom_margin(10);
-            view.add_css_class("korterm-code-text");
-            view.update_property(&[gtk4::accessible::Property::Label(text(
-                "Command to send",
-                "Команда для отправки",
-            ))]);
-            if let Some((family, points)) = spec.font {
-                crate::paste_dialog::apply_font(&view, family, points);
-            }
-            let buffer = view.buffer();
-            buffer.set_text(command);
-            crate::ai_markdown::apply_shell_buffer(&buffer);
+    let view = gtk4::TextView::new();
+    view.set_monospace(true);
+    view.set_wrap_mode(gtk4::WrapMode::None);
+    view.set_accepts_tab(false);
+    view.set_left_margin(10);
+    view.set_right_margin(10);
+    view.set_top_margin(8);
+    view.set_bottom_margin(10);
+    view.add_css_class("korterm-code-text");
+    view.update_property(&[gtk4::accessible::Property::Label(text(
+        "Command to send",
+        "Команда для отправки",
+    ))]);
+    if let Some((family, points)) = options.font {
+        crate::paste_dialog::apply_font(&view, family, points);
+    }
+    let command_buffer = view.buffer();
+    command_buffer.set_text(options.command);
+    crate::ai_markdown::apply_shell_buffer(&command_buffer);
 
-            let code_frame = gtk4::Frame::new(None);
-            code_frame.add_css_class("korterm-code-frame");
-            code_frame.set_hexpand(true);
-            code_frame.set_vexpand(true);
-            let code_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-            code_col.set_hexpand(true);
-            code_col.set_vexpand(true);
+    let code_frame = gtk4::Frame::new(None);
+    code_frame.add_css_class("korterm-code-frame");
+    code_frame.set_hexpand(true);
+    code_frame.set_vexpand(true);
+    let code_col = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    code_col.set_hexpand(true);
+    code_col.set_vexpand(true);
 
-            let code_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            code_header.add_css_class("korterm-code-header");
-            let lang_label = gtk4::Label::new(Some("shell"));
-            lang_label.set_xalign(0.0);
-            lang_label.set_hexpand(true);
-            lang_label.add_css_class("korterm-code-lang");
-            code_header.append(&lang_label);
-            code_col.append(&code_header);
+    let code_header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    code_header.add_css_class("korterm-code-header");
+    let lang_label = gtk4::Label::new(Some("shell"));
+    lang_label.set_xalign(0.0);
+    lang_label.set_hexpand(true);
+    lang_label.add_css_class("korterm-code-lang");
+    code_header.append(&lang_label);
+    code_col.append(&code_header);
 
-            let scroll = gtk4::ScrolledWindow::builder()
-                .child(&view)
-                .hscrollbar_policy(gtk4::PolicyType::Automatic)
-                .vscrollbar_policy(gtk4::PolicyType::Automatic)
-                .overlay_scrolling(false)
-                .propagate_natural_height(true)
-                .propagate_natural_width(false)
-                .hexpand(true)
-                .vexpand(true)
-                .min_content_width(240)
-                .min_content_height(120)
-                .max_content_height(360)
-                .build();
-            scroll.add_css_class("korterm-code-scroll");
-            code_col.append(&scroll);
-            code_frame.set_child(Some(&code_col));
-            body.append(&code_frame);
+    let scroll = gtk4::ScrolledWindow::builder()
+        .child(&view)
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Automatic)
+        .overlay_scrolling(false)
+        .propagate_natural_height(true)
+        .propagate_natural_width(false)
+        .hexpand(true)
+        .vexpand(true)
+        .min_content_width(240)
+        .min_content_height(120)
+        .max_content_height(360)
+        .build();
+    scroll.add_css_class("korterm-code-scroll");
+    code_col.append(&scroll);
+    code_frame.set_child(Some(&code_col));
+    body.append(&code_frame);
 
-            let wrap_check = gtk4::CheckButton::with_label(text("Wrap lines", "Переносить строки"));
-            wrap_check.add_css_class("korterm-wrap-toggle");
-            wrap_check.set_halign(gtk4::Align::Start);
-            wrap_check.set_active(false);
-            {
-                let view_weak = view.downgrade();
-                let scroll_weak = scroll.downgrade();
-                wrap_check.connect_toggled(move |check| {
-                    let wrap = check.is_active();
-                    if let Some(view) = view_weak.upgrade() {
-                        view.set_wrap_mode(if wrap {
-                            gtk4::WrapMode::WordChar
-                        } else {
-                            gtk4::WrapMode::None
-                        });
-                    }
-                    if let Some(scroll) = scroll_weak.upgrade() {
-                        scroll.set_hscrollbar_policy(if wrap {
-                            gtk4::PolicyType::Never
-                        } else {
-                            gtk4::PolicyType::Automatic
-                        });
-                    }
+    let wrap_check = gtk4::CheckButton::with_label(text("Wrap lines", "Переносить строки"));
+    wrap_check.add_css_class("korterm-wrap-toggle");
+    wrap_check.set_halign(gtk4::Align::Start);
+    wrap_check.set_active(false);
+    {
+        let view_weak = view.downgrade();
+        let scroll_weak = scroll.downgrade();
+        wrap_check.connect_toggled(move |check| {
+            let wrap = check.is_active();
+            if let Some(view) = view_weak.upgrade() {
+                view.set_wrap_mode(if wrap {
+                    gtk4::WrapMode::WordChar
+                } else {
+                    gtk4::WrapMode::None
                 });
             }
-            body.append(&wrap_check);
-
-            let error = gtk4::Label::new(None);
-            error.set_xalign(0.0);
-            error.set_wrap(true);
-            error.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-            error.set_width_chars(1);
-            error.set_max_width_chars(76);
-            error.add_css_class("error");
-            error.set_visible(false);
-            error.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
-            {
-                let error_weak = error.downgrade();
-                buffer.connect_changed(move |_| {
-                    if let Some(label) = error_weak.upgrade() {
-                        label.set_label("");
-                    }
+            if let Some(scroll) = scroll_weak.upgrade() {
+                scroll.set_hscrollbar_policy(if wrap {
+                    gtk4::PolicyType::Never
+                } else {
+                    gtk4::PolicyType::Automatic
                 });
             }
-            body.append(&error);
-            (Some(buffer), Some(error))
-        } else {
-            (None, None)
-        };
+        });
+    }
+    body.append(&wrap_check);
 
-    let require_non_empty = spec.require_non_empty;
+    let error_label = gtk4::Label::new(None);
+    error_label.set_xalign(0.0);
+    error_label.set_wrap(true);
+    error_label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+    error_label.set_width_chars(1);
+    error_label.set_max_width_chars(76);
+    error_label.add_css_class("error");
+    error_label.set_visible(false);
+    error_label.connect_label_notify(|label| label.set_visible(!label.label().is_empty()));
+    {
+        let error_weak = error_label.downgrade();
+        command_buffer.connect_changed(move |_| {
+            if let Some(label) = error_weak.upgrade() {
+                label.set_label("");
+            }
+        });
+    }
+    body.append(&error_label);
+
+    let require_non_empty = options.require_non_empty;
     let done: Rc<RefCell<Option<ConfirmOutcome>>> = Rc::new(RefCell::new(Some(outcome)));
     let completed = Rc::new(Cell::new(false));
     let cancel_pending = {
@@ -1282,17 +1124,11 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
                 return;
             }
             if accepted {
-                if require_non_empty
-                    && command_buffer
-                        .as_ref()
-                        .is_some_and(|buf| !has_command_body(buf))
-                {
+                if require_non_empty && !has_command_body(&command_buffer) {
                     return;
                 }
-                let text = command_buffer.as_ref().map_or_else(String::new, |buf| {
-                    let (start, end) = buf.bounds();
-                    buf.text(&start, &end, false).to_string()
-                });
+                let (start, end) = command_buffer.bounds();
+                let text = command_buffer.text(&start, &end, false).to_string();
                 let taken = done.borrow_mut().take();
                 match taken {
                     Some(ConfirmOutcome::Checked {
@@ -1320,9 +1156,7 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
                                     on_accept,
                                     on_closed,
                                 });
-                                if let Some(label) = error_label.as_ref() {
-                                    label.set_label(&msg);
-                                }
+                                error_label.set_label(&msg);
                             }
                         }
                     },
@@ -1360,26 +1194,24 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     buttons.set_halign(gtk4::Align::End);
     buttons.set_margin_top(4);
 
-    let cancel = gtk4::Button::with_label(spec.cancel_label);
+    let cancel = gtk4::Button::with_label(options.cancel_label);
     cancel.add_css_class("korterm-modal-cancel");
     {
         let finish = Rc::clone(&finish);
         cancel.connect_clicked(move |_| finish(false));
     }
 
-    let accept = gtk4::Button::with_label(spec.accept_label);
-    accept.add_css_class(match spec.style {
+    let accept = gtk4::Button::with_label(options.accept_label);
+    accept.add_css_class(match options.style {
         ConfirmStyle::Primary => "suggested-action",
         ConfirmStyle::Destructive => "destructive-action",
     });
     if require_non_empty {
-        if let Some(buf) = &command_buffer {
-            accept.set_sensitive(has_command_body(buf));
-            let accept_btn = accept.clone();
-            buf.connect_changed(move |buf| {
-                accept_btn.set_sensitive(has_command_body(buf));
-            });
-        }
+        accept.set_sensitive(has_command_body(&command_buffer));
+        let accept_btn = accept.clone();
+        command_buffer.connect_changed(move |buf| {
+            accept_btn.set_sensitive(has_command_body(buf));
+        });
     }
     {
         let finish = Rc::clone(&finish);
@@ -1416,9 +1248,15 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
                 finish(false);
                 return glib::Propagation::Stop;
             }
-            if is_command
-                && (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
+            if (key == gdk::Key::Return || key == gdk::Key::KP_Enter)
                 && state.contains(gdk::ModifierType::CONTROL_MASK)
+                && !state.intersects(
+                    gdk::ModifierType::SHIFT_MASK
+                        | gdk::ModifierType::ALT_MASK
+                        | gdk::ModifierType::SUPER_MASK
+                        | gdk::ModifierType::META_MASK
+                        | gdk::ModifierType::HYPER_MASK,
+                )
             {
                 if accept.is_sensitive() {
                     finish(true);
@@ -1432,99 +1270,6 @@ fn confirm_inner(spec: ConfirmSpec<'_>, outcome: ConfirmOutcome) {
     window.set_default_widget(Some(&cancel));
     window.present();
     cancel.grab_focus();
-}
-
-/// Presents a rounded KorTerm alert/error modal window.
-pub(crate) fn alert(parent: Option<&gtk4::Window>, title: &str, detail: &str) {
-    if gdk::Display::default().is_none() {
-        return;
-    }
-    let window = gtk4::Window::builder()
-        .title(title)
-        .modal(true)
-        .resizable(false)
-        .default_width(430)
-        .build();
-    if let Some(parent) = parent {
-        window.set_transient_for(Some(parent));
-        window.set_destroy_with_parent(true);
-    }
-    style_window(&window, false);
-
-    let body = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-    body.add_css_class("korterm-modal-dialog-body");
-
-    let accent = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    accent.add_css_class("korterm-modal-accent");
-    accent.add_css_class("destructive");
-    body.append(&accent);
-
-    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
-    let badge = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-    badge.add_css_class("korterm-modal-badge");
-    badge.add_css_class("destructive");
-    badge.set_hexpand(false);
-    badge.set_halign(gtk4::Align::Start);
-    badge.set_valign(gtk4::Align::Start);
-    let badge_icon = crate::tabler_icons::named_image("korkit-tabler-alert-triangle-symbolic");
-    badge_icon.set_pixel_size(18);
-    badge_icon.set_halign(gtk4::Align::Center);
-    badge_icon.set_valign(gtk4::Align::Center);
-    badge_icon.set_hexpand(true);
-    badge.append(&badge_icon);
-    header.append(&badge);
-
-    let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    text_col.set_hexpand(true);
-    let heading = gtk4::Label::new(Some(title));
-    heading.set_xalign(0.0);
-    heading.set_wrap(true);
-    heading.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-    heading.set_max_width_chars(46);
-    heading.add_css_class("korterm-modal-title");
-    text_col.append(&heading);
-
-    let mut detail_label: Option<gtk4::Label> = None;
-    if !detail.is_empty() {
-        let subtitle = gtk4::Label::new(Some(detail));
-        subtitle.set_xalign(0.0);
-        subtitle.set_wrap(true);
-        subtitle.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
-        subtitle.set_selectable(true);
-        subtitle.set_max_width_chars(52);
-        subtitle.add_css_class("korterm-modal-detail");
-        text_col.append(&subtitle);
-        detail_label = Some(subtitle);
-    }
-    header.append(&text_col);
-    body.append(&header);
-
-    let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-    buttons.add_css_class("korterm-modal-actions");
-    buttons.set_halign(gtk4::Align::End);
-    buttons.set_margin_top(4);
-
-    let ok = gtk4::Button::with_label(text("OK", "ОК"));
-    ok.add_css_class("suggested-action");
-    {
-        let weak = window.downgrade();
-        ok.connect_clicked(move |_| {
-            if let Some(window) = weak.upgrade() {
-                window.close();
-            }
-        });
-    }
-    buttons.append(&ok);
-    body.append(&buttons);
-
-    window.set_child(Some(&body));
-    install_escape(&window);
-    window.set_default_widget(Some(&ok));
-    window.present();
-    if let Some(subtitle) = detail_label {
-        subtitle.select_region(0, 0);
-    }
-    ok.grab_focus();
 }
 
 #[cfg(test)]
@@ -2108,6 +1853,120 @@ mod tests {
         assert_eq!(closed_count.get(), 1);
         assert_eq!(rejected_once.borrow().as_deref(), Some("echo checked\n"));
         assert!(!is_command_confirm_active(&parent));
+
+        parent.close();
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_confirm_and_alert_delegate_cleanly_to_korkit() {
+        gtk4::init().unwrap();
+        crate::tabler_icons::init();
+        crate::chrome_theme::set_theme(
+            &korterm_render::Theme::kornord_dark(),
+            crate::settings::InterfaceColors::Terminal,
+        );
+        let parent = gtk4::Window::new();
+        parent.present();
+
+        fn find_button(root: &gtk4::Widget, css_class: &str) -> Option<gtk4::Button> {
+            if root.has_css_class(css_class) {
+                if let Ok(btn) = root.clone().downcast::<gtk4::Button>() {
+                    return Some(btn);
+                }
+            }
+            let mut child = root.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_button(&current, css_class) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+
+        fn find_label(root: &gtk4::Widget, text: &str) -> Option<gtk4::Label> {
+            if let Some(label) = root.downcast_ref::<gtk4::Label>() {
+                if label.text() == text {
+                    return Some(label.clone());
+                }
+            }
+            let mut child = root.first_child();
+            while let Some(current) = child {
+                if let Some(found) = find_label(&current, text) {
+                    return Some(found);
+                }
+                child = current.next_sibling();
+            }
+            None
+        }
+
+        let cancelled: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        {
+            let cancelled = Rc::clone(&cancelled);
+            confirm(
+                Some(&parent),
+                "Delete item?",
+                "Cannot undo",
+                "Cancel",
+                "Delete",
+                ConfirmStyle::Destructive,
+                move |accepted| cancelled.set(Some(accepted)),
+            );
+        }
+        assert!(has_modal_transient(&parent));
+        let win1 = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.transient_for().as_ref() == Some(&parent))
+            .expect("destructive confirm dialog");
+        find_button(win1.upcast_ref(), "kor-modal-cancel")
+            .expect("cancel button")
+            .emit_clicked();
+        while glib::MainContext::default().iteration(false) {}
+        assert_eq!(cancelled.get(), Some(false));
+        assert!(!has_modal_transient(&parent));
+
+        let accepted: Rc<Cell<Option<bool>>> = Rc::new(Cell::new(None));
+        {
+            let accepted = Rc::clone(&accepted);
+            confirm(
+                Some(&parent),
+                "Proceed?",
+                "Confirm action",
+                "Cancel",
+                "Accept",
+                ConfirmStyle::Primary,
+                move |ok| accepted.set(Some(ok)),
+            );
+        }
+        assert!(has_modal_transient(&parent));
+        let win2 = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.transient_for().as_ref() == Some(&parent))
+            .expect("primary confirm dialog");
+        find_button(win2.upcast_ref(), "suggested-action")
+            .expect("accept button")
+            .emit_clicked();
+        while glib::MainContext::default().iteration(false) {}
+        assert_eq!(accepted.get(), Some(true));
+        assert!(!has_modal_transient(&parent));
+
+        alert(Some(&parent), "Error title", "Detail text");
+        assert!(has_modal_transient(&parent));
+        let win3 = gtk4::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Window>().ok())
+            .find(|w| w.transient_for().as_ref() == Some(&parent))
+            .expect("alert dialog");
+        let detail = find_label(win3.upcast_ref(), "Detail text").expect("detail label");
+        assert!(matches!(detail.selection_bounds(), None | Some((0, 0))));
+        find_button(win3.upcast_ref(), "suggested-action")
+            .expect("ok button")
+            .emit_clicked();
+        while glib::MainContext::default().iteration(false) {}
+        assert!(!has_modal_transient(&parent));
 
         parent.close();
     }

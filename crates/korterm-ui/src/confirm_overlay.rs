@@ -290,7 +290,10 @@ fn present_fallback_window(
         .modal(true)
         .resizable(true)
         .build();
-    window.set_transient_for(parent);
+    if let Some(parent) = parent {
+        window.set_transient_for(Some(parent));
+        window.set_destroy_with_parent(true);
+    }
     crate::modal::style_window(&window, true);
     let done: ConfirmDone = Rc::new(RefCell::new(Some(Box::new(done))));
     let finish: Rc<dyn Fn(Option<String>)> = {
@@ -643,8 +646,13 @@ fn build_card(
         code_keys.connect_key_pressed(move |_, key, _, state| {
             if matches!(key, gtk4::gdk::Key::Return | gtk4::gdk::Key::KP_Enter) {
                 let ctrl_only = state.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
-                    && !state.contains(gtk4::gdk::ModifierType::SHIFT_MASK)
-                    && !state.contains(gtk4::gdk::ModifierType::ALT_MASK);
+                    && !state.intersects(
+                        gtk4::gdk::ModifierType::SHIFT_MASK
+                            | gtk4::gdk::ModifierType::ALT_MASK
+                            | gtk4::gdk::ModifierType::SUPER_MASK
+                            | gtk4::gdk::ModifierType::META_MASK
+                            | gtk4::gdk::ModifierType::HYPER_MASK,
+                    );
                 if ctrl_only {
                     if let Some(run) = run.upgrade() {
                         if run.is_sensitive() {
