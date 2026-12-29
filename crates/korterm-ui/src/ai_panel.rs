@@ -333,7 +333,7 @@ popover.ai-dialog-menu > arrow {
     color: #eceff4;
 }
 .ai-panel .ai-message .ai-markdown-code-text selection,
-.ai-panel .ai-message .ai-command-code selection {
+.ai-panel .ai-command-code selection {
     background-color: #2e3440;
     color: #eceff4;
 }
@@ -437,6 +437,9 @@ popover.ai-dialog-menu > arrow {
 .ai-panel .dim-label,
 .ai-panel .ai-tool-note,
 .ai-panel .ai-empty-hint { color: #fbfce0; }
+.ai-panel .ai-message-assistant .ai-tool-command { margin: 4px 0 4px 0; }
+.ai-panel .ai-message-assistant .ai-tool-command .ai-command-card { margin-top: 4px; margin-bottom: 2px; }
+.ai-panel .ai-message-assistant .ai-tool-note { color: #c8d9e8; margin: 2px 2px 0 2px; }
 .ai-panel .ai-empty-title { color: #fdfdfd; }
 .ai-panel .ai-toolbar button:not(.suggested-action):not(.destructive-action):not(.ai-capture-stop),
 .ai-panel .ai-header button,
@@ -540,6 +543,7 @@ struct ChatMessage {
     role: korterm_ai::Role,
     content: String,
     attachments: Vec<Attachment>,
+    tool_command: Option<korterm_ai::history::ToolCommand>,
 }
 
 impl ChatMessage {
@@ -548,6 +552,7 @@ impl ChatMessage {
             role: korterm_ai::Role::User,
             content,
             attachments,
+            tool_command: None,
         }
     }
 
@@ -556,6 +561,16 @@ impl ChatMessage {
             role: korterm_ai::Role::Assistant,
             content,
             attachments: Vec::new(),
+            tool_command: None,
+        }
+    }
+
+    fn tool_command(command: String, status: String) -> Self {
+        Self {
+            role: korterm_ai::Role::Tool,
+            content: String::new(),
+            attachments: Vec::new(),
+            tool_command: Some(korterm_ai::history::ToolCommand { command, status }),
         }
     }
 
@@ -571,6 +586,34 @@ impl ChatMessage {
         }
         Message::new(self.role, content)
     }
+}
+
+fn provider_messages(conversation: &[ChatMessage]) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::new();
+    for message in conversation {
+        if message.tool_command.is_some() || message.role == korterm_ai::Role::Tool {
+            continue;
+        }
+        let next = message.provider_message();
+        // Coalesce adjacent assistant messages (e.g. tool-round preamble + final reply)
+        // so providers requiring strict role alternation never reject follow-up turns.
+        if next.role == korterm_ai::Role::Assistant {
+            if let Some(prev) = out
+                .last_mut()
+                .filter(|m| m.role == korterm_ai::Role::Assistant)
+            {
+                if !next.content.trim().is_empty() {
+                    if !prev.content.is_empty() {
+                        prev.content.push_str("\n\n");
+                    }
+                    prev.content.push_str(&next.content);
+                }
+                continue;
+            }
+        }
+        out.push(next);
+    }
+    out
 }
 
 /// The terminal pane the conversation reads from. Ids are stable; indices are not.
@@ -661,6 +704,7 @@ enum ActiveTool {
     Pending {
         call_id: String,
         rx: mpsc::Receiver<Result<String, String>>,
+        command_ui: Option<(gtk4::Label, usize)>,
     },
 }
 
@@ -2354,6 +2398,7 @@ impl Inner {
                         text: attachment.text.clone(),
                     })
                     .collect(),
+                tool_command: message.tool_command.clone(),
             })
             .collect();
         if let Some(existing) = position {
@@ -2629,6 +2674,7 @@ impl Inner {
                             text: attachment.text,
                         })
                         .collect(),
+                    tool_command: turn.tool_command,
                 })
                 .collect(),
             attachments: Vec::new(),
@@ -3025,11 +3071,18 @@ impl Inner {
             self.messages.append(&empty);
         }
         for message in messages {
-            self.append_message(
-                message.role.as_str(),
-                &message.content,
-                &message.attachments,
-            );
+            if let Some(tool_command) = &message.tool_command {
+                self.append_tool_command_card(
+                    &tool_command.command,
+                    (!tool_command.status.is_empty()).then_some(tool_command.status.as_str()),
+                );
+            } else {
+                self.append_message(
+                    message.role.as_str(),
+                    &message.content,
+                    &message.attachments,
+                );
+            }
         }
     }
 
@@ -3455,6 +3508,35 @@ impl Inner {
                 korterm_ai::safe_assistant_text(&partial),
             ));
         }
+        let active_tool_ui = {
+            let running = self.running.borrow();
+            running.as_ref().and_then(|running| {
+                running
+                    .tools
+                    .as_ref()
+                    .and_then(|tools| match &tools.active {
+                        Some(ActiveTool::Pending {
+                            command_ui: Some((label, idx)),
+                            ..
+                        }) => Some((label.clone(), *idx)),
+                        _ => None,
+                    })
+            })
+        };
+        if let Some((label, idx)) = active_tool_ui {
+            let cancelled = text("↳ cancelled", "↳ отменено");
+            if !label.get_visible() || label.text().is_empty() {
+                label.set_text(cancelled);
+                label.set_visible(true);
+            }
+            if let Some(entry) = self.conversation.borrow_mut().get_mut(idx) {
+                if let Some(tc) = entry.tool_command.as_mut() {
+                    if tc.status.is_empty() {
+                        tc.status = cancelled.to_string();
+                    }
+                }
+            }
+        }
         // The provider thread notices the flag, and its remaining events land in a dropped
         // channel; the poll loop ends when it finds no running request.
         self.end_request();
@@ -3791,13 +3873,14 @@ impl Inner {
                 return;
             }
         }
-        let mut candidate: Vec<_> = self
-            .conversation
-            .borrow()
-            .iter()
-            .take(self.retry_start.get().unwrap_or(usize::MAX))
-            .map(ChatMessage::provider_message)
-            .collect();
+        let mut candidate = {
+            let conversation = self.conversation.borrow();
+            let end = self
+                .retry_start
+                .get()
+                .map_or(conversation.len(), |start| start.min(conversation.len()));
+            provider_messages(&conversation[..end])
+        };
         candidate.push(
             ChatMessage::user(draft.clone(), self.attachments.borrow().clone()).provider_message(),
         );
@@ -3855,12 +3938,7 @@ impl Inner {
         self.input.set_editable(false);
         self.attachments_row.set_sensitive(false);
 
-        let mut messages: Vec<Message> = self
-            .conversation
-            .borrow()
-            .iter()
-            .map(ChatMessage::provider_message)
-            .collect();
+        let mut messages = provider_messages(&self.conversation.borrow());
         self.prepend_system_instructions(target_bound, &mut messages);
         *self.agent_messages.borrow_mut() = messages.clone();
         *self.agent_provider.borrow_mut() = Some(Rc::clone(&provider));
@@ -4030,13 +4108,13 @@ impl Inner {
                         .to_string();
                     }
                 }
-                if let Some(block) = self
+                if let Some((block, bubble)) = self
                     .running
                     .borrow()
                     .as_ref()
-                    .map(|running| running.bubble_block.clone())
+                    .map(|running| (running.bubble_block.clone(), running.bubble.clone()))
                 {
-                    self.messages.remove(&block);
+                    self.remove_streaming_bubble(&block, &bubble);
                 }
                 let auto_save = self.save_selection_commands.replace(false);
                 let mut saved_summary = Vec::new();
@@ -4226,8 +4304,49 @@ impl Inner {
         label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
         label.set_width_chars(1);
         label.set_selectable(true);
-        self.messages.append(&label);
+        if let Some(block) = self
+            .messages
+            .last_child()
+            .and_then(|child| child.downcast::<gtk4::Box>().ok())
+            .filter(|block| block.has_css_class("ai-message-assistant"))
+        {
+            block.append(&label);
+        } else {
+            self.messages.append(&label);
+        }
         self.scroll_to_bottom();
+    }
+
+    fn append_tool_command_card(&self, command: &str, status: Option<&str>) -> gtk4::Label {
+        let block = self.ensure_assistant_bubble();
+        let wrapper = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        wrapper.add_css_class("ai-tool-command");
+        let suggestion = korterm_ai::CommandSuggestion {
+            command: command.to_string(),
+            purpose: String::new(),
+            risks: Vec::new(),
+        };
+        let card = self.build_command_card(&suggestion, text("Command request", "Запрос команды"));
+        wrapper.append(&card);
+
+        let label = gtk4::Label::new(None);
+        label.add_css_class("ai-tool-note");
+        label.add_css_class("dim-label");
+        label.set_xalign(0.0);
+        label.set_wrap(true);
+        label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        label.set_width_chars(1);
+        label.set_selectable(true);
+        if let Some(status) = status.filter(|s| !s.is_empty()) {
+            label.set_text(&truncate_tool_note(status));
+            label.set_visible(true);
+        } else {
+            label.set_visible(false);
+        }
+        wrapper.append(&label);
+        block.append(&wrapper);
+        self.scroll_to_bottom();
+        label
     }
 
     /// The model asked for tools. Show what it said, then run the calls one by one.
@@ -4236,16 +4355,19 @@ impl Inner {
         answer: String,
         calls: Vec<korterm_ai::ToolCall>,
     ) -> glib::ControlFlow {
-        if let Some(block) = self
+        if let Some((block, bubble)) = self
             .running
             .borrow()
             .as_ref()
-            .map(|running| running.bubble_block.clone())
+            .map(|running| (running.bubble_block.clone(), running.bubble.clone()))
         {
-            self.messages.remove(&block);
+            self.remove_streaming_bubble(&block, &bubble);
         }
         if !answer.trim().is_empty() {
             self.append_message("assistant", &answer, &[]);
+            self.conversation
+                .borrow_mut()
+                .push(ChatMessage::assistant(answer.clone()));
         }
         if let Some(running) = self.running.borrow_mut().as_mut() {
             running.answer.clear();
@@ -4274,7 +4396,24 @@ impl Inner {
             if let Some(active) = run.active.take() {
                 match self.poll_active_tool(&active) {
                     Some((id, result)) => {
-                        self.append_tool_note(&format!("↳ {}", first_line(&result)));
+                        let status = format_tool_status_line(&result);
+                        if let ActiveTool::Pending {
+                            command_ui: Some((status_label, conv_index)),
+                            ..
+                        } = active
+                        {
+                            status_label.set_text(&status);
+                            status_label.set_visible(true);
+                            self.scroll_to_bottom();
+                            if let Some(entry) = self.conversation.borrow_mut().get_mut(conv_index)
+                            {
+                                if let Some(tc) = entry.tool_command.as_mut() {
+                                    tc.status = status;
+                                }
+                            }
+                        } else {
+                            self.append_tool_note(&status);
+                        }
                         run.results.push(Message::tool_result(id, result));
                     }
                     None => {
@@ -4289,18 +4428,55 @@ impl Inner {
             let Some(call) = run.queue.pop_front() else {
                 break;
             };
-            self.append_tool_note(&describe_tool_call(&call));
-            match self.start_tool(&call) {
-                ToolStart::Immediate(result) => {
-                    self.append_tool_note(&format!("↳ {}", first_line(&result)));
-                    run.results
-                        .push(Message::tool_result(call.id.clone(), result));
+            if let Some(command) = extract_run_command_arg(&call) {
+                // Keep the model's requested command text even if the user edits it in the
+                // confirmation overlay; store only the short single-line outcome status.
+                let status_label = self.append_tool_command_card(&command, None);
+                let conv_index = {
+                    let mut conversation = self.conversation.borrow_mut();
+                    conversation.push(ChatMessage::tool_command(
+                        bounded_stored_command(&command),
+                        String::new(),
+                    ));
+                    conversation.len() - 1
+                };
+                match self.start_tool(&call) {
+                    ToolStart::Immediate(result) => {
+                        let status = format_tool_status_line(&result);
+                        status_label.set_text(&status);
+                        status_label.set_visible(true);
+                        self.scroll_to_bottom();
+                        if let Some(entry) = self.conversation.borrow_mut().get_mut(conv_index) {
+                            if let Some(tc) = entry.tool_command.as_mut() {
+                                tc.status = status;
+                            }
+                        }
+                        run.results
+                            .push(Message::tool_result(call.id.clone(), result));
+                    }
+                    ToolStart::Pending(rx) => {
+                        run.active = Some(ActiveTool::Pending {
+                            call_id: call.id.clone(),
+                            rx,
+                            command_ui: Some((status_label, conv_index)),
+                        });
+                    }
                 }
-                ToolStart::Pending(rx) => {
-                    run.active = Some(ActiveTool::Pending {
-                        call_id: call.id.clone(),
-                        rx,
-                    });
+            } else {
+                self.append_tool_note(&describe_tool_call(&call));
+                match self.start_tool(&call) {
+                    ToolStart::Immediate(result) => {
+                        self.append_tool_note(&format_tool_status_line(&result));
+                        run.results
+                            .push(Message::tool_result(call.id.clone(), result));
+                    }
+                    ToolStart::Pending(rx) => {
+                        run.active = Some(ActiveTool::Pending {
+                            call_id: call.id.clone(),
+                            rx,
+                            command_ui: None,
+                        });
+                    }
                 }
             }
         }
@@ -4309,7 +4485,7 @@ impl Inner {
 
     fn poll_active_tool(&self, active: &ActiveTool) -> Option<(String, String)> {
         match active {
-            ActiveTool::Pending { call_id, rx } => match rx.try_recv() {
+            ActiveTool::Pending { call_id, rx, .. } => match rx.try_recv() {
                 Ok(Ok(found)) => Some((call_id.clone(), found)),
                 Ok(Err(err)) => Some((call_id.clone(), format!("error: {err}"))),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -4859,6 +5035,7 @@ impl Inner {
             messages.extend(run.results);
             messages.clone()
         };
+        self.save_history();
         self.agent_round.set(self.agent_round.get() + 1);
         let provider = self.agent_provider.borrow().clone();
         let Some(provider) = provider else {
@@ -4950,43 +5127,156 @@ impl Inner {
         adjustment.set_value(adjustment.upper() - adjustment.page_size());
     }
 
-    /// Adds a finished message to the transcript: a role caption, the text, and the titles of
-    /// the fragments that went with it.
-    fn append_message(&self, role: &str, body: &str, attachments: &[Attachment]) {
+    fn build_command_card(
+        &self,
+        command: &korterm_ai::CommandSuggestion,
+        environment: &str,
+    ) -> gtk4::Widget {
+        let proposed = command.command.clone();
+        let insert = {
+            let weak = self.this.borrow().clone();
+            let proposed = proposed.clone();
+            Some(Box::new(move |button: &gtk4::Button| {
+                button.set_sensitive(false);
+                let button = button.clone();
+                if let Some(inner) = weak.upgrade() {
+                    let expected_bound = *inner.bound.borrow();
+                    let expected_chat = inner.chat_id.borrow().clone();
+                    inner.confirm_command_transfer(
+                        expected_bound,
+                        &expected_chat,
+                        &proposed,
+                        false,
+                        move || button.set_sensitive(true),
+                    );
+                } else {
+                    button.set_sensitive(true);
+                }
+            }) as Box<dyn Fn(&gtk4::Button)>)
+        };
+        let run = {
+            let weak = self.this.borrow().clone();
+            let proposed = proposed.clone();
+            Some(Box::new(move |button: &gtk4::Button| {
+                button.set_sensitive(false);
+                let button = button.clone();
+                if let Some(inner) = weak.upgrade() {
+                    let expected_bound = *inner.bound.borrow();
+                    let expected_chat = inner.chat_id.borrow().clone();
+                    inner.confirm_command_transfer(
+                        expected_bound,
+                        &expected_chat,
+                        &proposed,
+                        true,
+                        move || button.set_sensitive(true),
+                    );
+                } else {
+                    button.set_sensitive(true);
+                }
+            }) as Box<dyn Fn(&gtk4::Button)>)
+        };
+        let card = crate::ai_markdown::command_card(
+            command,
+            environment,
+            {
+                let weak = self.this.borrow().clone();
+                let saved = command.command.clone();
+                let purpose = command.purpose.clone();
+                move || {
+                    if let Some(ui) = weak.upgrade().and_then(|inner| inner.ui()) {
+                        ui.quick.add_from_assistant(&saved, &purpose);
+                    }
+                }
+            },
+            insert,
+            run,
+        );
+        let profiles = self.profiles.borrow();
+        Self::update_card_actions(
+            &card,
+            profiles.allow_command_insert,
+            profiles.allow_command_run,
+        );
+        card
+    }
+
+    fn new_assistant_bubble(&self) -> gtk4::Box {
+        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        block.add_css_class("ai-message");
+        block.add_css_class("ai-message-assistant");
+        let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        caption_row.set_halign(gtk4::Align::Center);
+        let icon = gtk4::Image::from_icon_name("korterm-tabler-sparkles-symbolic");
+        icon.set_pixel_size(14);
+        caption_row.append(&icon);
+        let caption_label = gtk4::Label::new(Some(text("Assistant", "Помощник")));
+        caption_label.set_xalign(0.5);
+        caption_label.add_css_class("ai-role");
+        caption_row.append(&caption_label);
+        block.append(&caption_row);
+        block
+    }
+
+    fn ensure_assistant_bubble(&self) -> gtk4::Box {
         if let Some(child) = self.messages.first_child() {
             if child.has_css_class("ai-empty-state") {
                 self.messages.remove(&child);
             }
         }
+        if let Some(block) = self
+            .messages
+            .last_child()
+            .and_then(|child| child.downcast::<gtk4::Box>().ok())
+            .filter(|block| block.has_css_class("ai-message-assistant"))
+        {
+            return block;
+        }
+        let block = self.new_assistant_bubble();
+        self.messages.append(&block);
+        block
+    }
 
-        let caption = match role {
-            "user" => text("You", "Вы"),
-            _ => text("Assistant", "Помощник"),
-        };
-        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        block.add_css_class("ai-message");
-        block.add_css_class(if role == "user" {
-            "ai-message-user"
+    fn remove_streaming_bubble(&self, block: &gtk4::Box, bubble: &gtk4::Label) {
+        if bubble.parent().as_ref() == Some(block.upcast_ref()) {
+            block.remove(bubble);
+        }
+        // Drop the wrapper bubble only if nothing remains besides its header row.
+        let only_header =
+            block.first_child().is_some() && block.first_child() == block.last_child();
+        if only_header && block.parent().as_ref() == Some(self.messages.upcast_ref()) {
+            self.messages.remove(block);
+        }
+    }
+
+    /// Adds a finished message to the transcript: a role caption, the text, and the titles of
+    /// the fragments that went with it.
+    fn append_message(&self, role: &str, body: &str, attachments: &[Attachment]) {
+        let is_user = role == "user";
+        let block = if is_user {
+            if let Some(child) = self.messages.first_child() {
+                if child.has_css_class("ai-empty-state") {
+                    self.messages.remove(&child);
+                }
+            }
+            let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+            block.add_css_class("ai-message");
+            block.add_css_class("ai-message-user");
+            let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            caption_row.set_halign(gtk4::Align::Center);
+            let icon = gtk4::Image::from_icon_name("korterm-tabler-user-symbolic");
+            icon.set_pixel_size(14);
+            caption_row.append(&icon);
+            let caption_label = gtk4::Label::new(Some(text("You", "Вы")));
+            caption_label.set_xalign(0.5);
+            caption_label.add_css_class("ai-role");
+            caption_row.append(&caption_label);
+            block.append(&caption_row);
+            block
         } else {
-            "ai-message-assistant"
-        });
-        let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        caption_row.set_halign(gtk4::Align::Center);
-        let icon_name = if role == "user" {
-            "korterm-tabler-user-symbolic"
-        } else {
-            "korterm-tabler-sparkles-symbolic"
+            self.ensure_assistant_bubble()
         };
-        let icon = gtk4::Image::from_icon_name(icon_name);
-        icon.set_pixel_size(14);
-        caption_row.append(&icon);
-        let caption_label = gtk4::Label::new(Some(caption));
-        caption_label.set_xalign(0.5);
-        caption_label.add_css_class("ai-role");
-        caption_row.append(&caption_label);
-        block.append(&caption_row);
         if !body.trim().is_empty() {
-            if role == "user" {
+            if is_user {
                 let body_label = gtk4::Label::new(Some(body));
                 body_label.set_xalign(0.0);
                 body_label.set_wrap(true);
@@ -5005,76 +5295,7 @@ impl Inner {
                         }
                         korterm_ai::AssistantPart::Command(command) => {
                             if !command.command.is_empty() {
-                                let proposed = command.command.clone();
-                                let insert = {
-                                    let weak = self.this.borrow().clone();
-                                    let proposed = proposed.clone();
-                                    Some(Box::new(move |button: &gtk4::Button| {
-                                        button.set_sensitive(false);
-                                        let button = button.clone();
-                                        if let Some(inner) = weak.upgrade() {
-                                            let expected_bound = *inner.bound.borrow();
-                                            let expected_chat = inner.chat_id.borrow().clone();
-                                            inner.confirm_command_transfer(
-                                                expected_bound,
-                                                &expected_chat,
-                                                &proposed,
-                                                false,
-                                                move || button.set_sensitive(true),
-                                            );
-                                        } else {
-                                            button.set_sensitive(true);
-                                        }
-                                    })
-                                        as Box<dyn Fn(&gtk4::Button)>)
-                                };
-                                let run = {
-                                    let weak = self.this.borrow().clone();
-                                    let proposed = proposed.clone();
-                                    Some(Box::new(move |button: &gtk4::Button| {
-                                        button.set_sensitive(false);
-                                        let button = button.clone();
-                                        if let Some(inner) = weak.upgrade() {
-                                            let expected_bound = *inner.bound.borrow();
-                                            let expected_chat = inner.chat_id.borrow().clone();
-                                            inner.confirm_command_transfer(
-                                                expected_bound,
-                                                &expected_chat,
-                                                &proposed,
-                                                true,
-                                                move || button.set_sensitive(true),
-                                            );
-                                        } else {
-                                            button.set_sensitive(true);
-                                        }
-                                    })
-                                        as Box<dyn Fn(&gtk4::Button)>)
-                                };
-                                let card = crate::ai_markdown::command_card(
-                                    &command,
-                                    &environment,
-                                    {
-                                        let weak = self.this.borrow().clone();
-                                        let saved = command.command.clone();
-                                        let purpose = command.purpose.clone();
-                                        move || {
-                                            if let Some(ui) =
-                                                weak.upgrade().and_then(|inner| inner.ui())
-                                            {
-                                                ui.quick.add_from_assistant(&saved, &purpose);
-                                            }
-                                        }
-                                    },
-                                    insert,
-                                    run,
-                                );
-                                let profiles = self.profiles.borrow();
-                                Self::update_card_actions(
-                                    &card,
-                                    profiles.allow_command_insert,
-                                    profiles.allow_command_run,
-                                );
-                                block.append(&card);
+                                block.append(&self.build_command_card(&command, &environment));
                             }
                         }
                     }
@@ -5106,25 +5327,15 @@ impl Inner {
             expander.set_child(Some(&preview));
             block.append(&expander);
         }
-        self.messages.append(&block);
+        if is_user {
+            self.messages.append(&block);
+        }
         self.scroll_to_bottom();
     }
 
     /// The bubble a streaming answer grows in.
     fn append_streaming_bubble(&self) -> (gtk4::Box, gtk4::Label) {
-        let block = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        block.add_css_class("ai-message");
-        block.add_css_class("ai-message-assistant");
-        let caption_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-        caption_row.set_halign(gtk4::Align::Center);
-        let icon = gtk4::Image::from_icon_name("korterm-tabler-sparkles-symbolic");
-        icon.set_pixel_size(14);
-        caption_row.append(&icon);
-        let caption = gtk4::Label::new(Some(text("Assistant", "Помощник")));
-        caption.set_xalign(0.5);
-        caption.add_css_class("ai-role");
-        caption_row.append(&caption);
-        block.append(&caption_row);
+        let block = self.ensure_assistant_bubble();
         let bubble = gtk4::Label::new(Some(text("Thinking…", "Думаю…")));
         bubble.set_xalign(0.0);
         bubble.set_wrap(true);
@@ -5133,7 +5344,6 @@ impl Inner {
         bubble.set_selectable(true);
         bubble.add_css_class("dim-label");
         block.append(&bubble);
-        self.messages.append(&block);
         self.scroll_to_bottom();
         (block, bubble)
     }
@@ -5220,8 +5430,40 @@ fn command_tool_precheck_refusal(
     None
 }
 
+const MAX_STORED_TOOL_COMMAND_BYTES: usize = 16 * 1024;
+
+fn extract_run_command_arg(call: &korterm_ai::ToolCall) -> Option<String> {
+    if call.function.name != korterm_ai::agent::TOOL_RUN_COMMAND {
+        return None;
+    }
+    let args = call.args()?;
+    let command = args.get("command")?.as_str()?;
+    (!command.trim().is_empty()).then(|| command.to_string())
+}
+
+fn bounded_stored_command(command: &str) -> String {
+    if command.len() <= MAX_STORED_TOOL_COMMAND_BYTES {
+        return command.to_string();
+    }
+    let mut end = MAX_STORED_TOOL_COMMAND_BYTES;
+    while end > 0 && !command.is_char_boundary(end) {
+        end -= 1;
+    }
+    command[..end].to_string()
+}
+
 fn first_line(result: &str) -> &str {
     result.lines().next().unwrap_or("")
+}
+
+/// Formats a short single-line tool outcome for the UI transcript, omitting the boilerplate
+/// shell-integration caveat that is only relevant to the model.
+fn format_tool_status_line(result: &str) -> String {
+    let line = first_line(result)
+        .replace("; exit status unknown without shell integration", "")
+        .replace(" (exit status unknown without shell integration)", "")
+        .replace("exit status unknown without shell integration, ", "");
+    truncate_tool_note(&format!("↳ {line}"))
 }
 
 fn describe_tool_call(call: &korterm_ai::ToolCall) -> String {
@@ -5430,6 +5672,12 @@ fn conversation_matches_search(
     for turn in &conversation.turns {
         haystack.push('\n');
         haystack.push_str(&turn.content);
+        if let Some(tc) = &turn.tool_command {
+            haystack.push('\n');
+            haystack.push_str(&tc.command);
+            haystack.push('\n');
+            haystack.push_str(&tc.status);
+        }
     }
     let haystack = haystack.to_lowercase();
     query
@@ -5449,6 +5697,16 @@ fn archived_transcript_text(conversation: &korterm_ai::history::Conversation) ->
     for (index, turn) in conversation.turns.iter().enumerate() {
         if index > 0 {
             text_value.push_str("\n\n");
+        }
+        if let Some(tc) = &turn.tool_command {
+            text_value.push_str(text("Command request", "Запрос команды"));
+            text_value.push_str(":\n");
+            text_value.push_str(&tc.command);
+            if !tc.status.is_empty() {
+                text_value.push('\n');
+                text_value.push_str(&tc.status);
+            }
+            continue;
         }
         let role = match turn.role {
             korterm_ai::Role::User => text("You", "Вы"),
@@ -7609,6 +7867,7 @@ mod tests {
             role: korterm_ai::Role::Assistant,
             content: "Проверить журнал nginx".to_string(),
             attachments: Vec::new(),
+            tool_command: None,
         });
 
         assert!(conversation_matches_search(&conversation, "deploy"));
@@ -7652,6 +7911,7 @@ mod tests {
                 title: "Terminal output".to_string(),
                 text: "error: denied".to_string(),
             }],
+            tool_command: None,
         });
         conversation.turns.push(korterm_ai::history::Turn {
             role: korterm_ai::Role::Assistant,
@@ -7660,6 +7920,7 @@ mod tests {
                 title: "Not saved".to_string(),
                 text: String::new(),
             }],
+            tool_command: None,
         });
 
         let rendered = archived_transcript_text(&conversation);
@@ -8406,6 +8667,7 @@ mod tests {
             role: korterm_ai::Role::User,
             content: "Why did it fail?".to_string(),
             attachments: Vec::new(),
+            tool_command: None,
         });
         let archived_id = archived.id.clone();
         panel
@@ -8866,5 +9128,227 @@ mod tests {
         assert!(panel.inner.conversation.borrow().is_empty());
         assert_eq!(buffer_text(&panel.inner.input.buffer()), "");
         assert!(panel.inner.attachments.borrow().is_empty());
+    }
+
+    #[test]
+    fn provider_messages_skips_tool_command_cards_and_coalesces_adjacent_assistant() {
+        let conversation = vec![
+            ChatMessage::user("check".into(), vec![]),
+            ChatMessage::assistant("Checking host.".into()),
+            ChatMessage::tool_command("uname -a".into(), "↳ output captured (10 chars)".into()),
+            ChatMessage::assistant("All good.".into()),
+        ];
+        let messages = provider_messages(&conversation);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].role, korterm_ai::Role::User);
+        assert_eq!(messages[0].content, "check");
+        assert_eq!(messages[1].role, korterm_ai::Role::Assistant);
+        assert_eq!(messages[1].content, "Checking host.\n\nAll good.");
+    }
+
+    #[test]
+    fn archived_search_and_transcript_include_tool_command_cards() {
+        let mut conversation = korterm_ai::history::Conversation::new(
+            "Kernel check",
+            korterm_ai::history::Binding::default(),
+        );
+        conversation.turns.push(korterm_ai::history::Turn {
+            role: korterm_ai::Role::Tool,
+            content: String::new(),
+            attachments: Vec::new(),
+            tool_command: Some(korterm_ai::history::ToolCommand {
+                command: "uname -a".to_string(),
+                status: "↳ output captured (42 chars)".to_string(),
+            }),
+        });
+        assert!(conversation_matches_search(&conversation, "uname"));
+        assert!(conversation_matches_search(&conversation, "captured"));
+        let rendered = archived_transcript_text(&conversation);
+        assert!(rendered.contains("uname -a"));
+        assert!(rendered.contains("↳ output captured (42 chars)"));
+    }
+
+    #[test]
+    fn tool_status_line_omits_shell_integration_suffix() {
+        assert_eq!(
+            format_tool_status_line(
+                "output captured (205 chars; exit status unknown without shell integration)\nbody"
+            ),
+            "↳ output captured (205 chars)"
+        );
+        assert_eq!(
+            format_tool_status_line(
+                "output captured (205 chars, secrets masked; exit status unknown without shell integration)\nbody"
+            ),
+            "↳ output captured (205 chars, secrets masked)"
+        );
+        assert_eq!(
+            format_tool_status_line(
+                "output captured (205 chars, user edited command; exit status unknown without shell integration)\nbody"
+            ),
+            "↳ output captured (205 chars, user edited command)"
+        );
+        assert_eq!(
+            format_tool_status_line(
+                "executed: exact command text and one Enter were queued to the bound terminal; no output was captured before settling (exit status unknown without shell integration)."
+            ),
+            "↳ executed: exact command text and one Enter were queued to the bound terminal; no output was captured before settling."
+        );
+        assert_eq!(
+            format_tool_status_line(
+                "executed: user edited the command before running; edited command text and one Enter were queued to the bound terminal; no output was captured before settling (exit status unknown without shell integration, secrets masked in command).\nExecuted command: echo ok"
+            ),
+            "↳ executed: user edited the command before running; edited command text and one Enter were queued to the bound terminal; no output was captured before settling (secrets masked in command)."
+        );
+        assert_eq!(
+            format_tool_status_line("refused: declined by user"),
+            "↳ refused: declined by user"
+        );
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_agent_run_command_renders_card_keeps_requested_text_and_persists() {
+        let (panel, window, _) = universal_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("ai-history.json.zst");
+        *panel.inner.history_path.borrow_mut() = Some(history_path.clone());
+        {
+            let mut profiles = panel.inner.profiles.borrow_mut();
+            profiles.agent.run_command = true;
+            profiles.allow_command_insert = true;
+            profiles.allow_command_run = true;
+        }
+        let provider = Rc::new(ControlledProvider::default());
+        panel
+            .inner
+            .commit_and_send(provider.clone(), "Check output".into());
+        let call = korterm_ai::ToolCall::new(
+            "run-card-1",
+            "run_command",
+            r#"{"command":"original command"}"#,
+        );
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::ToolCalls(vec![call]))
+            .unwrap();
+        provider.senders.lock().unwrap()[0]
+            .send(ProviderEvent::Done(String::new()))
+            .unwrap();
+        panel.inner.poll_stream();
+        panel.inner.poll_tools();
+
+        let overlay = confirm_card();
+        let mut editor = None;
+        walk_widgets(&overlay, &mut |widget| {
+            if let Ok(view) = widget.clone().downcast::<gtk4::TextView>() {
+                editor = Some(view);
+            }
+        });
+        editor
+            .expect("confirm command editor")
+            .buffer()
+            .set_text("edited command");
+        confirm_run();
+        assert!(panel.inner.command_capture_bar.is_visible());
+        gtk_wait_until(|| {
+            panel
+                .inner
+                .with_bound_session(|s| s.capture_handle().snapshot().text.contains("ignored"))
+                == Some(true)
+        });
+        gtk_button(
+            panel.inner.command_capture_bar.upcast_ref(),
+            &["Send now", "Отправить сейчас"],
+        )
+        .emit_clicked();
+        panel.inner.poll_tools();
+        provider.senders.lock().unwrap()[1]
+            .send(ProviderEvent::Done("Summary reply".into()))
+            .unwrap();
+        panel.inner.poll_stream();
+
+        let check_card = |panel: &AiPanel| {
+            let mut assistant_bubbles = 0usize;
+            let mut tool_in_assistant = false;
+            let mut code_text = None;
+            let mut status_text = None;
+            let mut has_summary = false;
+            walk_widgets(panel.inner.messages.upcast_ref(), &mut |widget| {
+                if widget.has_css_class("ai-message-assistant") {
+                    assistant_bubbles += 1;
+                }
+                if widget.has_css_class("ai-tool-command") {
+                    tool_in_assistant = widget
+                        .parent()
+                        .is_some_and(|p| p.has_css_class("ai-message-assistant"));
+                }
+                if widget.has_css_class("ai-command-code") {
+                    if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+                        code_text = Some(label.text().to_string());
+                    }
+                }
+                if widget.has_css_class("ai-tool-note") {
+                    if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+                        status_text = Some(label.text().to_string());
+                    }
+                }
+                if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+                    if label.text().contains("Summary reply") {
+                        has_summary = true;
+                    }
+                }
+            });
+            assert_eq!(assistant_bubbles, 1, "expected a single assistant bubble");
+            assert!(
+                tool_in_assistant,
+                "command card must live inside the assistant bubble"
+            );
+            assert!(has_summary, "expected summary reply in the same bubble");
+            assert_eq!(code_text.as_deref(), Some("original command"));
+            assert!(status_text.as_deref().is_some_and(|s| {
+                s.starts_with("↳ ") && !s.contains("exit status unknown without shell integration")
+            }));
+            for class in [
+                "ai-copy-button",
+                "ai-insert-button",
+                "ai-run-button",
+                "ai-quick-button",
+            ] {
+                assert!(card_button(panel, class).get_visible(), "expected {class}");
+            }
+        };
+        check_card(&panel);
+
+        {
+            let mut profiles = panel.inner.profiles.borrow_mut();
+            profiles.allow_command_insert = false;
+            profiles.allow_command_run = false;
+        }
+        panel.inner.sync_card_actions();
+        assert!(!card_button(&panel, "ai-insert-button").get_visible());
+        assert!(!card_button(&panel, "ai-run-button").get_visible());
+        {
+            let mut profiles = panel.inner.profiles.borrow_mut();
+            profiles.allow_command_insert = true;
+            profiles.allow_command_run = true;
+        }
+        panel.inner.sync_card_actions();
+        assert!(card_button(&panel, "ai-insert-button").get_visible());
+        assert!(card_button(&panel, "ai-run-button").get_visible());
+
+        panel.inner.stop_clicked();
+        let saved_id = panel.inner.chat_id.borrow().clone();
+        panel.inner.new_chat();
+        assert!(panel.inner.conversation.borrow().is_empty());
+        panel.inner.switch_chat(1);
+        check_card(&panel);
+
+        panel.inner.save_history();
+        let loaded = korterm_ai::history::History::load(&history_path).unwrap();
+        *panel.inner.history.borrow_mut() = loaded;
+        panel.inner.continue_archived(&saved_id);
+        check_card(&panel);
+
+        window.close();
     }
 }

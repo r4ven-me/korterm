@@ -24,12 +24,24 @@ pub struct Attachment {
     pub text: String,
 }
 
+/// A `run_command` request rendered as a command card in the transcript. Stores only the
+/// model's requested command and the single-line outcome summary — never user-edited
+/// command text or captured terminal output.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCommand {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_command: Option<ToolCommand>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +253,8 @@ fn write_stored_history_with(
         content: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         attachments: Option<T>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_command: Option<&'a ToolCommand>,
     }
     #[derive(Serialize)]
     struct StoredAttachment<'a> {
@@ -272,6 +286,7 @@ fn write_stored_history_with(
                     },
                 }))
             }),
+            tool_command: turn.tool_command.as_ref(),
         });
         StoredConversation {
             id: &conversation.id,
@@ -330,6 +345,7 @@ mod tests {
                 title: "Visible area".to_string(),
                 text: "compiler output".repeat(100),
             }],
+            tool_command: None,
         });
         conversation
     }
@@ -515,5 +531,47 @@ mod tests {
         history.purge_older_than_at(0, &std::collections::HashSet::new(), 100);
 
         assert_eq!(history.conversations.len(), 1);
+    }
+
+    #[test]
+    fn tool_command_turn_round_trips_and_loads_legacy_json_without_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-history.json.zst");
+        let mut history = History::default();
+        let mut conv = conversation();
+        conv.turns.push(Turn {
+            role: Role::Tool,
+            content: String::new(),
+            attachments: Vec::new(),
+            tool_command: Some(ToolCommand {
+                command: "uname -a".to_string(),
+                status: "↳ output captured (42 chars)".to_string(),
+            }),
+        });
+        history.conversations.push(conv);
+        history.save(&path).unwrap();
+
+        let mut streamed = Vec::new();
+        write_stored_history(&history, &mut streamed).unwrap();
+        assert_eq!(streamed, serde_json::to_vec(&history).unwrap());
+        assert_eq!(History::load(&path).unwrap(), history);
+
+        let legacy_json = serde_json::json!({
+            "version": VERSION,
+            "save_attachments": true,
+            "conversations": [{
+                "id": "chat-legacy",
+                "title": "Legacy",
+                "binding": { "label": "" },
+                "created_at": 1,
+                "updated_at": 1,
+                "turns": [{
+                    "role": "user",
+                    "content": "hello"
+                }]
+            }]
+        });
+        let loaded: History = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(loaded.conversations[0].turns[0].tool_command, None);
     }
 }
