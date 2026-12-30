@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Retry with the system Mesa EGL vendor when an X11 driver cannot create the desktop OpenGL 3.3 core context required by the terminal; preserve explicit EGL vendor overrides and prevent restart loops.
+
 ## 0.9.26
 
 - Fix the Quick Commands list staying on top of other windows after opening a command's context menu.

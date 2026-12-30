@@ -10,6 +10,7 @@ mod chrome_theme;
 mod confirm_overlay;
 mod file_manager;
 mod find;
+mod gl_backend;
 mod hosts_dialogs;
 mod hosts_panel;
 mod i18n;
@@ -41,6 +42,7 @@ mod wayland;
 mod window_shape;
 mod x11;
 
+pub use gl_backend::prepare_gl_fallback;
 use korterm_render::scene::CursorKind;
 pub use korterm_render::Theme;
 pub use settings::{config_dir, default_path, Settings, SettingsError};
@@ -1059,6 +1061,10 @@ pub fn run(
             .explicit_cli
             .then_some(&active_profile.target),
     );
+    gl_backend::ensure_gl_backend(
+        &app_id,
+        has_cli_flag(&std::env::args_os().collect::<Vec<_>>(), "quit"),
+    );
     let tray_profile_name = active_profile.display_name();
     let active_profile = Rc::new(RefCell::new(active_profile));
     let startup = Rc::new(Startup {
@@ -1116,10 +1122,12 @@ pub fn run(
         let startup_failed = Rc::clone(&startup_failed);
         let start_hidden = Rc::clone(&start_hidden);
         let tray_manager = Rc::clone(&tray_manager);
+
         app.connect_activate(move |app| {
             let Some(windows) = windows.upgrade() else {
                 return;
             };
+
             if !activate(
                 app,
                 &startup,
