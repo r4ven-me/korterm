@@ -91,6 +91,12 @@ fn main() -> korterm_ui::ExitCode {
         }
     };
 
+    // No GTK, configuration loaders or worker threads have started yet.
+    if let Err(error) = unsafe { korterm_ui::prepare_gl_fallback() } {
+        eprintln!("korterm: cannot prepare Mesa EGL fallback: {error}");
+        return korterm_ui::ExitCode::FAILURE;
+    }
+
     let config_dir = korterm_ui::config_dir();
     let cwd = std::env::current_dir().ok();
     let (active_profile, settings, extra_profiles) = match korterm_ui::profiles::load_startup(

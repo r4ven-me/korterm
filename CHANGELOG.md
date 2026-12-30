@@ -6,6 +6,7 @@
 - Remove the default `F1` shortcut from About Korvus Terminal, and add a `Pass F1–F12 to terminal` (`pass-function-keys-to-terminal`) toggle in Preferences → Shortcuts so KorTerm shortcuts on function keys never intercept TUI input.
 - Add customizable directional shortcuts to jump directly between split tab groups (`focus-group-up/down/left/right`), add cyclic `Next split` (`Ctrl+Tab`), `Previous split` (unbound), `Next session` (`Ctrl+Shift+Tab`), and `Previous session` (unbound) shortcuts, normalize `ISO_Left_Tab` so `Shift+Tab` remains free for TUI apps by default (and rebindable), and clarify existing `Ctrl+Alt+Arrow` labels for panes and split groups.
 - Add Maximize / Restore terminal (`Ctrl+Shift+Z`, context menu item, and a left-side split/zoom toggle button on tabs with `<tab>:<split>` numbering such as `1:1` or `2:4` when splits are present and the tab bar is visible) that preserves zoom state across tab/session switches and split navigation without altering split layouts.
+- Retry with the system Mesa EGL vendor when an X11 driver cannot create the desktop OpenGL 3.3 core context required by the terminal; preserve explicit EGL vendor overrides and prevent restart loops.
 
 ## 0.9.26
 
