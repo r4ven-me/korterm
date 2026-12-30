@@ -87,17 +87,16 @@ impl Session {
         let top_of_view = Point::new(Line(-offset), Column(0));
         let bottom_of_view = Point::new(Line(lines - 1 - offset), Column(last_col));
 
-        let (origin, wrap_origin, direction) = match (current, forward) {
-            (Some(m), true) => (next_cell(*m.end(), last_col), oldest, Direction::Right),
-            (Some(m), false) => (prev_cell(*m.start(), last_col), newest, Direction::Left),
-            (None, true) => (top_of_view, oldest, Direction::Right),
-            (None, false) => (bottom_of_view, newest, Direction::Left),
+        let (origin, direction) = match (current, forward) {
+            (Some(m), true) => (step_forward(*m.end(), oldest, newest), Direction::Right),
+            (Some(m), false) => (step_backward(*m.start(), oldest, newest), Direction::Left),
+            (None, true) => (top_of_view, Direction::Right),
+            (None, false) => (bottom_of_view, Direction::Left),
         };
 
-        let found = term.search_next(&mut pattern.regex, origin, direction, Side::Left, None);
-        found.or_else(|| {
-            term.search_next(&mut pattern.regex, wrap_origin, direction, Side::Left, None)
-        })
+        // `alacritty_terminal::Term::search_next` with `max_lines = None` already wraps across
+        // the entire grid (scrollback + viewport) in a single pass.
+        term.search_next(&mut pattern.regex, origin, direction, Side::Left, None)
     }
 
     /// Every match that touches the visible rows, for highlighting.
@@ -202,6 +201,35 @@ impl Session {
     }
 }
 
+fn step_forward(point: Point, oldest: Point, newest: Point) -> Point {
+    if point.line < oldest.line
+        || point.line > newest.line
+        || (point.line == newest.line && point.column.0 >= newest.column.0)
+    {
+        oldest
+    } else if point.column.0 < newest.column.0 {
+        Point::new(point.line, Column(point.column.0 + 1))
+    } else {
+        Point::new(point.line + 1, Column(0))
+    }
+}
+
+fn step_backward(point: Point, oldest: Point, newest: Point) -> Point {
+    if point.line < oldest.line
+        || point.line > newest.line
+        || (point.line == oldest.line && point.column.0 == 0)
+    {
+        newest
+    } else if point.column.0 > newest.column.0 {
+        Point::new(point.line, newest.column)
+    } else if point.column.0 > 0 {
+        Point::new(point.line, Column(point.column.0 - 1))
+    } else {
+        Point::new(point.line - 1, newest.column)
+    }
+}
+
+#[cfg(test)]
 fn next_cell(point: Point, last_col: usize) -> Point {
     if point.column.0 < last_col {
         Point::new(point.line, Column(point.column.0 + 1))
@@ -210,6 +238,7 @@ fn next_cell(point: Point, last_col: usize) -> Point {
     }
 }
 
+#[cfg(test)]
 fn prev_cell(point: Point, last_col: usize) -> Point {
     if point.column.0 > 0 {
         Point::new(point.line, Column(point.column.0 - 1))
@@ -467,5 +496,53 @@ mod tests {
         assert!(wait_for_matches(&session, "alpha", 1));
         let mut pattern = Pattern::new("zzz", SearchOptions::default()).unwrap();
         assert!(session.find(&mut pattern, None, true).is_none());
+    }
+
+    #[test]
+    fn step_helpers_wrap_at_grid_boundaries() {
+        let oldest = Point::new(Line(-5), Column(0));
+        let newest = Point::new(Line(9), Column(39));
+        assert_eq!(step_forward(newest, oldest, newest), oldest);
+        assert_eq!(step_backward(oldest, oldest, newest), newest);
+        assert_eq!(
+            step_forward(Point::new(Line(2), Column(39)), oldest, newest),
+            Point::new(Line(3), Column(0))
+        );
+        assert_eq!(
+            step_backward(Point::new(Line(3), Column(0)), oldest, newest),
+            Point::new(Line(2), Column(39))
+        );
+        assert_eq!(
+            step_forward(Point::new(Line(12), Column(0)), oldest, newest),
+            oldest
+        );
+        assert_eq!(
+            step_backward(Point::new(Line(-9), Column(0)), oldest, newest),
+            newest
+        );
+        // Shrunk 1-column grid must clamp without underflowing usize.
+        let one_col_newest = Point::new(Line(9), Column(0));
+        assert_eq!(
+            step_backward(Point::new(Line(4), Column(5)), oldest, one_col_newest),
+            Point::new(Line(4), Column(0))
+        );
+        // Shrunk multi-column grid clamps onto newest.column without skipping it.
+        assert_eq!(
+            step_backward(Point::new(Line(4), Column(50)), oldest, newest),
+            Point::new(Line(4), Column(39))
+        );
+    }
+
+    #[test]
+    fn single_match_wraps_back_to_itself_in_both_directions() {
+        let session = spawn("printf 'alpha\\nonly-one\\nomega\\n'; sleep 5");
+        assert!(wait_for_matches(&session, "only-one", 1));
+        let mut pattern = Pattern::new("only-one", SearchOptions::default()).unwrap();
+        let first = session.find(&mut pattern, None, true).unwrap();
+        assert_eq!(
+            session.find(&mut pattern, Some(&first), true),
+            Some(first.clone())
+        );
+        assert_eq!(session.find(&mut pattern, Some(&first), false), Some(first));
     }
 }

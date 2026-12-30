@@ -269,6 +269,11 @@ impl Palette {
         }
     }
 
+    /// The 256 resolved indexed colors (ANSI 0–15, 6×6×6 cube, and grayscale ramp).
+    pub fn indexed(&self) -> &[Rgb; 256] {
+        &self.indexed
+    }
+
     /// Resolves a cell color. `overrides` holds colors the running program set
     /// with OSC sequences; they win over the palette.
     pub fn resolve(&self, color: Color, overrides: &Colors) -> Rgb {

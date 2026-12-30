@@ -94,9 +94,14 @@ impl Session {
             duration = event.at;
         }
         let queue = Arc::new(Mutex::new(EventQueue::default()));
+        let protocol_replies = Arc::new(Mutex::new(ProtocolReplyQueue::default()));
+        let colors = Arc::new(Mutex::new(options.colors.clone().unwrap_or_default()));
+        let notifier = Arc::new(Mutex::new(options.event_notifier.clone()));
         let markers = Arc::new(Mutex::new(VecDeque::new()));
         let listener = Listener {
             events: queue.clone(),
+            protocol_replies: protocol_replies.clone(),
+            notifier: notifier.clone(),
             pty_tx: Arc::new(OnceLock::new()),
             write_markers: markers.clone(),
             replay: true,
@@ -107,6 +112,9 @@ impl Session {
             loop_tx: None,
             io_thread: None,
             events: queue,
+            protocol_replies,
+            colors,
+            notifier,
             tap: Arc::new(Mutex::new(None)),
             output_generation: Arc::new(AtomicU64::new(0)),
             input_generation: Arc::new(AtomicU64::new(0)),
@@ -159,121 +167,150 @@ impl Session {
     /// Applies all events due at the new playback time. Completion is not a child exit.
     /// Parser state survives event boundaries, including split UTF-8 and escape sequences.
     pub fn advance_replay(&self, elapsed: Duration) -> io::Result<ReplayStatus> {
-        let mut state = self
-            .replay
-            .as_ref()
-            .ok_or_else(|| invalid("not a replay session"))?
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        if state.status.paused || state.status.finished {
-            return Ok(state.status);
-        }
-        state.status.position = state
-            .status
-            .position
-            .saturating_add(elapsed)
-            .min(state.status.duration);
-        let mut term = self.term.lock();
-        let ReplayState {
-            events,
-            parser,
-            scrollback_filter,
-            sync_since,
-            status,
-            ..
-        } = &mut *state;
-        let start = status.next_event;
-        while let Some(event) = events
-            .get(status.next_event)
-            .filter(|e| e.at <= status.position)
-        {
-            match &event.action {
-                ReplayAction::Output(bytes) => {
-                    const REPLAY_FILTER_CHUNK: usize = 64 * 1024;
-                    let protect = self.protect_scrollback.load(Ordering::Relaxed);
-                    if protect || scrollback_filter.has_buffered() {
-                        let mut filtered = Vec::with_capacity(bytes.len().min(REPLAY_FILTER_CHUNK));
-                        for chunk in bytes.chunks(REPLAY_FILTER_CHUNK) {
-                            filtered.clear();
-                            scrollback_filter.filter(protect, chunk, &mut filtered);
-                            if !filtered.is_empty() {
-                                parser.advance(&mut *term, &filtered);
+        let (status, should_notify) = {
+            let mut state = self
+                .replay
+                .as_ref()
+                .ok_or_else(|| invalid("not a replay session"))?
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if state.status.paused || state.status.finished {
+                return Ok(state.status);
+            }
+            state.status.position = state
+                .status
+                .position
+                .saturating_add(elapsed)
+                .min(state.status.duration);
+            let mut term = self.term.lock();
+            let ReplayState {
+                events,
+                parser,
+                scrollback_filter,
+                sync_since,
+                status,
+                ..
+            } = &mut *state;
+            let start = status.next_event;
+            while let Some(event) = events
+                .get(status.next_event)
+                .filter(|e| e.at <= status.position)
+            {
+                match &event.action {
+                    ReplayAction::Output(bytes) => {
+                        const REPLAY_FILTER_CHUNK: usize = 64 * 1024;
+                        let protect = self.protect_scrollback.load(Ordering::Relaxed);
+                        if protect || scrollback_filter.has_buffered() {
+                            let mut filtered =
+                                Vec::with_capacity(bytes.len().min(REPLAY_FILTER_CHUNK));
+                            for chunk in bytes.chunks(REPLAY_FILTER_CHUNK) {
+                                filtered.clear();
+                                scrollback_filter.filter(protect, chunk, &mut filtered);
+                                if !filtered.is_empty() {
+                                    parser.advance(&mut *term, &filtered);
+                                }
                             }
+                        } else {
+                            parser.advance(&mut *term, bytes);
                         }
-                    } else {
-                        parser.advance(&mut *term, bytes);
+                        if parser.sync_timeout().sync_timeout().is_some() {
+                            sync_since.get_or_insert(event.at);
+                        } else {
+                            *sync_since = None;
+                        }
+                        if !bytes.is_empty() {
+                            self.output_generation.fetch_add(1, Ordering::Release);
+                        }
                     }
-                    if parser.sync_timeout().sync_timeout().is_some() {
-                        sync_since.get_or_insert(event.at);
-                    } else {
-                        *sync_since = None;
-                    }
-                    if !bytes.is_empty() {
-                        self.output_generation.fetch_add(1, Ordering::Release);
-                    }
+                    ReplayAction::Resize(size) => term.resize(*size),
                 }
-                ReplayAction::Resize(size) => term.resize(*size),
+                status.next_event += 1;
             }
-            status.next_event += 1;
-        }
-        status.finished = status.next_event == events.len();
-        if status.finished && scrollback_filter.has_buffered() {
-            let mut tail = Vec::new();
-            scrollback_filter.flush(&mut tail);
-            if !tail.is_empty() {
-                parser.advance(&mut *term, &tail);
+            status.finished = status.next_event == events.len();
+            if status.finished && scrollback_filter.has_buffered() {
+                let mut tail = Vec::new();
+                scrollback_filter.flush(&mut tail);
+                if !tail.is_empty() {
+                    parser.advance(&mut *term, &tail);
+                }
             }
-        }
-        // A live terminal releases held output after 150 ms. Recorded time does the same, so an
-        // update that was never closed does not leave the screen out of date.
-        let mut released = false;
-        if parser.sync_timeout().sync_timeout().is_some()
-            && (status.finished
-                || sync_since
-                    .is_some_and(|since| status.position >= since + Duration::from_millis(150)))
-        {
-            parser.stop_sync(&mut *term);
-            *sync_since = None;
-            released = true;
-            self.output_generation.fetch_add(1, Ordering::Release);
-        }
-        if start != status.next_event || released {
-            self.events
+            // A live terminal releases held output after 150 ms. Recorded time does the same, so an
+            // update that was never closed does not leave the screen out of date.
+            let mut released = false;
+            if parser.sync_timeout().sync_timeout().is_some()
+                && (status.finished
+                    || sync_since
+                        .is_some_and(|since| status.position >= since + Duration::from_millis(150)))
+            {
+                parser.stop_sync(&mut *term);
+                *sync_since = None;
+                released = true;
+                self.output_generation.fetch_add(1, Ordering::Release);
+            }
+            let should_notify = start != status.next_event || released;
+            if should_notify {
+                self.events
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(SessionEvent::Wakeup);
+            }
+            (*status, should_notify)
+        };
+        if should_notify {
+            let notifier = self
+                .notifier
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .push(SessionEvent::Wakeup);
+                .clone();
+            notifier.notify();
         }
-        Ok(*status)
+        Ok(status)
     }
 
     /// Clears screen, history, selection and parser state; restores recorded initial geometry.
     /// Playback resumes from zero; time-zero events are delivered by the next advance call.
     pub fn restart_replay(&self) -> io::Result<()> {
-        let mut state = self
-            .replay
-            .as_ref()
-            .ok_or_else(|| invalid("not a replay session"))?
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let listener = Listener {
-            events: self.events.clone(),
-            pty_tx: Arc::new(OnceLock::new()),
-            write_markers: self.write_markers.clone(),
-            replay: true,
-            capture: capture::shared(),
+        let result = {
+            let mut state = self
+                .replay
+                .as_ref()
+                .ok_or_else(|| invalid("not a replay session"))?
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let listener = Listener {
+                events: self.events.clone(),
+                protocol_replies: self.protocol_replies.clone(),
+                notifier: self.notifier.clone(),
+                pty_tx: Arc::new(OnceLock::new()),
+                write_markers: self.write_markers.clone(),
+                replay: true,
+                capture: capture::shared(),
+            };
+            *self.term.lock() = terminal(&state.options, listener);
+            state.parser = Processor::new();
+            state.scrollback_filter = ScrollbackClearFilter::default();
+            state.sync_since = None;
+            state.status.position = Duration::ZERO;
+            state.status.next_event = 0;
+            state.status.paused = false;
+            state.status.finished = false;
+            self.output_generation.fetch_add(1, Ordering::Release);
+            self.protocol_replies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .pending
+                .clear();
+            let mut queue = self.events.lock().unwrap_or_else(|p| p.into_inner());
+            queue.pending.clear();
+            queue.push(SessionEvent::Wakeup);
+            Ok(())
         };
-        *self.term.lock() = terminal(&state.options, listener);
-        state.parser = Processor::new();
-        state.scrollback_filter = ScrollbackClearFilter::default();
-        state.sync_since = None;
-        state.status.position = Duration::ZERO;
-        state.status.next_event = 0;
-        state.status.paused = false;
-        state.status.finished = false;
-        self.output_generation.fetch_add(1, Ordering::Release);
-        let mut queue = self.events.lock().unwrap_or_else(|p| p.into_inner());
-        queue.pending.clear();
-        queue.push(SessionEvent::Wakeup);
-        Ok(())
+        let notifier = self
+            .notifier
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        notifier.notify();
+        result
     }
 }

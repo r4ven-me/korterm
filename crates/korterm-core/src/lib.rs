@@ -22,7 +22,8 @@ use alacritty_terminal::term::{Config as TermConfig, Term};
 use alacritty_terminal::tty::{
     self, ChildEvent, EventedPty, EventedReadWrite, Options as PtyOptions, Shell,
 };
-use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, CursorStyle, Handler};
+pub use alacritty_terminal::vte::ansi::Rgb;
+use alacritty_terminal::vte::ansi::{ClearMode, CursorShape, CursorStyle, Handler, NamedColor};
 
 pub mod capture;
 pub mod files;
@@ -75,8 +76,136 @@ fn viewport_point(term: &Term<Listener>, row: usize, col: usize) -> Point {
 
 const EVENT_QUEUE_CAPACITY: usize = 4;
 const MAX_TITLE_BYTES: usize = 4096;
+const MAX_PENDING_PROTOCOL_REPLIES: usize = 512;
 const SHUTDOWN_THREAD_GRACE: Duration = Duration::from_millis(200);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Default RGB palette used to answer OSC 4/10/11/12 color queries when the VT state has no
+/// runtime OSC override for that slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermColors {
+    pub indexed: [Rgb; 256],
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+}
+
+impl Default for TermColors {
+    fn default() -> Self {
+        const ANSI: [(u8, u8, u8); 16] = [
+            (0x00, 0x00, 0x00),
+            (0xcd, 0x00, 0x00),
+            (0x00, 0xcd, 0x00),
+            (0xcd, 0xcd, 0x00),
+            (0x00, 0x00, 0xee),
+            (0xcd, 0x00, 0xcd),
+            (0x00, 0xcd, 0xcd),
+            (0xe5, 0xe5, 0xe5),
+            (0x7f, 0x7f, 0x7f),
+            (0xff, 0x00, 0x00),
+            (0x00, 0xff, 0x00),
+            (0xff, 0xff, 0x00),
+            (0x5c, 0x5c, 0xff),
+            (0xff, 0x00, 0xff),
+            (0x00, 0xff, 0xff),
+            (0xff, 0xff, 0xff),
+        ];
+        let mut indexed = [Rgb { r: 0, g: 0, b: 0 }; 256];
+        for (slot, (r, g, b)) in indexed.iter_mut().zip(ANSI) {
+            *slot = Rgb { r, g, b };
+        }
+        const LEVELS: [u8; 6] = [0, 0x5f, 0x87, 0xaf, 0xd7, 0xff];
+        for i in 0..216 {
+            indexed[16 + i] = Rgb {
+                r: LEVELS[i / 36],
+                g: LEVELS[(i / 6) % 6],
+                b: LEVELS[i % 6],
+            };
+        }
+        for i in 0..24 {
+            let v = 8 + 10 * i as u8;
+            indexed[232 + i] = Rgb { r: v, g: v, b: v };
+        }
+        Self {
+            indexed,
+            foreground: Rgb {
+                r: 0xd8,
+                g: 0xd8,
+                b: 0xd8,
+            },
+            background: Rgb {
+                r: 0x18,
+                g: 0x18,
+                b: 0x18,
+            },
+            cursor: Rgb {
+                r: 0xd8,
+                g: 0xd8,
+                b: 0xd8,
+            },
+        }
+    }
+}
+
+impl TermColors {
+    /// Returns the default RGB color for an `alacritty_terminal` color slot index.
+    pub fn color_at(&self, index: usize) -> Option<Rgb> {
+        match index {
+            0..=255 => Some(self.indexed[index]),
+            i if i == NamedColor::Foreground as usize
+                || i == NamedColor::BrightForeground as usize
+                || i == NamedColor::DimForeground as usize =>
+            {
+                Some(self.foreground)
+            }
+            i if i == NamedColor::Background as usize => Some(self.background),
+            i if i == NamedColor::Cursor as usize => Some(self.cursor),
+            i if i >= NamedColor::DimBlack as usize && i <= NamedColor::DimWhite as usize => {
+                Some(self.indexed[i - NamedColor::DimBlack as usize])
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Non-blocking wakeup hook invoked when session events or protocol replies need draining.
+#[derive(Clone, Default)]
+pub struct EventNotifier(Option<Arc<dyn Fn() + Send + Sync>>);
+
+impl EventNotifier {
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(callback)))
+    }
+
+    fn notify(&self) {
+        if let Some(callback) = &self.0 {
+            callback();
+        }
+    }
+}
+
+impl std::fmt::Debug for EventNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("EventNotifier")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+type ColorFormatter = Arc<dyn Fn(Rgb) -> String + Sync + Send + 'static>;
+
+enum ProtocolReply {
+    PtyWrite(String),
+    ColorRequest(usize, ColorFormatter),
+}
+
+#[derive(Default)]
+struct ProtocolReplyQueue {
+    pending: VecDeque<ProtocolReply>,
+    flushing: bool,
+}
+
+type SharedProtocolReplies = Arc<Mutex<ProtocolReplyQueue>>;
 
 /// Events the UI cares about, forwarded from `alacritty_terminal`.
 #[derive(Debug, PartialEq, Eq)]
@@ -158,10 +287,23 @@ fn truncate_utf8(value: &mut String, max_bytes: usize) {
 #[derive(Clone)]
 pub struct Listener {
     events: Arc<Mutex<EventQueue>>,
+    protocol_replies: SharedProtocolReplies,
+    notifier: Arc<Mutex<EventNotifier>>,
     pty_tx: Arc<OnceLock<EventLoopSender>>,
     write_markers: WriteMarkers,
     replay: bool,
     capture: capture::SharedCapture,
+}
+
+impl Listener {
+    fn notify_ui(&self) {
+        let notifier = self
+            .notifier
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        notifier.notify();
+    }
 }
 
 fn send_marked_input(
@@ -204,10 +346,49 @@ impl EventListener for Listener {
             Event::ResetTitle => SessionEvent::ResetTitle,
             Event::Bell => SessionEvent::Bell,
             Event::PtyWrite(text) => {
-                // Terminal protocol replies are part of the PTY byte stream, not UI work. Route
-                // them directly so they cannot be dropped or delayed behind the bounded UI queue.
-                if let Some(tx) = self.pty_tx.get() {
-                    send_marked_input(tx, &self.write_markers, None, text.into_bytes().into());
+                // Keep strict FIFO order whenever color queries are queued or being flushed so
+                // DSR/DA1 sentinels never overtake OSC 4/10/11/12 replies. When idle, write
+                // directly so callers without a UI drain loop still get immediate replies.
+                let direct = {
+                    let mut replies = self
+                        .protocol_replies
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if !replies.flushing && replies.pending.is_empty() {
+                        Some(text)
+                    } else {
+                        if replies.pending.len() >= MAX_PENDING_PROTOCOL_REPLIES {
+                            replies.pending.pop_front();
+                        }
+                        replies.pending.push_back(ProtocolReply::PtyWrite(text));
+                        None
+                    }
+                };
+                if let Some(text) = direct {
+                    if let Some(tx) = self.pty_tx.get() {
+                        send_marked_input(tx, &self.write_markers, None, text.into_bytes().into());
+                    }
+                }
+                return;
+            }
+            Event::ColorRequest(index, formatter) => {
+                // Never lock `term` here: `alacritty_terminal` holds its mutex during `advance`.
+                let should_notify = {
+                    let mut replies = self
+                        .protocol_replies
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let should_notify = !replies.flushing && replies.pending.is_empty();
+                    if replies.pending.len() >= MAX_PENDING_PROTOCOL_REPLIES {
+                        replies.pending.pop_front();
+                    }
+                    replies
+                        .pending
+                        .push_back(ProtocolReply::ColorRequest(index, formatter));
+                    should_notify
+                };
+                if should_notify {
+                    self.notify_ui();
                 }
                 return;
             }
@@ -221,10 +402,13 @@ impl EventListener for Listener {
             _ => return,
         };
 
-        self.events
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(mapped);
+        {
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(mapped);
+        }
+        self.notify_ui();
     }
 }
 
@@ -606,6 +790,10 @@ pub struct SessionOptions {
     pub word_chars: Option<String>,
     /// Cursor shape until the program asks for another with DECSCUSR (vim does, for insert mode).
     pub cursor_shape: CursorShape,
+    /// Default RGB palette for OSC 4/10/11/12 queries when no runtime override is set.
+    pub colors: Option<TermColors>,
+    /// Optional non-blocking wakeup callback for event-driven UI draining.
+    pub event_notifier: EventNotifier,
 }
 
 /// A live PTY terminal or a read-only replay with a private VT parser.
@@ -620,6 +808,9 @@ pub struct Session {
         )>,
     >,
     events: Arc<Mutex<EventQueue>>,
+    protocol_replies: SharedProtocolReplies,
+    colors: Arc<Mutex<TermColors>>,
+    notifier: Arc<Mutex<EventNotifier>>,
     /// Where a recording taps the output; `None` while nothing records this session.
     tap: SharedTap,
     /// Increments for every non-empty PTY read, allowing async credential flows to reject a
@@ -753,11 +944,16 @@ impl Session {
             usize::from(window_size.num_lines),
         );
         let events = Arc::new(Mutex::new(EventQueue::default()));
+        let protocol_replies = Arc::new(Mutex::new(ProtocolReplyQueue::default()));
+        let colors = Arc::new(Mutex::new(options.colors.unwrap_or_default()));
+        let notifier = Arc::new(Mutex::new(options.event_notifier));
         let pty_tx = Arc::new(OnceLock::new());
         let write_markers = Arc::new(Mutex::new(VecDeque::new()));
         let capture = capture::shared();
         let listener = Listener {
             events: Arc::clone(&events),
+            protocol_replies: Arc::clone(&protocol_replies),
+            notifier: Arc::clone(&notifier),
             pty_tx: Arc::clone(&pty_tx),
             write_markers: Arc::clone(&write_markers),
             replay: false,
@@ -822,6 +1018,9 @@ impl Session {
             replay: None,
             io_thread: Some(io_thread),
             events,
+            protocol_replies,
+            colors,
+            notifier,
             tap,
             output_generation,
             input_generation,
@@ -1300,11 +1499,150 @@ impl Session {
         f(&self.term.lock())
     }
 
+    /// Updates the default RGB palette used to answer OSC 4/10/11/12 color queries.
+    pub fn set_colors(&self, colors: TermColors) {
+        *self
+            .colors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = colors;
+    }
+
+    /// Installs or replaces the non-blocking event wakeup callback. If events or color queries
+    /// are already pending, notifies immediately so nothing queued before installation is lost.
+    pub fn set_event_notifier(&self, notifier: EventNotifier) {
+        {
+            *self
+                .notifier
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = notifier.clone();
+        }
+        let has_events = !self
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .is_empty();
+        let has_replies = !self
+            .protocol_replies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pending
+            .is_empty();
+        if has_events || has_replies {
+            notifier.notify();
+        }
+    }
+
+    fn flush_protocol_replies(&self) {
+        if self.is_replay() {
+            return;
+        }
+        let Some(tx) = &self.loop_tx else {
+            return;
+        };
+        struct FlushGuard<'a>(&'a SharedProtocolReplies);
+        impl Drop for FlushGuard<'_> {
+            fn drop(&mut self) {
+                self.0
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .flushing = false;
+            }
+        }
+        let mut _guard = None;
+        let mut needs_renotify = false;
+        // Cap per-drain iterations so continuous protocol floods cannot starve the UI loop.
+        for _ in 0..4 {
+            let pending: Vec<_> = {
+                let mut queue = self
+                    .protocol_replies
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if queue.pending.is_empty() {
+                    queue.flushing = false;
+                    return;
+                }
+                queue.flushing = true;
+                if _guard.is_none() {
+                    _guard = Some(FlushGuard(&self.protocol_replies));
+                }
+                queue.pending.drain(..).collect()
+            };
+            let needs_colors = pending
+                .iter()
+                .any(|item| matches!(item, ProtocolReply::ColorRequest(..)));
+            let mut combined = Vec::new();
+            if needs_colors {
+                let term = self.term.lock();
+                let colors = self
+                    .colors
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let overrides = term.colors();
+                for item in pending {
+                    match item {
+                        ProtocolReply::PtyWrite(text) => {
+                            combined.extend_from_slice(text.as_bytes());
+                        }
+                        ProtocolReply::ColorRequest(index, formatter) => {
+                            let override_color = if index < alacritty_terminal::term::color::COUNT {
+                                overrides[index]
+                            } else {
+                                None
+                            };
+                            if let Some(rgb) = override_color.or_else(|| colors.color_at(index)) {
+                                combined.extend_from_slice(formatter(rgb).as_bytes());
+                            }
+                        }
+                    }
+                }
+            } else {
+                for item in pending {
+                    if let ProtocolReply::PtyWrite(text) = item {
+                        combined.extend_from_slice(text.as_bytes());
+                    }
+                }
+            }
+            if !combined.is_empty() {
+                let _ = send_marked_input(tx, &self.write_markers, None, combined.into());
+            }
+            needs_renotify = {
+                let mut queue = self
+                    .protocol_replies
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if queue.pending.is_empty() {
+                    queue.flushing = false;
+                    false
+                } else {
+                    true
+                }
+            };
+            if !needs_renotify {
+                std::mem::forget(_guard.take());
+                return;
+            }
+        }
+        drop(_guard);
+        if needs_renotify {
+            let notifier = self
+                .notifier
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            notifier.notify();
+        }
+    }
+
     /// Drains up to `budget` pending events without blocking.
     ///
     /// The queue contains at most one event of each coalescing class, but a budget lets callers
     /// make their per-frame work explicit. A zero budget is a no-op.
     pub fn drain_events(&self, budget: usize) -> Vec<SessionEvent> {
+        if budget == 0 {
+            return Vec::new();
+        }
+        self.flush_protocol_replies();
         self.events
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -2537,5 +2875,137 @@ mod tests {
             "Session::drop hit shutdown detach window during zero flood: {:?}",
             started.elapsed()
         );
+    }
+
+    fn wait_for_screen_contains(session: &Session, expected: &str, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            session.try_events();
+            if session.visible_text().join("\n").contains(expected) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    #[test]
+    fn osc_color_queries_reply_with_theme_palette_and_runtime_overrides() {
+        let mut colors = TermColors {
+            foreground: Rgb {
+                r: 0xaa,
+                g: 0xbb,
+                b: 0xcc,
+            },
+            background: Rgb {
+                r: 0x10,
+                g: 0x20,
+                b: 0x30,
+            },
+            cursor: Rgb {
+                r: 0x44,
+                g: 0x55,
+                b: 0x66,
+            },
+            ..TermColors::default()
+        };
+        colors.indexed[1] = Rgb {
+            r: 0xde,
+            g: 0xad,
+            b: 0xbe,
+        };
+        // Query OSC 10, 11, 12, 4;1, then OSC 11 + DA1 together (verifies FIFO reply order),
+        // then wait for a gate byte after `set_colors`, query OSC 11 again, and finally test
+        // a runtime OSC 10 override.
+        let script = concat!(
+            "python3 -c 'import os,select,sys,termios,time,tty\n",
+            "def read_until(fd, check, timeout=3.0):\n",
+            "  buf=b\"\"; end=time.monotonic()+timeout\n",
+            "  while time.monotonic()<end:\n",
+            "    r,_,_=select.select([fd],[],[],0.02)\n",
+            "    if r: buf+=os.read(fd,4096)\n",
+            "    if check(buf): break\n",
+            "  return buf\n",
+            "def show(tag, b):\n",
+            "  sys.stdout.write(tag+\":\"+b.decode(\"latin1\").replace(\"\\x1b\",\"E\").replace(\"\\x07\",\"B\")+\"\\r\\n\")\n",
+            "  sys.stdout.flush()\n",
+            "fd=0; old=termios.tcgetattr(fd); tty.setraw(fd)\n",
+            "try:\n",
+            "  os.write(1, b\"\\x1b]10;?\\x07\\x1b]11;?\\x07\\x1b]12;?\\x07\\x1b]4;1;?\\x07\\x1b[c\")\n",
+            "  b1=read_until(fd, lambda b: b.count(b\"\\x07\")>=4 and b\"\\x1b[?\" in b and b\"c\" in b.split(b\"\\x1b[?\")[-1])\n",
+            "  show(\"P1\", b1)\n",
+            "  sys.stdout.write(\"GATE\\r\\n\"); sys.stdout.flush()\n",
+            "  read_until(fd, lambda b: b\"!\" in b)\n",
+            "  os.write(1, b\"\\x1b]11;?\\x07\")\n",
+            "  b2=read_until(fd, lambda b: b\"\\x07\" in b)\n",
+            "  show(\"P2\", b2)\n",
+            "  os.write(1, b\"\\x1b]10;rgb:11/22/33\\x07\\x1b]10;?\\x07\")\n",
+            "  b3=read_until(fd, lambda b: b\"\\x07\" in b)\n",
+            "  show(\"P3\", b3)\n",
+            "finally:\n",
+            "  termios.tcsetattr(fd, termios.TCSADRAIN, old)\n",
+            "'; sleep 5"
+        );
+        let session = Session::spawn(SessionOptions {
+            shell: Some(("/bin/sh".into(), vec!["-c".into(), script.into()])),
+            size: Some(TermSize::new(160, 24)),
+            colors: Some(colors.clone()),
+            ..SessionOptions::default()
+        })
+        .expect("spawn");
+        assert!(
+            wait_for_screen_contains(&session, "GATE", Duration::from_secs(5)),
+            "screen:\n{}",
+            session.visible_text().join("\n")
+        );
+        let screen1 = session.visible_text().join("\n");
+        assert!(screen1.contains("E]10;rgb:aaaa/bbbb/ccccB"), "{screen1}");
+        assert!(screen1.contains("E]11;rgb:1010/2020/3030B"), "{screen1}");
+        assert!(screen1.contains("E]12;rgb:4444/5555/6666B"), "{screen1}");
+        assert!(screen1.contains("E]4;1;rgb:dede/adad/bebeB"), "{screen1}");
+        let osc11_pos = screen1.find("E]11;rgb:1010/2020/3030B").unwrap();
+        let da1_pos = screen1.find("E[?6c").unwrap();
+        assert!(
+            osc11_pos < da1_pos,
+            "DA1 overtook OSC 11 reply: {screen1:?}"
+        );
+
+        let mut updated = colors;
+        updated.background = Rgb {
+            r: 0x01,
+            g: 0x02,
+            b: 0x03,
+        };
+        session.set_colors(updated);
+        session.write(&b"!"[..]);
+        assert!(
+            wait_for_screen_contains(&session, "P3:", Duration::from_secs(5)),
+            "screen:\n{}",
+            session.visible_text().join("\n")
+        );
+        let screen2 = session.visible_text().join("\n");
+        assert!(screen2.contains("P2:E]11;rgb:0101/0202/0303B"), "{screen2}");
+        assert!(screen2.contains("P3:E]10;rgb:1111/2222/3333B"), "{screen2}");
+        session.kill();
+    }
+
+    #[test]
+    fn event_notifier_fires_on_session_output() {
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let session = Session::spawn(SessionOptions {
+            shell: Some((
+                "/bin/sh".into(),
+                vec!["-c".into(), "printf 'hello\\n'; sleep 5".into()],
+            )),
+            event_notifier: EventNotifier::new(move || {
+                hits_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+            ..SessionOptions::default()
+        })
+        .expect("spawn");
+        assert!(wait_for_row(&session, "hello", Duration::from_secs(5)));
+        assert!(hits.load(Ordering::Relaxed) > 0);
+        session.kill();
     }
 }

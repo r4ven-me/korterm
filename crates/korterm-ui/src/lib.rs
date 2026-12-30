@@ -48,9 +48,10 @@ use settings::{CopyOnSelect, CursorStyle};
 pub use themes::load as load_themes;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
@@ -68,10 +69,6 @@ use korterm_render::{GlRenderer, Palette};
 pub(crate) const APP_ID: &str = "me.r4ven.KorTerm";
 /// The raven icon, compiled in for the About dialog.
 const APP_LOGO: &[u8] = include_bytes!("../../../data/me.r4ven.KorTerm.png");
-/// How often the UI drains terminal events, in milliseconds.
-/// How often pending output is drained. Short enough that echoed characters reach the screen
-/// within a frame or two of the key press; the poll itself does nothing when nothing is pending.
-const EVENT_POLL_MS: u64 = 4;
 /// Font size limits and step for zooming, in points as in the settings.
 const MIN_FONT_POINTS: f32 = 4.0;
 const MAX_FONT_POINTS: f32 = 72.0;
@@ -134,9 +131,9 @@ const PIXELS_PER_POINT: f32 = 96.0 / 72.0;
 fn font_pixels(points: f32, scale: f32) -> f32 {
     points * PIXELS_PER_POINT * scale
 }
-/// Half period of the cursor blink, in milliseconds.
-/// How often the cursor blink is checked; the phase length comes from the settings.
-const CURSOR_POLL_MS: u64 = 50;
+/// How often background housekeeping checks run (CWD/SSH titles, recording errors, idle bar).
+/// Slightly above `CWD_POLL` (500 ms) so 1 ms timer jitter does not alternate skipped polls.
+const MAINTENANCE_POLL_MS: u64 = 520;
 /// How often the directories shown in tab names are read, when a template uses them.
 const CWD_POLL: Duration = Duration::from_millis(500);
 /// Space between a tab row and the panes below it, in logical pixels.
@@ -540,9 +537,21 @@ struct BoundPasteTarget {
 /// Every open window of the process, in the order they were opened.
 type Windows = Rc<RefCell<Vec<Rc<Ui>>>>;
 
+static NEXT_EVENT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     static RECORD_WINDOWS: RefCell<Weak<RefCell<Vec<Rc<Ui>>>>> =
         const { RefCell::new(Weak::new()) };
+    static EVENT_WINDOWS: RefCell<HashMap<u64, Weak<Ui>>> = RefCell::new(HashMap::new());
+}
+
+fn term_colors(palette: &Palette) -> korterm_core::TermColors {
+    korterm_core::TermColors {
+        indexed: *palette.indexed(),
+        foreground: palette.foreground,
+        background: palette.background,
+        cursor: palette.cursor,
+    }
 }
 
 fn live_record_windows() -> Vec<Rc<Ui>> {
@@ -594,6 +603,19 @@ pub(crate) fn open_session_recordings(parent: Option<&gtk4::Window>) {
 }
 
 impl Terminal {
+    fn has_active_replay(&self) -> bool {
+        self.all_group_tabs().into_iter().any(|(_, _, tabs)| {
+            tabs.iter().any(|tab| {
+                tab.playback
+                    && tab.panes.iter().any(|pane| {
+                        pane.session
+                            .replay_status()
+                            .is_some_and(|status| !status.paused && !status.finished)
+                    })
+            })
+        })
+    }
+
     /// The session of the visible tab.
     fn session(&self) -> &Session {
         self.tabs[self.active].active()
@@ -1028,7 +1050,8 @@ pub fn run(
         }
     };
     let font = settings.font.clone();
-    let options = local_session_options(&settings);
+    let mut options = local_session_options(&settings);
+    options.colors = Some(term_colors(&palette));
     let app_id = profiles::application_id(
         active_profile
             .explicit_cli
@@ -1166,31 +1189,65 @@ pub fn run(
         });
     }
 
-    // Tray callbacks run on ksni's D-Bus thread. Drain a bounded number of commands on GTK's main
-    // loop so no GTK object ever crosses a thread boundary.
+    // Tray callbacks run on ksni's D-Bus thread. Block on `recv()` with zero idle CPU and
+    // coalesce commands into a bounded queue drained asynchronously on GTK's main loop so no GTK
+    // object crosses a thread boundary and bursts cannot flood the main context.
     {
-        let windows = Rc::downgrade(&windows);
-        glib::timeout_add_local(Duration::from_millis(25), move || {
-            let Some(windows) = windows.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            for _ in 0..16 {
-                let action = match tray_rx.try_recv() {
-                    Ok(action) => action,
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => return glib::ControlFlow::Break,
-                };
-                let Some(command) = tray::Command::from_action(action) else {
-                    continue;
-                };
-                // Tray commands act on the first window.
-                let ui = windows.borrow().first().cloned();
-                if let Some(ui) = ui {
-                    ui.handle_tray(command);
-                }
+        const TRAY_QUEUE_CAP: usize = 32;
+        const TRAY_DRAIN_BATCH: usize = 16;
+        let tray_queue = Arc::new(Mutex::new(VecDeque::with_capacity(TRAY_QUEUE_CAP)));
+        let tray_pending = Arc::new(AtomicBool::new(false));
+        fn schedule_tray_drain(
+            queue: Arc<Mutex<VecDeque<kor_desktop::tray::TrayAction>>>,
+            pending: Arc<AtomicBool>,
+        ) {
+            if !pending.swap(true, Ordering::SeqCst) {
+                glib::idle_add_once(move || {
+                    pending.store(false, Ordering::SeqCst);
+                    let (batch, remaining) = {
+                        let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                        let count = q.len().min(TRAY_DRAIN_BATCH);
+                        let batch: Vec<_> = q.drain(..count).collect();
+                        let remaining = !q.is_empty();
+                        (batch, remaining)
+                    };
+                    for action in batch {
+                        let Some(command) = tray::Command::from_action(action) else {
+                            continue;
+                        };
+                        // Tray commands act on the first window.
+                        let target = RECORD_WINDOWS.with(|slot| {
+                            slot.borrow()
+                                .upgrade()
+                                .and_then(|list| list.borrow().first().cloned())
+                        });
+                        if let Some(ui) = target {
+                            ui.handle_tray(command);
+                        }
+                    }
+                    if remaining {
+                        schedule_tray_drain(queue, pending);
+                    }
+                });
             }
-            glib::ControlFlow::Continue
-        });
+        }
+        let spawn = std::thread::Builder::new()
+            .name("korterm-tray".into())
+            .spawn(move || {
+                while let Ok(action) = tray_rx.recv() {
+                    {
+                        let mut q = tray_queue.lock().unwrap_or_else(|p| p.into_inner());
+                        if q.len() >= TRAY_QUEUE_CAP {
+                            q.pop_front();
+                        }
+                        q.push_back(action);
+                    }
+                    schedule_tray_drain(Arc::clone(&tray_queue), Arc::clone(&tray_pending));
+                }
+            });
+        if let Err(err) = spawn {
+            eprintln!("korterm: tray bridge unavailable: {err}");
+        }
     }
 
     let exit = app.run();
@@ -1630,6 +1687,7 @@ fn open_window(
     ended_bar.set_margin_bottom(16);
     ended_bar.set_visible(false);
     chrome.rows_layer.add_overlay(&ended_bar);
+    let event_window_id = NEXT_EVENT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
     let ui = Rc::new_cyclic(|this| Ui {
         this: this.clone(),
         app: app.clone(),
@@ -1639,6 +1697,9 @@ fn open_window(
         chrome: chrome.clone(),
         tray_manager: Rc::clone(&tray_manager),
         active_profile: Rc::clone(&startup.active_profile),
+        playback_tick_active: Cell::new(false),
+        blink_source: Rc::new(RefCell::new(None)),
+        record_ui_state: Cell::new(None),
         quitting: Cell::new(false),
         exit_prompt_open: Cell::new(false),
         primary: Cell::new(primary),
@@ -1656,6 +1717,48 @@ fn open_window(
     });
     windows.borrow_mut().push(Rc::clone(&ui));
     RECORD_WINDOWS.with(|slot| *slot.borrow_mut() = Rc::downgrade(windows));
+    EVENT_WINDOWS.with(|map| {
+        map.borrow_mut().insert(event_window_id, Rc::downgrade(&ui));
+    });
+    {
+        let wakeup_pending = Arc::new(AtomicBool::new(false));
+        let event_notifier = korterm_core::EventNotifier::new(move || {
+            // `SeqCst` prevents a store-buffer missed wakeup against queue locking on drain.
+            if !wakeup_pending.swap(true, Ordering::SeqCst) {
+                let pending = Arc::clone(&wakeup_pending);
+                // Always schedule asynchronously at idle priority: `MainContext::invoke` runs
+                // synchronously on the GTK main thread (re-entering `RefCell`/`Mutex` guards)
+                // and uses `G_PRIORITY_DEFAULT`, which would starve redraws under PTY floods.
+                glib::idle_add_once(move || {
+                    pending.store(false, Ordering::SeqCst);
+                    let target = EVENT_WINDOWS.with(|map| {
+                        let mut map = map.borrow_mut();
+                        let ui = map.get(&event_window_id).and_then(Weak::upgrade);
+                        if ui.is_none() {
+                            map.remove(&event_window_id);
+                        }
+                        ui
+                    });
+                    if let Some(ui) = target {
+                        ui.drain_session_events();
+                    }
+                });
+            }
+        });
+        {
+            let mut t = terminal.borrow_mut();
+            t.session_options.event_notifier = event_notifier.clone();
+            t.session_options.colors = Some(term_colors(&t.palette));
+        }
+        let t = terminal.borrow();
+        for (_, _, tabs) in t.all_group_tabs() {
+            for tab in tabs {
+                for pane in &tab.panes {
+                    pane.session.set_event_notifier(event_notifier.clone());
+                }
+            }
+        }
+    }
     ui.build_ended_bar();
     session_restore::attach_restore_controls(&ui);
     {
@@ -1895,8 +1998,17 @@ fn open_window(
     {
         // Removed once GTK has finished with the window, not while it is still being destroyed.
         let windows = Rc::downgrade(windows);
+        let ui_weak = Rc::downgrade(&ui);
         let id = window.as_ptr() as usize;
         window.connect_destroy(move |_| {
+            EVENT_WINDOWS.with(|map| {
+                map.borrow_mut().remove(&event_window_id);
+            });
+            if let Some(ui) = ui_weak.upgrade() {
+                if let Some(source) = ui.blink_source.borrow_mut().take() {
+                    source.remove();
+                }
+            }
             let windows = windows.clone();
             glib::idle_add_local_once(move || {
                 if let Some(windows) = windows.upgrade() {
@@ -2137,31 +2249,8 @@ fn open_window(
         });
     }
 
-    // Frame-clock deltas advance hidden as well as visible playback tabs.
-    {
-        let weak = Rc::downgrade(&ui);
-        let previous = Cell::new(Instant::now());
-        area.add_tick_callback(move |_, _| {
-            let Some(ui) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            let now = Instant::now();
-            let elapsed = now.saturating_duration_since(previous.replace(now));
-            let t = ui.terminal.borrow();
-            for (_, _, tabs) in t.all_group_tabs() {
-                for tab in tabs {
-                    for pane in &tab.panes {
-                        if pane.session.is_replay() {
-                            let _ = pane.session.advance_replay(elapsed);
-                        }
-                    }
-                }
-            }
-            drop(t);
-            ui.sync_playback_controls();
-            glib::ControlFlow::Continue
-        });
-    }
+    // Playback tick callbacks are installed on demand by `Ui::ensure_playback_tick` so idle
+    // terminal windows never hold `GdkFrameClock` awake.
 
     let keys = gtk4::EventControllerKey::new();
     {
@@ -2260,6 +2349,7 @@ fn open_window(
                     t.trace_wakeup = None;
                 }
             }
+            ui.sync_cursor_blink(true);
             let t = terminal.borrow();
             let app_cursor = t
                 .session()
@@ -2516,133 +2606,20 @@ fn open_window(
 
     {
         let ui = Rc::downgrade(&ui);
-        glib::timeout_add_local(Duration::from_millis(EVENT_POLL_MS), move || {
-            let Some(ui) = ui.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            // Every group and tab is polled, not just the visible ones, so hidden tabs keep their state.
-            let batch: Vec<(usize, usize, usize, usize, SessionEvent)> = {
-                let t = ui.terminal.borrow();
-                let mut batch = Vec::new();
-                for (ws, group, tabs) in t.all_group_tabs() {
-                    for (tab_index, tab) in tabs.iter().enumerate() {
-                        for pane in &tab.panes {
-                            for event in pane.session.try_events() {
-                                batch.push((ws, group, tab_index, pane.id, event));
-                            }
-                        }
-                    }
-                }
-                batch
-            };
-            let mut exited = Vec::new();
-            let mut retitled = false;
-            for (ws, group, tab, pane, event) in batch {
-                match event {
-                    SessionEvent::Wakeup => {
-                        if trace_enabled() {
-                            ui.terminal
-                                .borrow_mut()
-                                .trace_wakeup
-                                .get_or_insert_with(Instant::now);
-                        }
-                        ui.area.queue_render();
-                        ui.offer_saved_password(ws, group, tab, pane);
-                        ui.offer_identity_passphrase(ws, group, tab, pane);
-                    }
-                    SessionEvent::Title(title) => {
-                        let title = truncate_title(&title);
-                        let mut t = ui.terminal.borrow_mut();
-                        // Only the focused pane names its tab.
-                        if let Some(tab_ref) = t
-                            .tabs_of_ws_mut(ws, group)
-                            .and_then(|tabs| tabs.get_mut(tab))
-                        {
-                            retitled |= tab_ref.report_title(pane, Some(title));
-                        }
-                    }
-                    SessionEvent::ResetTitle => {
-                        let mut t = ui.terminal.borrow_mut();
-                        if let Some(tab_ref) = t
-                            .tabs_of_ws_mut(ws, group)
-                            .and_then(|tabs| tabs.get_mut(tab))
-                        {
-                            retitled |= tab_ref.report_title(pane, None);
-                        }
-                    }
-                    SessionEvent::PtyWrite(text) => {
-                        let t = ui.terminal.borrow();
-                        if let Some(session) = t
-                            .tabs_of_ws(ws, group)
-                            .and_then(|tabs| tabs.get(tab))
-                            .and_then(|tab| tab.pane(pane))
-                        {
-                            session.write(text.into_bytes());
-                        }
-                    }
-                    SessionEvent::ChildExit(code) => exited.push((ws, group, tab, pane, code)),
-                    SessionEvent::Bell => {
-                        if ui.terminal.borrow().behavior.bell == settings::BellStyle::Audible {
-                            ui.area.display().beep();
-                        }
-                    }
-                }
+        window.connect_is_active_notify(move |_| {
+            if let Some(ui) = ui.upgrade() {
+                ui.sync_cursor_blink(true);
             }
-            // Highest group, tab and pane first, so earlier indices stay valid.
-            exited.sort_by(|a, b| b.cmp(a));
-            for (ws, group, tab, pane, code) in exited {
-                // Its recording keeps how the program ended.
-                if let Some(recorder) = ui
-                    .terminal
-                    .borrow_mut()
-                    .tabs_of_ws_mut(ws, group)
-                    .and_then(|tabs| tabs.get_mut(tab))
-                    .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane))
-                    .and_then(|pane| pane.recorder.as_mut())
-                {
-                    recorder.set_exit_code(code);
-                }
-                let (ssh_pinned, playback) = ui
-                    .terminal
-                    .borrow()
-                    .tabs_of_ws(ws, group)
-                    .and_then(|tabs| tabs.get(tab))
-                    .map_or((false, false), |tab| (tab.ssh_pinned, tab.playback));
-                if playback && pane == 0 {
-                    // The helper has finished streaming, but its terminal state is the recording
-                    // the user opened. Keep it as a normal closable tab without an "exited" badge.
-                } else if holds_open_on_exit(ssh_pinned, pane, code) {
-                    let mut t = ui.terminal.borrow_mut();
-                    if let Some(tab_ref) = t
-                        .tabs_of_ws_mut(ws, group)
-                        .and_then(|tabs| tabs.get_mut(tab))
-                    {
-                        if let Some(pane_ref) = tab_ref.panes.iter_mut().find(|p| p.id == pane) {
-                            pane_ref.exited = Some(code);
-                            tab_ref.password = None;
-                            tab_ref.identity_passphrase = None;
-                        }
-                    }
-                } else if !ui.remove_pane_of_session(ws, group, tab, pane) {
-                    // A shell that exits is not a user request to keep an empty hidden process.
-                    ui.close_without_prompt();
-                    return glib::ControlFlow::Break;
-                }
-                retitled = true;
-            }
-            if retitled {
-                ui.refresh();
-            }
-            glib::ControlFlow::Continue
         });
     }
 
     pointer::install(&area, &column, &window, Rc::clone(&terminal));
     {
-        // Checked often and always running, so the blink can be switched on or off and its speed
-        // changed while the window is open. The phase only changes after its full length.
+        // Calm housekeeping timer (aligned with `CWD_POLL`): scrollbar idle fade, cwd/SSH
+        // title polling, recording status/error checks, and a safety net for cursor blink state
+        // when popups or the quick-commands bar suppress blinking.
         let ui = Rc::downgrade(&ui);
-        glib::timeout_add_local(Duration::from_millis(CURSOR_POLL_MS), move || {
+        glib::timeout_add_local(Duration::from_millis(MAINTENANCE_POLL_MS), move || {
             let Some(ui) = ui.upgrade() else {
                 return glib::ControlFlow::Break;
             };
@@ -2661,37 +2638,17 @@ fn open_window(
                 None => {}
             }
             ui.poll_recording();
-            let changed = {
-                // A window in the background keeps its cursor steady, as other terminals do.
-                let active = ui.window.is_active();
-                let mut terminal = ui.terminal.borrow_mut();
-                // Becoming active starts a new phase: the cursor is solid, then blinks. Without
-                // this an old phase ended at once, and a window that flips its activity (a
-                // popover opening, or the pointer over its items) made the cursor flicker.
-                if active && !ui.window_was_active.get() {
-                    terminal.blink_started = Instant::now();
-                    terminal.blink_on = true;
-                }
-                ui.window_was_active.set(active);
-                let phase = Duration::from_millis(terminal.behavior.cursor_blink_ms);
-                let was = terminal.blink_on;
-                if !active
-                    || !terminal.behavior.cursor_blink
-                    || terminal.popup_open
-                    || ui.quick.interaction_active()
-                    || terminal.focused_pane().session.is_replay()
-                {
-                    terminal.blink_on = true;
-                } else if terminal.blink_started.elapsed() >= phase {
-                    terminal.blink_on = !terminal.blink_on;
-                    terminal.blink_started = Instant::now();
-                }
-                terminal.blink_on != was
-            };
-            if changed {
-                ui.area.queue_render();
-            }
+            ui.sync_cursor_blink(false);
             glib::ControlFlow::Continue
+        });
+    }
+    ui.sync_cursor_blink(true);
+    {
+        let ui = Rc::downgrade(&ui);
+        glib::idle_add_local_once(move || {
+            if let Some(ui) = ui.upgrade() {
+                ui.drain_session_events();
+            }
         });
     }
     if startup.settings.ai_assistant && startup.settings.ai_assistant_panel_visible {
@@ -2707,6 +2664,16 @@ fn open_window(
 }
 
 /// Everything a tab action needs: the shared state and the widgets to refresh.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RecordUiState {
+    enabled: bool,
+    always: bool,
+    tab: bool,
+    session: bool,
+    recording: bool,
+    all: bool,
+}
+
 #[derive(Clone)]
 struct Ui {
     /// Weak self-reference used by callbacks owned by this UI's widgets.
@@ -2718,6 +2685,9 @@ struct Ui {
     chrome: chrome::Chrome,
     tray_manager: Rc<tray::Manager>,
     active_profile: Rc<RefCell<profiles::ActiveProfile>>,
+    playback_tick_active: Cell<bool>,
+    blink_source: Rc<RefCell<Option<glib::SourceId>>>,
+    record_ui_state: Cell<Option<RecordUiState>>,
     quitting: Cell<bool>,
     exit_prompt_open: Cell<bool>,
     /// Whether this is the window that `--toggle`, the tray and autostart show and hide. Other
@@ -2751,6 +2721,254 @@ struct Ui {
 impl Ui {
     fn tray_available(&self) -> bool {
         self.tray_manager.available()
+    }
+
+    fn drain_session_events(&self) {
+        if self.quitting.get() {
+            return;
+        }
+        // Every group and tab is drained, not just the visible ones, so hidden tabs keep their state.
+        let batch: Vec<(usize, usize, usize, usize, SessionEvent)> = {
+            let t = self.terminal.borrow();
+            let mut batch = Vec::new();
+            for (ws, group, tabs) in t.all_group_tabs() {
+                for (tab_index, tab) in tabs.iter().enumerate() {
+                    for pane in &tab.panes {
+                        for event in pane.session.try_events() {
+                            batch.push((ws, group, tab_index, pane.id, event));
+                        }
+                    }
+                }
+            }
+            batch
+        };
+        let mut exited = Vec::new();
+        let mut retitled = false;
+        for (ws, group, tab, pane, event) in batch {
+            match event {
+                SessionEvent::Wakeup => {
+                    if trace_enabled() {
+                        self.terminal
+                            .borrow_mut()
+                            .trace_wakeup
+                            .get_or_insert_with(Instant::now);
+                    }
+                    self.area.queue_render();
+                    self.offer_saved_password(ws, group, tab, pane);
+                    self.offer_identity_passphrase(ws, group, tab, pane);
+                }
+                SessionEvent::Title(title) => {
+                    let title = truncate_title(&title);
+                    let mut t = self.terminal.borrow_mut();
+                    // Only the focused pane names its tab.
+                    if let Some(tab_ref) = t
+                        .tabs_of_ws_mut(ws, group)
+                        .and_then(|tabs| tabs.get_mut(tab))
+                    {
+                        retitled |= tab_ref.report_title(pane, Some(title));
+                    }
+                }
+                SessionEvent::ResetTitle => {
+                    let mut t = self.terminal.borrow_mut();
+                    if let Some(tab_ref) = t
+                        .tabs_of_ws_mut(ws, group)
+                        .and_then(|tabs| tabs.get_mut(tab))
+                    {
+                        retitled |= tab_ref.report_title(pane, None);
+                    }
+                }
+                SessionEvent::PtyWrite(text) => {
+                    let t = self.terminal.borrow();
+                    if let Some(session) = t
+                        .tabs_of_ws(ws, group)
+                        .and_then(|tabs| tabs.get(tab))
+                        .and_then(|tab| tab.pane(pane))
+                    {
+                        session.write(text.into_bytes());
+                    }
+                }
+                SessionEvent::ChildExit(code) => exited.push((ws, group, tab, pane, code)),
+                SessionEvent::Bell => {
+                    if self.terminal.borrow().behavior.bell == settings::BellStyle::Audible {
+                        self.area.display().beep();
+                    }
+                }
+            }
+        }
+        // Highest group, tab and pane first, so earlier indices stay valid.
+        exited.sort_by(|a, b| b.cmp(a));
+        for (ws, group, tab, pane, code) in exited {
+            // Its recording keeps how the program ended.
+            if let Some(recorder) = self
+                .terminal
+                .borrow_mut()
+                .tabs_of_ws_mut(ws, group)
+                .and_then(|tabs| tabs.get_mut(tab))
+                .and_then(|tab| tab.panes.iter_mut().find(|p| p.id == pane))
+                .and_then(|pane| pane.recorder.as_mut())
+            {
+                recorder.set_exit_code(code);
+            }
+            let (ssh_pinned, playback) = self
+                .terminal
+                .borrow()
+                .tabs_of_ws(ws, group)
+                .and_then(|tabs| tabs.get(tab))
+                .map_or((false, false), |tab| (tab.ssh_pinned, tab.playback));
+            if playback && pane == 0 {
+                // The helper has finished streaming, but its terminal state is the recording
+                // the user opened. Keep it as a normal closable tab without an "exited" badge.
+            } else if holds_open_on_exit(ssh_pinned, pane, code) {
+                let mut t = self.terminal.borrow_mut();
+                if let Some(tab_ref) = t
+                    .tabs_of_ws_mut(ws, group)
+                    .and_then(|tabs| tabs.get_mut(tab))
+                {
+                    if let Some(pane_ref) = tab_ref.panes.iter_mut().find(|p| p.id == pane) {
+                        pane_ref.exited = Some(code);
+                        tab_ref.password = None;
+                        tab_ref.identity_passphrase = None;
+                    }
+                }
+            } else if !self.remove_pane_of_session(ws, group, tab, pane) {
+                // A shell that exits is not a user request to keep an empty hidden process.
+                self.close_without_prompt();
+                return;
+            }
+            retitled = true;
+        }
+        if retitled {
+            self.refresh();
+        }
+    }
+
+    fn ensure_playback_tick(&self) {
+        if self.playback_tick_active.get() || !self.terminal.borrow().has_active_replay() {
+            return;
+        }
+        self.playback_tick_active.set(true);
+        let weak = self.this.clone();
+        let previous = Cell::new(Instant::now());
+        self.area.add_tick_callback(move |_, _| {
+            let Some(ui) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(previous.replace(now));
+            let (advanced, still_playing) = {
+                let t = ui.terminal.borrow();
+                let mut advanced = false;
+                for (_, _, tabs) in t.all_group_tabs() {
+                    for tab in tabs {
+                        if !tab.playback {
+                            continue;
+                        }
+                        for pane in &tab.panes {
+                            let before = pane
+                                .session
+                                .replay_status()
+                                .map(|status| (status.next_event, status.finished));
+                            if let Ok(after) = pane.session.advance_replay(elapsed) {
+                                if before != Some((after.next_event, after.finished)) {
+                                    advanced = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                (advanced, t.has_active_replay())
+            };
+            if advanced {
+                ui.area.queue_render();
+            }
+            ui.sync_playback_controls();
+            if !still_playing {
+                ui.playback_tick_active.set(false);
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn sync_cursor_blink(&self, mut reset: bool) {
+        let active = self.window.is_active();
+        let (should_blink, redraw, delay) = {
+            let mut terminal = self.terminal.borrow_mut();
+            // Becoming active starts a new phase: the cursor is solid, then blinks. Without
+            // this an old phase ended at once, and a window that flips its activity (a
+            // popover opening, or the pointer over its items) made the cursor flicker.
+            if active && !self.window_was_active.get() {
+                terminal.blink_started = Instant::now();
+                terminal.blink_on = true;
+                reset = true;
+            }
+            self.window_was_active.set(active);
+            let should_blink = active
+                && terminal.behavior.cursor_blink
+                && !terminal.popup_open
+                && !self.quick.interaction_active()
+                && !terminal.focused_pane().session.is_replay();
+            if !should_blink {
+                let was = terminal.blink_on;
+                terminal.blink_on = true;
+                (false, !was, Duration::ZERO)
+            } else {
+                let phase = Duration::from_millis(terminal.behavior.cursor_blink_ms);
+                let delay = phase
+                    .saturating_sub(terminal.blink_started.elapsed())
+                    .max(Duration::from_millis(16));
+                (true, false, delay)
+            }
+        };
+        if !should_blink {
+            if let Some(source) = self.blink_source.borrow_mut().take() {
+                source.remove();
+            }
+            if redraw {
+                self.area.queue_render();
+            }
+            return;
+        }
+        if reset || self.blink_source.borrow().is_none() {
+            if let Some(source) = self.blink_source.borrow_mut().take() {
+                source.remove();
+            }
+            let weak = self.this.clone();
+            let source_id = glib::timeout_add_local_once(delay, move || {
+                let Some(ui) = weak.upgrade() else {
+                    return;
+                };
+                ui.blink_source.borrow_mut().take();
+                let changed = {
+                    let active = ui.window.is_active();
+                    let mut terminal = ui.terminal.borrow_mut();
+                    let should_blink = active
+                        && terminal.behavior.cursor_blink
+                        && !terminal.popup_open
+                        && !ui.quick.interaction_active()
+                        && !terminal.focused_pane().session.is_replay();
+                    if !should_blink {
+                        let was = terminal.blink_on;
+                        terminal.blink_on = true;
+                        !was
+                    } else {
+                        let phase = Duration::from_millis(terminal.behavior.cursor_blink_ms);
+                        if terminal.blink_started.elapsed() >= phase {
+                            terminal.blink_on = !terminal.blink_on;
+                            terminal.blink_started = Instant::now();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if changed {
+                    ui.area.queue_render();
+                }
+                ui.sync_cursor_blink(false);
+            });
+            *self.blink_source.borrow_mut() = Some(source_id);
+        }
     }
 
     fn show_window(&self) {
@@ -3134,7 +3352,12 @@ impl Ui {
                     letter_spacing: t.font.letter_spacing,
                 },
                 palette: t.palette.clone(),
-                options: t.session_options.clone(),
+                options: {
+                    let mut options = t.session_options.clone();
+                    options.colors = Some(term_colors(&t.palette));
+                    options.event_notifier = korterm_core::EventNotifier::default();
+                    options
+                },
                 settings: t.settings.clone(),
                 themes: t.themes.clone(),
             }
@@ -3403,6 +3626,8 @@ impl Ui {
                             action.apply(pane);
                             ui.area.queue_render();
                         }
+                        ui.sync_playback_controls();
+                        ui.ensure_playback_tick();
                     }
                 })
             },
@@ -3628,6 +3853,8 @@ impl Ui {
         );
         self.chrome.set_rows(placements, actions);
         self.sync_playback_controls();
+        self.ensure_playback_tick();
+        self.sync_cursor_blink(false);
         self.refresh_restored_tabs();
         self.ai.focused_changed();
         self.area.queue_render();
@@ -4053,6 +4280,8 @@ impl Ui {
     fn control_active_playback(&self, action: PlaybackKey) {
         action.apply(self.terminal.borrow().focused_pane());
         self.area.queue_render();
+        self.sync_playback_controls();
+        self.ensure_playback_tick();
     }
 
     /// Does what a shortcut asks for.
@@ -4438,6 +4667,7 @@ impl Ui {
             t.tab_names = tab_title::Names::new(&settings.tab_title);
             t.bindings = shortcut::Bindings::from_settings(&settings.shortcuts);
             t.palette = palette;
+            let colors = term_colors(&t.palette);
             t.default_points = font.size;
             t.session_options.shell = command;
             t.session_options.working_directory = settings.working_directory.clone();
@@ -4445,16 +4675,19 @@ impl Ui {
             t.session_options.protect_scrollback = settings.protect_scrollback;
             t.session_options.word_chars = Some(settings.selection_word_chars.clone());
             t.session_options.cursor_shape = cursor_shape_of(settings.cursor_style);
+            t.session_options.colors = Some(colors.clone());
             let protect_scrollback = settings.protect_scrollback;
             for tab in &t.tabs {
                 for pane in &tab.panes {
                     pane.session.set_protect_scrollback(protect_scrollback);
+                    pane.session.set_colors(colors.clone());
                 }
             }
             for group in &t.groups {
                 for tab in &group.tabs {
                     for pane in &tab.panes {
                         pane.session.set_protect_scrollback(protect_scrollback);
+                        pane.session.set_colors(colors.clone());
                     }
                 }
             }
@@ -4462,12 +4695,14 @@ impl Ui {
                 for tab in &ws.tabs {
                     for pane in &tab.panes {
                         pane.session.set_protect_scrollback(protect_scrollback);
+                        pane.session.set_colors(colors.clone());
                     }
                 }
                 for group in &ws.groups {
                     for tab in &group.tabs {
                         for pane in &tab.panes {
                             pane.session.set_protect_scrollback(protect_scrollback);
+                            pane.session.set_colors(colors.clone());
                         }
                     }
                 }
@@ -4485,6 +4720,7 @@ impl Ui {
         self.show_recording(self.terminal.borrow().settings.session_recording);
         self.retry_recording();
         self.refresh();
+        self.sync_cursor_blink(true);
         self.queue_terminal_redraw();
         Ok(())
     }
@@ -4598,8 +4834,12 @@ impl Ui {
     /// Run often: ends the recordings korec gave up on, and keeps the record button in step
     /// with the focused pane, which can change without a refresh.
     fn poll_recording(&self) {
-        let errors = record::failures(&mut self.terminal.borrow_mut());
-        self.show_record_errors(errors);
+        let should_scan = self.terminal.borrow().settings.session_recording
+            || self.record_error_pending.borrow().is_some();
+        if should_scan {
+            let errors = record::failures(&mut self.terminal.borrow_mut());
+            self.show_record_errors(errors);
+        }
         self.show_record_state();
     }
 
@@ -4620,6 +4860,17 @@ impl Ui {
             )
         };
         let all = enabled && (always || record::record_all());
+        let snapshot = RecordUiState {
+            enabled,
+            always,
+            tab,
+            session,
+            recording,
+            all,
+        };
+        if self.record_ui_state.replace(Some(snapshot)) == Some(snapshot) {
+            return;
+        }
         let states = [
             ("record-tab", tab || session || all, !session && !all),
             ("record-session", session || all, !all),

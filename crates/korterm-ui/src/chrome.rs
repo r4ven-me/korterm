@@ -845,6 +845,7 @@ pub struct Chrome {
     quick: gtk4::Button,
     /// The session recording menu.
     record: gtk4::MenuButton,
+    recording_active: Cell<Option<bool>>,
     ai: gtk4::Button,
     find: gtk4::Button,
     actions: ActionSlot,
@@ -987,6 +988,7 @@ impl Chrome {
             hosts,
             quick,
             record,
+            recording_active: Cell::new(None),
             ai,
             find,
             actions: Rc::new(RefCell::new(None)),
@@ -1063,6 +1065,9 @@ impl Chrome {
 
     /// Marks the record button while the focused pane is being recorded.
     pub fn set_recording(&self, recording: bool) {
+        if self.recording_active.replace(Some(recording)) == Some(recording) {
+            return;
+        }
         if recording {
             self.record.add_css_class("recording");
             self.record.set_tooltip_text(Some(crate::i18n::text(
