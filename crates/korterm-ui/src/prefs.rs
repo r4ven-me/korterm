@@ -1961,6 +1961,19 @@ fn profiles_page(
     page
 }
 
+fn sync_fkey_bypass_style(button: &gtk4::Button, accel: &str, bypassed: bool) {
+    if bypassed && crate::shortcut::is_function_key_accelerator(accel) {
+        button.add_css_class("dim-label");
+        button.set_tooltip_text(Some(text(
+            "Ignored while \"Pass F1–F12 to terminal\" is enabled",
+            "Игнорируется, пока включено «Передавать F1–F12 в терминал»",
+        )));
+    } else {
+        button.remove_css_class("dim-label");
+        button.set_tooltip_text(None);
+    }
+}
+
 pub(crate) fn shortcut_buttons(
     state: &Rc<RefCell<Settings>>,
     edit: &Edit,
@@ -1970,6 +1983,12 @@ pub(crate) fn shortcut_buttons(
     let current = state_now(state, name, default);
     let button = gtk4::Button::with_label(&crate::shortcut::label_for(&current));
     button.set_hexpand(true);
+    crate::chrome::attach_button_preview(&button, String::new());
+    sync_fkey_bypass_style(
+        &button,
+        &current,
+        state.borrow().pass_function_keys_to_terminal,
+    );
     let capturing = Rc::new(Cell::new(false));
     {
         let capturing = Rc::clone(&capturing);
@@ -1998,6 +2017,11 @@ pub(crate) fn shortcut_buttons(
                 capturing.set(false);
                 let shown = state_now(&state_cell, &name, &default);
                 button.set_label(&crate::shortcut::label_for(&shown));
+                sync_fkey_bypass_style(
+                    &button,
+                    &shown,
+                    state_cell.borrow().pass_function_keys_to_terminal,
+                );
                 return glib::Propagation::Stop;
             }
             let mods = state & gtk4::accelerator_get_default_mod_mask();
@@ -2008,6 +2032,7 @@ pub(crate) fn shortcut_buttons(
                     settings.shortcuts.insert(name.clone(), String::new());
                 });
                 button.set_label(&crate::shortcut::label_for(""));
+                sync_fkey_bypass_style(&button, "", false);
                 return glib::Propagation::Stop;
             }
             // A key alone is not a shortcut: it would stop reaching the program. Function keys
@@ -2018,11 +2043,17 @@ pub(crate) fn shortcut_buttons(
             capturing.set(false);
             let accelerator = crate::shortcut::accelerator_for(key, state);
             let shown = crate::shortcut::label_for(&accelerator);
+            let value = accelerator.clone();
             let name = name.clone();
             edit(&move |settings: &mut Settings| {
-                settings.shortcuts.insert(name.clone(), accelerator.clone());
+                settings.shortcuts.insert(name.clone(), value.clone());
             });
             button.set_label(&shown);
+            sync_fkey_bypass_style(
+                &button,
+                &accelerator,
+                state_cell.borrow().pass_function_keys_to_terminal,
+            );
             glib::Propagation::Stop
         });
     }
@@ -2030,6 +2061,7 @@ pub(crate) fn shortcut_buttons(
 
     let reset = gtk4::Button::with_label(text("Reset", "Сбросить"));
     {
+        let state_cell = Rc::clone(state);
         let edit = Rc::clone(edit);
         let name = name.to_string();
         let default = default.to_string();
@@ -2040,6 +2072,11 @@ pub(crate) fn shortcut_buttons(
                 settings.shortcuts.remove(&name);
             });
             button.set_label(&crate::shortcut::label_for(&default));
+            sync_fkey_bypass_style(
+                &button,
+                &default,
+                state_cell.borrow().pass_function_keys_to_terminal,
+            );
         });
     }
     (button, reset)
@@ -2054,6 +2091,19 @@ fn shortcut_label<'a>(name: &str, english: &'a str) -> &'a str {
         "split-side" => text(english, "Разделить по горизонтали"),
         "split-stack" => text(english, "Разделить по вертикали"),
         "close-pane" => text(english, "Закрыть панель"),
+        "focus-pane-up" => text(english, "Фокус на панель или группу выше"),
+        "focus-pane-down" => text(english, "Фокус на панель или группу ниже"),
+        "focus-pane-left" => text(english, "Фокус на панель или группу слева"),
+        "focus-pane-right" => text(english, "Фокус на панель или группу справа"),
+        "focus-group-up" => text(english, "Группа вкладок выше"),
+        "focus-group-down" => text(english, "Группа вкладок ниже"),
+        "focus-group-left" => text(english, "Группа вкладок слева"),
+        "focus-group-right" => text(english, "Группа вкладок справа"),
+        "next-session" => text(english, "Следующий сеанс"),
+        "previous-session" => text(english, "Предыдущий сеанс"),
+        "next-split" => text(english, "Следующий сплит"),
+        "previous-split" => text(english, "Предыдущий сплит"),
+        "toggle-zoom" => text(english, "Развернуть или восстановить терминал"),
         "copy" => text(english, "Копировать"),
         "paste" => text(english, "Вставить"),
         "zoom-in" => text(english, "Увеличить масштаб"),
@@ -2071,25 +2121,59 @@ fn shortcut_label<'a>(name: &str, english: &'a str) -> &'a str {
         "toggle-quick-bar" => text(english, "Показать или скрыть быстрые команды"),
         "quick-commands-list" => text(english, "Список быстрых команд"),
         "record-tab" => text(english, "Начать или остановить запись вкладки"),
+        "toggle-ai-panel" => text(english, "Показать или скрыть AI-помощника"),
         "about" => text(english, "О Korvus Terminal"),
         _ => english,
     }
 }
 
 fn shortcuts_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
+    let options = grid();
+    let buttons: Rc<RefCell<Vec<(String, String, gtk4::Button)>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let pass_fkeys = switch(state.borrow().pass_function_keys_to_terminal, {
+        let edit = Rc::clone(edit);
+        let state = Rc::clone(state);
+        let buttons = Rc::clone(&buttons);
+        move |on| {
+            edit(&move |s: &mut Settings| s.pass_function_keys_to_terminal = on);
+            let bypassed = state.borrow().pass_function_keys_to_terminal;
+            for (name, default, button) in buttons.borrow().iter() {
+                let current = state_now(&state, name, default);
+                sync_fkey_bypass_style(button, &current, bypassed);
+            }
+        }
+    });
+    crate::chrome::set_tooltip(
+        &pass_fkeys,
+        text(
+            "Ignore KorTerm shortcuts on F1–F12 so function keys always reach terminal programs such as mc or htop.",
+            "Отключает сочетания KorTerm на клавишах F1–F12, чтобы функциональные клавиши всегда передавались программам в терминале (например, mc или htop).",
+        ),
+    );
+    row(
+        &options,
+        0,
+        text("Pass F1–F12 to terminal", "Передавать F1–F12 в терминал"),
+        &pass_fkeys,
+    );
+
     let grid = grid();
+    let mut rows = Vec::new();
     for (line, (_, name, label, defaults)) in crate::shortcut::ACTIONS.iter().enumerate() {
         let line = line as i32;
+        let default = defaults.first().copied().unwrap_or("");
         let caption = gtk4::Label::new(Some(shortcut_label(name, label)));
         caption.set_xalign(0.0);
         caption.set_wrap(true);
         caption.set_hexpand(true);
         grid.attach(&caption, 0, line, 1, 1);
-        let (button, reset) =
-            shortcut_buttons(state, edit, name, defaults.first().copied().unwrap_or(""));
+        let (button, reset) = shortcut_buttons(state, edit, name, default);
+        rows.push(((*name).to_string(), default.to_string(), button.clone()));
         grid.attach(&button, 1, line, 1, 1);
         grid.attach(&reset, 2, line, 1, 1);
     }
+    *buttons.borrow_mut() = rows;
     let hint = gtk4::Label::new(Some(text(
         "Shortcuts apply immediately. Backspace disables one; F-keys can be used alone. Conflicting bindings are not reported yet.",
         "Сочетания применяются сразу. Backspace отключает сочетание; F-клавиши можно использовать без модификаторов. Конфликты сочетаний пока не обнаруживаются.",
@@ -2103,6 +2187,7 @@ fn shortcuts_page(state: &Rc<RefCell<Settings>>, edit: &Edit) -> gtk4::Box {
     hint.set_margin_start(12);
     hint.set_margin_end(12);
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    column.append(&options);
     column.append(&grid);
     column.append(&hint);
     column

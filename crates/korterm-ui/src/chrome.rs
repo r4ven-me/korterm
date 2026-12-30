@@ -338,6 +338,46 @@ window:not(.korterm-own-colors) .session-strip .session-tab-group.tab-active:hov
 .session-strip .session-tab-group > button.playback-action:active:not(:disabled) {
     background-color: alpha(#81a1c1, 0.36);
 }
+.session-strip .session-tab-group > button.tab-zoom {
+    border-radius: 7px 0 0 7px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0;
+    margin: 0;
+    color: #fbfdfe;
+}
+.session-strip .session-tab-group:not(.tab-active):hover > button.tab-zoom {
+    color: #fbfdfd;
+}
+.session-strip .session-tab-group.tab-active > button.tab-zoom {
+    color: #fbfdff;
+}
+.session-strip .session-tab-group > button.tab-zoom image {
+    -gtk-icon-size: 16px;
+    color: inherit;
+}
+.session-strip .session-tab-group > button.tab-zoom:hover {
+    background-color: alpha(#81a1c1, 0.22);
+}
+.session-strip .session-tab-group > button.tab-zoom:active {
+    background-color: alpha(#81a1c1, 0.34);
+}
+.session-strip .session-tab-group > button.tab-zoom.zoomed,
+.session-strip .session-tab-group.tab-active > button.tab-zoom.zoomed,
+.session-strip .session-tab-group:not(.tab-active):hover > button.tab-zoom.zoomed {
+    background-color: #fbfcd8;
+    color: #fbfcd6;
+}
+.session-strip .session-tab-group > button.tab-zoom.zoomed:hover,
+.session-strip .session-tab-group > button.tab-zoom.zoomed:active,
+.session-strip .session-tab-group.tab-active > button.tab-zoom.zoomed:hover,
+.session-strip .session-tab-group.tab-active > button.tab-zoom.zoomed:active {
+    background-color: #fbfcd7;
+    color: #fbfcd6;
+}
+.session-strip .session-tab-group > button.tab-zoom + button.session-tab {
+    border-radius: 0;
+}
 .session-strip .session-tab-group > button.tab-close {
     border-radius: 0 7px 7px 0;
     color: #fbfdfb;
@@ -677,7 +717,27 @@ pub struct RowBounds {
 }
 
 /// One group's tab row, as the window lays it out: the group, its tab titles and the active
-/// one, and where the row goes over the terminal area (logical pixels).
+/// Split/zoom button state shown on the left side of a tab when splits exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabSplit {
+    None,
+    Split { current: usize, total: usize },
+    Zoomed { current: usize, total: usize },
+}
+
+impl TabSplit {
+    fn position(self) -> Option<(usize, usize)> {
+        match self {
+            Self::None => None,
+            Self::Split { current, total } | Self::Zoomed { current, total } => {
+                Some((current, total))
+            }
+        }
+    }
+}
+
+/// One tab row: the tabs it holds, its active tab, the group it belongs to, whether it is the
+/// focused one, and where the row goes over the terminal area (logical pixels).
 pub struct RowPlacement {
     pub session: usize,
     pub indices: Vec<usize>,
@@ -696,6 +756,8 @@ pub struct RowPlacement {
     pub accents: Vec<Option<String>>,
     /// Stable IDs of read-only recording playback tabs; parallel to `titles`.
     pub playback: Vec<Option<u64>>,
+    /// Split/zoom indicator button state for each visible entry; parallel to `titles`.
+    pub splits: Vec<TabSplit>,
     pub active: usize,
     pub x: f64,
     pub y: f64,
@@ -778,6 +840,7 @@ pub struct TabActions {
     pub detach: Rc<dyn Fn(usize, usize)>,
     pub select: Rc<dyn Fn(usize, usize)>,
     pub close: Rc<dyn Fn(usize, usize)>,
+    pub toggle_zoom: Rc<dyn Fn(usize, usize)>,
     pub(crate) playback: Rc<dyn Fn(usize, u64, crate::PlaybackKey)>,
     pub double_click_empty_new_tab: bool,
     pub middle_click_tab_close: bool,
@@ -1453,14 +1516,15 @@ fn rows_signature(placements: &[RowPlacement]) -> String {
             accents.join("\u{1}")
         ));
         out.push_str(&format!(
-            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}\n",
+            "{:?}|{:?}|{:?}|{}|{:?}|{:?}|{:?}|{:?}\n",
             placement.indices,
             placement.stacks,
             placement.level,
             placement.session,
             placement.boundaries,
             placement.counts,
-            placement.playback
+            placement.playback,
+            placement.splits
         ));
     }
     out
@@ -1562,10 +1626,16 @@ fn highlight_tabs(row: &gtk4::Box, focused: bool, active: usize) {
         if !tab.has_css_class("linked") {
             continue;
         }
-        if let Some(label) = tab
-            .first_child()
-            .and_then(|w| w.downcast::<gtk4::ToggleButton>().ok())
-        {
+        let mut inner = tab.first_child();
+        let mut label = None;
+        while let Some(widget) = inner {
+            if let Ok(toggle) = widget.clone().downcast::<gtk4::ToggleButton>() {
+                label = Some(toggle);
+                break;
+            }
+            inner = widget.next_sibling();
+        }
+        if let Some(label) = label {
             let is_current = position == active;
             let selected = focused && is_current;
             label.set_active(selected);
@@ -1609,16 +1679,26 @@ fn place_overlay(
     overlays.borrow_mut().push(widget);
 }
 
-fn tab_label(index: usize, title: &str, stack: Option<u64>, count: usize) -> (String, String) {
+fn tab_label(
+    index: usize,
+    title: &str,
+    stack: Option<u64>,
+    count: usize,
+    split: TabSplit,
+) -> (String, String) {
+    let prefix = match split.position() {
+        Some((current, _)) => format!("{}:{current} ", index + 1),
+        None => format!("{}: ", index + 1),
+    };
     if stack.is_some() {
         let tooltip = if crate::i18n::is_russian() {
             format!("Группа вкладок: {title} — вкладок: {count}")
         } else {
             format!("Tab group: {title} — {count} tabs")
         };
-        (format!("{}: {title} ({count})", index + 1), tooltip)
+        (format!("{prefix}{title} ({count})"), tooltip)
     } else {
-        (format!("{}: {title}", index + 1), title.into())
+        (format!("{prefix}{title}"), title.into())
     }
 }
 
@@ -1810,7 +1890,12 @@ fn build_row(
         }
 
         let count = placement.counts.get(visual).copied().unwrap_or(1);
-        let (text, tooltip) = tab_label(visual, title, stack, count);
+        let split = placement
+            .splits
+            .get(visual)
+            .copied()
+            .unwrap_or(TabSplit::None);
+        let (text, tooltip) = tab_label(visual, title, stack, count, split);
         let playback_id = placement.playback.get(visual).copied().flatten();
         let label = gtk4::ToggleButton::with_label(&text);
         if stack.is_some() {
@@ -1913,6 +1998,39 @@ fn build_row(
         {
             let close = Rc::clone(&actions.close);
             close_button.connect_clicked(move |_| close(group, index));
+        }
+        if let Some((current, total)) = split.position() {
+            let zoomed = matches!(split, TabSplit::Zoomed { .. });
+            let icon = if zoomed {
+                "korkit-tabler-viewport-narrow-symbolic"
+            } else {
+                "korkit-tabler-viewport-wide-symbolic"
+            };
+            let zoom_button =
+                crate::tabler_icons::named_role_button(icon, crate::tabler_icons::Role::Compact);
+            zoom_button.add_css_class("flat");
+            zoom_button.add_css_class("strip-icon");
+            zoom_button.add_css_class("tab-zoom");
+            if zoomed {
+                zoom_button.add_css_class("zoomed");
+            }
+            zoom_button.set_focus_on_click(false);
+            let hint = if zoomed {
+                if crate::i18n::is_russian() {
+                    format!("Восстановить разделённый вид ({current}/{total}, Ctrl+Shift+Z)")
+                } else {
+                    format!("Restore split layout ({current}/{total}, Ctrl+Shift+Z)")
+                }
+            } else if crate::i18n::is_russian() {
+                format!("Развернуть терминал ({current}/{total}, Ctrl+Shift+Z)")
+            } else {
+                format!("Maximize terminal ({current}/{total}, Ctrl+Shift+Z)")
+            };
+            set_tooltip(&zoom_button, &hint);
+            zoom_button.update_property(&[gtk4::accessible::Property::Label(&hint)]);
+            let toggle = Rc::clone(&actions.toggle_zoom);
+            zoom_button.connect_clicked(move |_| toggle(group, index));
+            tab.append(&zoom_button);
         }
         tab.append(&label);
         if let Some(id) = playback_id {
@@ -2886,12 +3004,17 @@ fn tab_title_text(row: &gtk4::Box, index: usize) -> String {
     let mut position = 0;
     while let Some(tab) = child {
         if position == index {
-            return tab
-                .first_child()
-                .and_then(|button| button.downcast::<gtk4::ToggleButton>().ok())
-                .and_then(|button| button.tooltip_text())
-                .map(|text| text.to_string())
-                .unwrap_or_default();
+            let mut inner = tab.first_child();
+            while let Some(widget) = inner {
+                if let Ok(button) = widget.clone().downcast::<gtk4::ToggleButton>() {
+                    return button
+                        .tooltip_text()
+                        .map(|text| text.to_string())
+                        .unwrap_or_default();
+                }
+                inner = widget.next_sibling();
+            }
+            return String::new();
         }
         position += 1;
         child = tab.next_sibling();
@@ -3732,6 +3855,7 @@ impl TabActions {
             detach: Rc::new(|_, _| {}),
             select: Rc::new(|_, _| {}),
             close: Rc::new(|_, _| {}),
+            toggle_zoom: Rc::new(|_, _| {}),
             playback: Rc::new(|_, _, _| {}),
             double_click_empty_new_tab: false,
             middle_click_tab_close: false,
@@ -4237,6 +4361,7 @@ mod tests {
                     },
                     accents: vec![None; 8],
                     playback: vec![None; 8],
+                    splits: vec![TabSplit::None; 8],
                     active: 0,
                     x: 0.0,
                     y: level_number as f64 * f64::from(lower_tab_row_offset(1.0)),
@@ -4265,6 +4390,7 @@ mod tests {
                 Rc::new(move |group, index| selected.set(Some((group, index))))
             },
             close: Rc::new(|_, _| {}),
+            toggle_zoom: Rc::new(|_, _| {}),
             rename: Rc::new(|_, _, _| {}),
             rename_stack: Rc::new(|_, _, _| {}),
             color_stack: Rc::new(|_, _, _| {}),
@@ -5089,6 +5215,7 @@ mod tests {
             titles: vec!["a".into(), "b".into()],
             accents,
             playback: vec![None; 2],
+            splits: vec![TabSplit::None; 2],
             active: 1,
             x,
             y: 4.0,
@@ -5101,12 +5228,38 @@ mod tests {
     fn group_labels_show_member_count_without_changing_plain_tabs() {
         let title = "Build";
         assert_eq!(
-            tab_label(4, title, Some(7), 3),
+            tab_label(4, title, Some(7), 3, TabSplit::None),
             ("5: Build (3)".into(), "Tab group: Build — 3 tabs".into())
         );
         assert_eq!(
-            tab_label(4, title, None, 1),
+            tab_label(4, title, None, 1, TabSplit::None),
             ("5: Build".into(), "Build".into())
+        );
+        assert_eq!(
+            tab_label(
+                0,
+                title,
+                None,
+                1,
+                TabSplit::Split {
+                    current: 1,
+                    total: 2,
+                }
+            ),
+            ("1:1 Build".into(), "Build".into())
+        );
+        assert_eq!(
+            tab_label(
+                1,
+                title,
+                None,
+                1,
+                TabSplit::Zoomed {
+                    current: 4,
+                    total: 4,
+                }
+            ),
+            ("2:4 Build".into(), "Build".into())
         );
         assert_eq!(title, "Build");
     }
@@ -5320,6 +5473,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires GTK display"]
+    fn gtk_tab_zoom_button_preserves_tab_title_text_and_triggers_toggle() {
+        gtk4::init().unwrap();
+        let chrome = Chrome::new();
+        let toggled = Rc::new(Cell::new(None));
+        let actions = TabActions {
+            toggle_zoom: {
+                let toggled = Rc::clone(&toggled);
+                Rc::new(move |group, index| toggled.set(Some((group, index))))
+            },
+            ..TabActions::inert()
+        };
+        let mut row = placement(0.0, 400.0, vec![None; 2]);
+        row.titles[0] = "shell".to_string();
+        row.splits[0] = TabSplit::Zoomed {
+            current: 2,
+            total: 3,
+        };
+        let group = row.group;
+        chrome.set_rows(vec![row], actions);
+        let row_widget = chrome.rows.borrow()[0].widget.clone();
+        let tab = tab_list(&row_widget).unwrap().first_child().unwrap();
+        let zoom_button = tab
+            .first_child()
+            .and_downcast::<gtk4::Button>()
+            .expect("zoom button should precede the tab toggle button");
+        assert!(zoom_button.has_css_class("tab-zoom"));
+        assert!(zoom_button.has_css_class("zoomed"));
+        let toggle = zoom_button
+            .next_sibling()
+            .and_downcast::<gtk4::ToggleButton>()
+            .expect("tab toggle button should follow the zoom button");
+        assert_eq!(toggle.label().as_deref(), Some("1:2 shell"));
+        assert_eq!(tab_title_text(&row_widget, 0), "shell");
+        zoom_button.emit_clicked();
+        assert_eq!(toggled.get(), Some((group, 0)));
+    }
+
+    #[test]
     fn tab_colours_use_unified_neutral_palette_and_red_close_hover() {
         fn rule<'a>(css: &'a str, marker: &str) -> (&'a str, usize) {
             let start = css.find(marker).unwrap_or_else(|| panic!("{marker}"));
@@ -5360,6 +5552,18 @@ mod tests {
             ".session-strip .session-tab-group > button.session-tab {",
         );
         assert!(title.contains("color: #fbfdfe;"));
+        assert_eq!(
+            STYLE
+                .matches(".session-strip .session-tab-group > button.tab-zoom {")
+                .count(),
+            1
+        );
+        let (zoomed, _) = rule(
+            STYLE,
+            ".session-strip .session-tab-group > button.tab-zoom.zoomed,",
+        );
+        assert!(zoomed.contains("background-color: #fbfcd8;"));
+        assert!(zoomed.contains("color: #fbfcd6;"));
         let (close_rest, _) = rule(
             STYLE,
             ".session-strip .session-tab-group > button.tab-close {",

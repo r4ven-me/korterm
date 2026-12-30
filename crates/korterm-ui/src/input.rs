@@ -91,18 +91,32 @@ fn pick_latin(candidates: &[(i32, Key)], shifted: bool) -> Option<Key> {
 /// (see `latin_keyval`), so Ctrl+letter gives the same control code in every layout.
 /// `app_cursor` selects the `ESC O` cursor-key form.
 pub fn key_bytes(key: Key, latin: Key, state: ModifierType, app_cursor: bool) -> Option<Vec<u8>> {
-    if state.contains(ModifierType::CONTROL_MASK) {
-        if let Some(letter) = latin.to_unicode().filter(|c| c.is_ascii_alphabetic()) {
-            return Some(vec![letter.to_ascii_lowercase() as u8 & 0x1f]);
+    let shift = state.contains(ModifierType::SHIFT_MASK);
+    let alt = state.contains(ModifierType::ALT_MASK);
+    let ctrl = state.contains(ModifierType::CONTROL_MASK);
+    if ctrl {
+        let ctrl_byte = if let Some(letter) = latin.to_unicode().filter(|c| c.is_ascii_alphabetic())
+        {
+            Some(letter.to_ascii_lowercase() as u8 & 0x1f)
+        } else {
+            match latin {
+                Key::space | Key::at => Some(0x00),
+                Key::bracketleft => Some(0x1b),
+                Key::backslash => Some(0x1c),
+                Key::bracketright => Some(0x1d),
+                Key::asciicircum => Some(0x1e),
+                Key::underscore | Key::slash => Some(0x1f),
+                _ => None,
+            }
+        };
+        if let Some(byte) = ctrl_byte {
+            return Some(if alt { vec![0x1b, byte] } else { vec![byte] });
         }
     }
-    // xterm's modifier parameter for navigation keys: 1 (none) plus Shift(1), Alt(2), Ctrl(4).
-    // Alacritty encodes it the same way, so a shell bound to `\e[1;5D` for Ctrl+Left (backward
-    // word) behaves the same in both terminals.
-    let modifier = 1
-        + u8::from(state.contains(ModifierType::SHIFT_MASK))
-        + 2 * u8::from(state.contains(ModifierType::ALT_MASK))
-        + 4 * u8::from(state.contains(ModifierType::CONTROL_MASK));
+    // xterm's modifier parameter for navigation and function keys: 1 (none) plus Shift(1),
+    // Alt(2), Ctrl(4). Alacritty encodes it the same way, so a shell bound to `\e[1;5D` for
+    // Ctrl+Left (backward word) or mc handling Shift+F4 behaves the same in both terminals.
+    let modifier = 1 + u8::from(shift) + 2 * u8::from(alt) + 4 * u8::from(ctrl);
     // A modified cursor key always uses the CSI form, even in application cursor mode: SS3
     // (`ESC O`) has no parameter slot for a modifier, and xterm and alacritty both fall back
     // to CSI for it.
@@ -119,6 +133,13 @@ pub fn key_bytes(key: Key, latin: Key, state: ModifierType, app_cursor: bool) ->
             bytes
         }
     };
+    let ss3_key = |final_byte: u8| -> Vec<u8> {
+        if modifier == 1 {
+            vec![0x1b, b'O', final_byte]
+        } else {
+            format!("\x1b[1;{modifier}{}", final_byte as char).into_bytes()
+        }
+    };
     let tilde_key = |code: u8| -> Vec<u8> {
         if modifier == 1 {
             format!("\x1b[{code}~").into_bytes()
@@ -127,19 +148,81 @@ pub fn key_bytes(key: Key, latin: Key, state: ModifierType, app_cursor: bool) ->
         }
     };
     let bytes = match key {
-        Key::Return | Key::KP_Enter => b"\r".to_vec(),
-        Key::BackSpace => vec![0x7f],
-        Key::Tab => b"\t".to_vec(),
-        Key::Escape => vec![0x1b],
-        Key::Up => cursor_key(b'A'),
-        Key::Down => cursor_key(b'B'),
-        Key::Right => cursor_key(b'C'),
-        Key::Left => cursor_key(b'D'),
-        Key::Home => cursor_key(b'H'),
-        Key::End => cursor_key(b'F'),
-        Key::Delete => tilde_key(3),
-        Key::Page_Up => tilde_key(5),
-        Key::Page_Down => tilde_key(6),
+        Key::Return | Key::KP_Enter => {
+            if alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        Key::BackSpace => {
+            let byte = if ctrl { 0x08 } else { 0x7f };
+            if alt {
+                vec![0x1b, byte]
+            } else {
+                vec![byte]
+            }
+        }
+        Key::Tab if shift => {
+            if alt {
+                b"\x1b\x1b[Z".to_vec()
+            } else {
+                b"\x1b[Z".to_vec()
+            }
+        }
+        Key::ISO_Left_Tab => {
+            if alt {
+                b"\x1b\x1b[Z".to_vec()
+            } else {
+                b"\x1b[Z".to_vec()
+            }
+        }
+        Key::Tab => {
+            if alt {
+                b"\x1b\t".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        Key::Escape => {
+            if alt {
+                b"\x1b\x1b".to_vec()
+            } else {
+                vec![0x1b]
+            }
+        }
+        Key::Up | Key::KP_Up => cursor_key(b'A'),
+        Key::Down | Key::KP_Down => cursor_key(b'B'),
+        Key::Right | Key::KP_Right => cursor_key(b'C'),
+        Key::Left | Key::KP_Left => cursor_key(b'D'),
+        Key::Home | Key::KP_Home => cursor_key(b'H'),
+        Key::End | Key::KP_End => cursor_key(b'F'),
+        Key::Insert | Key::KP_Insert => tilde_key(2),
+        Key::Delete | Key::KP_Delete => tilde_key(3),
+        Key::Page_Up | Key::KP_Page_Up => tilde_key(5),
+        Key::Page_Down | Key::KP_Page_Down => tilde_key(6),
+        Key::F1 | Key::KP_F1 => ss3_key(b'P'),
+        Key::F2 | Key::KP_F2 => ss3_key(b'Q'),
+        Key::F3 | Key::KP_F3 => ss3_key(b'R'),
+        Key::F4 | Key::KP_F4 => ss3_key(b'S'),
+        Key::F5 => tilde_key(15),
+        Key::F6 => tilde_key(17),
+        Key::F7 => tilde_key(18),
+        Key::F8 => tilde_key(19),
+        Key::F9 => tilde_key(20),
+        Key::F10 => tilde_key(21),
+        Key::F11 => tilde_key(23),
+        Key::F12 => tilde_key(24),
+        _ if alt => {
+            let c = latin.to_unicode().or_else(|| key.to_unicode())?;
+            if c.is_control() {
+                return None;
+            }
+            let mut out = vec![0x1b];
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            out
+        }
         _ => {
             let c = key.to_unicode()?;
             if c.is_control() {
@@ -305,6 +388,107 @@ mod tests {
     }
 
     #[test]
+    fn function_keys_emit_xterm_sequences() {
+        let plain = [
+            (Key::F1, b"\x1bOP".as_slice()),
+            (Key::F2, b"\x1bOQ".as_slice()),
+            (Key::F3, b"\x1bOR".as_slice()),
+            (Key::F4, b"\x1bOS".as_slice()),
+            (Key::F5, b"\x1b[15~".as_slice()),
+            (Key::F6, b"\x1b[17~".as_slice()),
+            (Key::F7, b"\x1b[18~".as_slice()),
+            (Key::F8, b"\x1b[19~".as_slice()),
+            (Key::F9, b"\x1b[20~".as_slice()),
+            (Key::F10, b"\x1b[21~".as_slice()),
+            (Key::F11, b"\x1b[23~".as_slice()),
+            (Key::F12, b"\x1b[24~".as_slice()),
+        ];
+        for (key, expected) in plain {
+            assert_eq!(
+                key_bytes(key, key, ModifierType::empty(), false),
+                Some(expected.to_vec()),
+                "plain {key:?}"
+            );
+        }
+        assert_eq!(
+            key_bytes(Key::F4, Key::F4, ModifierType::SHIFT_MASK, false),
+            Some(b"\x1b[1;2S".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::F5, Key::F5, ModifierType::SHIFT_MASK, false),
+            Some(b"\x1b[15;2~".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::F1, Key::F1, ModifierType::CONTROL_MASK, false),
+            Some(b"\x1b[1;5P".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::F10, Key::F10, ModifierType::ALT_MASK, false),
+            Some(b"\x1b[21;3~".to_vec())
+        );
+    }
+
+    #[test]
+    fn tui_navigation_alt_and_ctrl_special_keys() {
+        assert_eq!(
+            key_bytes(Key::Insert, Key::Insert, ModifierType::empty(), false),
+            Some(b"\x1b[2~".to_vec())
+        );
+        assert_eq!(
+            key_bytes(
+                Key::ISO_Left_Tab,
+                Key::ISO_Left_Tab,
+                ModifierType::SHIFT_MASK,
+                false
+            ),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::Tab, Key::Tab, ModifierType::SHIFT_MASK, false),
+            Some(b"\x1b[Z".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::Return, Key::Return, ModifierType::ALT_MASK, false),
+            Some(b"\x1b\r".to_vec())
+        );
+        assert_eq!(
+            key_bytes(
+                Key::BackSpace,
+                Key::BackSpace,
+                ModifierType::ALT_MASK,
+                false
+            ),
+            Some(b"\x1b\x7f".to_vec())
+        );
+        assert_eq!(
+            key_bytes(
+                Key::BackSpace,
+                Key::BackSpace,
+                ModifierType::CONTROL_MASK,
+                false
+            ),
+            Some(vec![0x08])
+        );
+        assert_eq!(
+            key_bytes(Key::Cyrillic_es, Key::c, ModifierType::ALT_MASK, false),
+            Some(b"\x1bc".to_vec())
+        );
+        assert_eq!(
+            key_bytes(Key::space, Key::space, ModifierType::CONTROL_MASK, false),
+            Some(vec![0x00])
+        );
+        assert_eq!(
+            key_bytes(
+                Key::bracketleft,
+                Key::bracketleft,
+                ModifierType::CONTROL_MASK,
+                false
+            ),
+            Some(vec![0x1b])
+        );
+    }
+
+    #[test]
     fn paste_is_raw_without_bracketed_mode() {
         assert_eq!(paste_bytes("ls\n", false), b"ls\r".to_vec());
         assert_eq!(paste_bytes("a\r\nb\nc", false), b"a\rb\rc".to_vec());
@@ -404,5 +588,47 @@ mod tests {
         assert_eq!(url_at("https://paypal.com@evil.com", 3), None);
         assert_eq!(url_at("https://ex\u{202E}ample.com", 3), None);
         assert_eq!(url_at("https://example.com/\u{200B}x", 3), None);
+    }
+
+    #[test]
+    fn keypad_alt_tab_and_ctrl_special_keys_encode_xterm_sequences() {
+        let none = ModifierType::empty();
+        let alt = ModifierType::ALT_MASK;
+        let shift = ModifierType::SHIFT_MASK;
+        let ctrl = ModifierType::CONTROL_MASK;
+
+        let enc = |key, state| key_bytes(key, key, state, false);
+
+        assert_eq!(enc(Key::KP_F1, none), Some(b"\x1bOP".to_vec()));
+        assert_eq!(enc(Key::KP_F2, none), Some(b"\x1bOQ".to_vec()));
+        assert_eq!(enc(Key::KP_F3, none), Some(b"\x1bOR".to_vec()));
+        assert_eq!(enc(Key::KP_F4, none), Some(b"\x1bOS".to_vec()));
+        assert_eq!(enc(Key::KP_Up, none), Some(b"\x1b[A".to_vec()));
+        assert_eq!(enc(Key::KP_Down, none), Some(b"\x1b[B".to_vec()));
+        assert_eq!(enc(Key::KP_Right, none), Some(b"\x1b[C".to_vec()));
+        assert_eq!(enc(Key::KP_Left, none), Some(b"\x1b[D".to_vec()));
+        assert_eq!(enc(Key::KP_Home, none), Some(b"\x1b[H".to_vec()));
+        assert_eq!(enc(Key::KP_End, none), Some(b"\x1b[F".to_vec()));
+        assert_eq!(enc(Key::KP_Insert, none), Some(b"\x1b[2~".to_vec()));
+        assert_eq!(enc(Key::KP_Delete, none), Some(b"\x1b[3~".to_vec()));
+        assert_eq!(enc(Key::KP_Page_Up, none), Some(b"\x1b[5~".to_vec()));
+        assert_eq!(enc(Key::KP_Page_Down, none), Some(b"\x1b[6~".to_vec()));
+        assert_eq!(enc(Key::KP_Enter, none), Some(b"\r".to_vec()));
+        assert_eq!(enc(Key::KP_Enter, alt), Some(b"\x1b\r".to_vec()));
+
+        assert_eq!(enc(Key::Tab, alt), Some(b"\x1b\t".to_vec()));
+        assert_eq!(enc(Key::Tab, alt | shift), Some(b"\x1b\x1b[Z".to_vec()));
+        assert_eq!(enc(Key::ISO_Left_Tab, alt), Some(b"\x1b\x1b[Z".to_vec()));
+        assert_eq!(enc(Key::ISO_Left_Tab, shift), Some(b"\x1b[Z".to_vec()));
+
+        assert_eq!(enc(Key::BackSpace, ctrl), Some(vec![0x08]));
+        assert_eq!(enc(Key::space, ctrl), Some(vec![0x00]));
+        assert_eq!(enc(Key::at, ctrl), Some(vec![0x00]));
+        assert_eq!(enc(Key::bracketleft, ctrl), Some(vec![0x1b]));
+        assert_eq!(enc(Key::backslash, ctrl), Some(vec![0x1c]));
+        assert_eq!(enc(Key::bracketright, ctrl), Some(vec![0x1d]));
+        assert_eq!(enc(Key::asciicircum, ctrl), Some(vec![0x1e]));
+        assert_eq!(enc(Key::underscore, ctrl), Some(vec![0x1f]));
+        assert_eq!(enc(Key::slash, ctrl), Some(vec![0x1f]));
     }
 }

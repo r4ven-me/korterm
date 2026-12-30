@@ -39,6 +39,13 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
 | Split side by side | Ctrl+Shift+E |
 | Split stacked | Ctrl+Shift+O |
 | Close focused pane | Ctrl+Shift+X |
+| Focus pane or group | Ctrl+Alt+Up/Down/Left/Right |
+| Focus tab group | Unbound (Preferences → Shortcuts) |
+| Next split | Ctrl+Tab |
+| Previous split | Unbound (Preferences → Shortcuts) |
+| Next session | Ctrl+Shift+Tab |
+| Previous session | Unbound (Preferences → Shortcuts) |
+| Maximize or restore terminal | Ctrl+Shift+Z (or left tab icon when tab bar is visible; shows `tab:split` number) |
 
 - Both split directions have header buttons.
 - A repeated split divides the focused pane and focuses the new one.
@@ -106,4 +113,4 @@ Changes apply and save immediately to the active profile file (keeping a `.bak` 
 
 - Some keyboard shortcuts were not checked on every desktop. If a shortcut does not reach the terminal,
   use the mouse controls: tab strip, split button and right-click menu.
-- A function key bound alone no longer reaches programs in the terminal, such as mc or htop.
+- A function key bound to a KorTerm shortcut does not reach programs in the terminal until you unbind it or enable **Pass F1–F12 to terminal** in Preferences → Shortcuts. `F1`–`F12` (with modifiers), keypad (`KP_*`) keys, `Insert`, `Shift+Tab`, `Alt+<key>`, and `Ctrl+Space/[/\/]/^/_/BackSpace` are forwarded using xterm sequences for TUI apps such as `mc` and `htop`.

@@ -380,6 +380,9 @@ pub struct Settings {
     pub scroll_on_keystroke: bool,
     /// What the terminal bell does.
     pub bell: BellStyle,
+    /// Pass F1–F12 directly to terminal programs by ignoring KorTerm shortcuts bound to them.
+    #[serde(rename = "pass-function-keys-to-terminal")]
+    pub pass_function_keys_to_terminal: bool,
     /// Accelerators by action name, replacing the defaults of those actions.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub shortcuts: BTreeMap<String, String>,
@@ -609,6 +612,7 @@ impl Default for Settings {
             padding: DEFAULT_PADDING,
             scroll_on_keystroke: true,
             bell: BellStyle::Audible,
+            pass_function_keys_to_terminal: false,
             shortcuts: BTreeMap::new(),
         }
     }
@@ -1575,6 +1579,13 @@ profiles:
     fn the_quick_commands_bar_can_be_given_a_key() {
         let s = Settings::parse("shortcuts:\n  toggle-quick-bar: F4\n").unwrap();
         assert_eq!(s.shortcuts["toggle-quick-bar"], "F4");
+    }
+
+    #[test]
+    fn pass_function_keys_defaults_false_and_parses_true() {
+        assert!(!Settings::default().pass_function_keys_to_terminal);
+        let s = Settings::parse("pass-function-keys-to-terminal: true\n").unwrap();
+        assert!(s.pass_function_keys_to_terminal);
     }
 
     #[test]

@@ -72,6 +72,9 @@ const GTK_ACTIVE_TAB_BORDER_TOKEN: &str = "#fbfcdc";
 const GTK_ACTIVE_TAB_HOVER_BG_TOKEN: &str = "#fbfcdb";
 const GTK_ACTIVE_TAB_HOVER_BORDER_TOKEN: &str = "#fbfcda";
 const MODAL_WARNING_TEXT_TOKEN: &str = "#fbfcd9";
+const TAB_ZOOMED_BG_TOKEN: &str = "#fbfcd8";
+const TAB_ZOOMED_HOVER_BG_TOKEN: &str = "#fbfcd7";
+const TAB_ZOOMED_FG_TOKEN: &str = "#fbfcd6";
 
 struct Registered {
     css: &'static str,
@@ -295,6 +298,17 @@ fn replacement(digits: &str, value: u32, theme: &Theme) -> Rgb {
         }
         TAB_CLOSE_HOVER_FG_TOKEN => {
             return white;
+        }
+        TAB_ZOOMED_BG_TOKEN => {
+            return blend_rgb(theme.ansi[6], neutral("#2e3440"), 0.24);
+        }
+        TAB_ZOOMED_HOVER_BG_TOKEN => {
+            return blend_rgb(theme.ansi[6], neutral("#2e3440"), 0.34);
+        }
+        TAB_ZOOMED_FG_TOKEN => {
+            let idle = blend_rgb(theme.ansi[6], neutral("#2e3440"), 0.24);
+            let hover = blend_rgb(theme.ansi[6], neutral("#2e3440"), 0.34);
+            return contrast_color(theme.ansi[6], &[idle, hover], 4.5);
         }
         CONFIRM_RUN_TEXT_TOKEN => {
             let base = theme.from_nord_neutral(parse_rgb("#2e3440"));
@@ -675,6 +689,9 @@ mod tests {
             let close_hover_active_bg =
                 replacement(&TAB_CLOSE_HOVER_ACTIVE_BG_TOKEN[1..], 0, &theme);
             let close_hover_fg = replacement(&TAB_CLOSE_HOVER_FG_TOKEN[1..], 0, &theme);
+            let zoomed_bg = replacement(&TAB_ZOOMED_BG_TOKEN[1..], 0, &theme);
+            let zoomed_hover_bg = replacement(&TAB_ZOOMED_HOVER_BG_TOKEN[1..], 0, &theme);
+            let zoomed_fg = replacement(&TAB_ZOOMED_FG_TOKEN[1..], 0, &theme);
 
             assert!(korterm_render::contrast_ratio(active_text, active_bg) >= 4.5);
             assert!(korterm_render::contrast_ratio(active_text, active_hover_bg) >= 4.5);
@@ -688,6 +705,8 @@ mod tests {
             assert!(korterm_render::contrast_ratio(inactive_close, current_bg) >= 3.0);
             assert!(korterm_render::contrast_ratio(close_hover_fg, close_hover_bg) >= 3.5);
             assert!(korterm_render::contrast_ratio(close_hover_fg, close_hover_active_bg) >= 3.5);
+            assert!(korterm_render::contrast_ratio(zoomed_fg, zoomed_bg) >= 4.5);
+            assert!(korterm_render::contrast_ratio(zoomed_fg, zoomed_hover_bg) >= 4.5);
         }
     }
 
@@ -775,6 +794,22 @@ mod tests {
             );
             assert!(tab_close_hover_bg.r > tab_close_hover_bg.g);
             assert!(tab_close_hover_bg.r > tab_close_hover_bg.b);
+
+            let tab_zoomed_bg = replacement(&TAB_ZOOMED_BG_TOKEN[1..], 0, &theme);
+            let tab_zoomed_hover_bg = replacement(&TAB_ZOOMED_HOVER_BG_TOKEN[1..], 0, &theme);
+            let tab_zoomed_fg = replacement(&TAB_ZOOMED_FG_TOKEN[1..], 0, &theme);
+            assert!(
+                korterm_render::contrast_ratio(tab_zoomed_fg, tab_zoomed_bg) >= 4.5,
+                "{} zoomed tab icon: {:.2}",
+                theme.name,
+                korterm_render::contrast_ratio(tab_zoomed_fg, tab_zoomed_bg)
+            );
+            assert!(
+                korterm_render::contrast_ratio(tab_zoomed_fg, tab_zoomed_hover_bg) >= 4.5,
+                "{} zoomed tab hover icon: {:.2}",
+                theme.name,
+                korterm_render::contrast_ratio(tab_zoomed_fg, tab_zoomed_hover_bg)
+            );
 
             let modal_dim = replacement(&MODAL_DIM_TEXT_TOKEN[1..], 0, &theme);
             let modal_heading = replacement(&MODAL_HEADING_TEXT_TOKEN[1..], 0, &theme);

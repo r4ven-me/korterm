@@ -4479,6 +4479,7 @@ mod tests {
                 titles: vec!["Tab".into()],
                 accents: vec![None],
                 playback: vec![None],
+                splits: vec![crate::chrome::TabSplit::None],
                 active: 0,
                 x: 0.0,
                 y: 0.0,

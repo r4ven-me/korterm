@@ -92,6 +92,7 @@ link-url: true
 | `middle-click-tab-close` | `false` | Close a tab by middle-clicking its tab button. |
 | `scrollbar` | `true` | Show a scrollbar in the pane under the pointer. Drag it to scroll the history. |
 | `scroll-on-keystroke` | `true` | Typing jumps back to the live screen when it was scrolled up. |
+| `pass-function-keys-to-terminal` | `false` | Ignore KorTerm shortcuts on `F1`–`F12` so function keys always reach terminal programs such as `mc` or `htop`. |
 | `link-url` | `true` | Ctrl+click opens http and https links. |
 | `confirm-close` | `true` | Confirm closing when more than one terminal session or an active SSH session is running. |
 | `restore-tabs` | `false` | On startup, restore the sessions and tab groups of the previous run. Processes and output are not restored. |

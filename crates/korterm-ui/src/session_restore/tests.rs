@@ -16,7 +16,10 @@ fn terminal() -> Terminal {
     let session = Session::replay(options.clone(), Vec::new()).unwrap();
     Terminal {
         behavior: Behavior::from_settings(&settings),
-        bindings: shortcut::Bindings::from_settings(&settings.shortcuts),
+        bindings: shortcut::Bindings::from_settings(
+            &settings.shortcuts,
+            settings.pass_function_keys_to_terminal,
+        ),
         tab_names: tab_title::Names::new(&settings.tab_title),
         cwd_polled: Instant::now(),
         font: settings.font.clone(),
@@ -32,6 +35,7 @@ fn terminal() -> Terminal {
         }],
         focus: 0,
         arrangement: layout::Node::leaf(0),
+        zoomed_group: false,
         next_group: 1,
         workspaces: vec![Workspace::slot(0)],
         session_names: Default::default(),

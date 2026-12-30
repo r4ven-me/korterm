@@ -63,9 +63,11 @@ enum VerticalZone {
 /// A pane held by a reported press. The tab is kept by stable id, not by its current index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct StableMouseTarget {
+    workspace: usize,
     group: usize,
     tab: u64,
     pane: usize,
+    identity: u64,
 }
 
 /// A press that was reported to the terminal instead of starting a local selection.
@@ -252,30 +254,25 @@ pub fn install(
                 let t = terminal.borrow();
                 let (px, py) = ((x0 + dx) as f32 * t.scale, (y0 + dy) as f32 * t.scale);
                 let Some(target) = resolve_mouse_target(&t, reported.target) else {
-                    mouse_press.set(None);
-                    drop(t);
-                    area.queue_render();
                     return;
                 };
-                match mouse_cell_for_target(&t, target, px, py) {
-                    Some((row, col)) => {
-                        if reported.cell != Some((row, col)) {
-                            if let Some(session) = t.session_of(target) {
-                                if let Some(bytes) = mouse::motion_bytes(
-                                    session,
-                                    Some(reported.button),
-                                    mouse_modifiers(drag.current_event_state()),
-                                    col,
-                                    row,
-                                ) {
-                                    session.write(bytes);
-                                    reported.cell = Some((row, col));
-                                    mouse_press.set(Some(reported));
-                                }
+                // Keep the press even if zoom hides its pane before release.
+                if let Some((row, col)) = mouse_cell_for_target(&t, target, px, py) {
+                    if reported.cell != Some((row, col)) {
+                        if let Some(session) = t.session_of(target) {
+                            if let Some(bytes) = mouse::motion_bytes(
+                                session,
+                                Some(reported.button),
+                                mouse_modifiers(drag.current_event_state()),
+                                col,
+                                row,
+                            ) {
+                                session.write(bytes);
+                                reported.cell = Some((row, col));
+                                mouse_press.set(Some(reported));
                             }
                         }
                     }
-                    None => mouse_press.set(None),
                 }
                 drop(t);
                 area.queue_render();
@@ -999,15 +996,23 @@ pub(crate) fn mouse_cell_for_target(
 fn stable_mouse_target(t: &Terminal, target: PasteTarget) -> Option<StableMouseTarget> {
     let tab = t.tabs_ref(target.group)?.get(target.tab)?;
     Some(StableMouseTarget {
+        workspace: t.current_id(),
         group: target.group,
         tab: tab.id,
         pane: target.pane,
+        identity: tab.pane(target.pane)?.identity(),
     })
 }
 
 fn resolve_mouse_target(t: &Terminal, target: StableMouseTarget) -> Option<PasteTarget> {
+    if t.current_id() != target.workspace {
+        return None;
+    }
     let tabs = t.tabs_ref(target.group)?;
     let tab = tabs.iter().position(|tab| tab.id == target.tab)?;
+    if tabs[tab].pane(target.pane)?.identity() != target.identity {
+        return None;
+    }
     Some(PasteTarget {
         group: target.group,
         tab,
@@ -1021,7 +1026,7 @@ fn pane_rect_for_target(t: &Terminal, target: PasteTarget) -> Option<crate::layo
         .into_iter()
         .find(|area| area.id == target.group)?;
     let tab = t.tabs_ref(target.group)?.get(target.tab)?;
-    let (panes, _) = tab.layout.layout(area.panes, t.behavior.divider_width);
+    let (panes, _) = t.effective_pane_layout(target.group, target.tab, tab, area.panes);
     panes
         .into_iter()
         .find(|(pane, _)| *pane == target.pane)
@@ -1410,8 +1415,8 @@ fn release_reported(
         return;
     };
     let t = terminal.borrow();
-    let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
-    release_reported_px(&t, press, button, state, px, py);
+    let point = (x as f32 * t.scale, y as f32 * t.scale);
+    release_reported_px(&t, press, button, state, Some(point));
 }
 
 /// Releases a reported press at the last pointer position when the gesture is cancelled.
@@ -1425,10 +1430,7 @@ fn release_reported_at_pointer(
         return;
     };
     let t = terminal.borrow();
-    let Some((px, py)) = t.pointer_at else {
-        return;
-    };
-    release_reported_px(&t, press, button, state, px, py);
+    release_reported_px(&t, press, button, state, t.pointer_at);
 }
 
 fn take_reported(
@@ -1448,18 +1450,35 @@ fn release_reported_px(
     press: ReportedMouse,
     button: mouse::Button,
     state: gdk::ModifierType,
-    px: f32,
-    py: f32,
+    point: Option<(f32, f32)>,
 ) {
-    let Some(target) = resolve_mouse_target(t, press.target) else {
+    let binding = press.target;
+    let Some(pane) = t
+        .tabs_of_ws(binding.workspace, binding.group)
+        .and_then(|tabs| tabs.iter().find(|tab| tab.id == binding.tab))
+        .and_then(|tab| tab.pane_entry(binding.pane))
+        .filter(|pane| {
+            pane.exited.is_none()
+                && !pane.session.is_replay()
+                && pane.session.identity() == binding.identity
+        })
+    else {
         return;
     };
-    let Some((row, col)) = mouse_cell_for_target(t, target, px, py) else {
+    let session = &pane.session;
+    let cell = point
+        .and_then(|(px, py)| mouse_cell_for_target(t, resolve_mouse_target(t, binding)?, px, py))
+        .or(press.cell);
+    let Some((row, col)) = cell else {
         return;
     };
-    let Some(session) = t.session_of(target) else {
-        return;
-    };
+    let (row, col) = session.with_term(|term| {
+        use alacritty_terminal::grid::Dimensions;
+        (
+            row.min(term.screen_lines().saturating_sub(1)),
+            col.min(term.columns().saturating_sub(1)),
+        )
+    });
     if let Some(bytes) = mouse::release_bytes(session, button, mouse_modifiers(state), col, row) {
         session.write(bytes);
     }
@@ -1695,6 +1714,22 @@ fn context_items(terminal: &Shared) -> Vec<ContextEntry> {
                 action,
             ));
         }
+    }
+    if crate::can_zoom(&terminal.borrow()) {
+        let zoomed = crate::is_zoomed(&terminal.borrow());
+        items.push(context_item(
+            if zoomed {
+                crate::i18n::text("Restore split layout", "Восстановить разделённый вид")
+            } else {
+                crate::i18n::text("Maximize terminal", "Развернуть терминал")
+            },
+            if zoomed {
+                "korkit-tabler-viewport-narrow-symbolic"
+            } else {
+                "korkit-tabler-viewport-wide-symbolic"
+            },
+            "win.toggle-zoom",
+        ));
     }
     // Killing is for a pane that hangs, so it is offered only where other panes keep the tab open.
     if crate::has_several_panes(&terminal.borrow()) {

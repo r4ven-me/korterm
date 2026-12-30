@@ -35,6 +35,8 @@ pub enum Action {
     FocusSession7,
     FocusSession8,
     FocusSession9,
+    NextSession,
+    PreviousSession,
     SplitSide,
     SplitStack,
     ClosePane,
@@ -42,6 +44,13 @@ pub enum Action {
     FocusPaneDown,
     FocusPaneLeft,
     FocusPaneRight,
+    FocusGroupUp,
+    FocusGroupDown,
+    FocusGroupLeft,
+    FocusGroupRight,
+    NextSplit,
+    PreviousSplit,
+    ToggleZoom,
     Copy,
     Paste,
     ZoomIn,
@@ -204,6 +213,18 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             &["<Primary><Alt>9"],
         ),
         (
+            Action::NextSession,
+            "next-session",
+            crate::i18n::text("Next session", "Следующий сеанс"),
+            &["<Primary><Shift>Tab"],
+        ),
+        (
+            Action::PreviousSession,
+            "previous-session",
+            crate::i18n::text("Previous session", "Предыдущий сеанс"),
+            &[],
+        ),
+        (
             Action::SplitSide,
             "split-side",
             crate::i18n::text("Split side by side", "Разделить по горизонтали"),
@@ -224,26 +245,83 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
         (
             Action::FocusPaneUp,
             "focus-pane-up",
-            crate::i18n::text("Focus pane above", "Фокус на панель выше"),
+            crate::i18n::text(
+                "Focus pane or group above",
+                "Фокус на панель или группу выше",
+            ),
             &["<Primary><Alt>Up"],
         ),
         (
             Action::FocusPaneDown,
             "focus-pane-down",
-            crate::i18n::text("Focus pane below", "Фокус на панель ниже"),
+            crate::i18n::text(
+                "Focus pane or group below",
+                "Фокус на панель или группу ниже",
+            ),
             &["<Primary><Alt>Down"],
         ),
         (
             Action::FocusPaneLeft,
             "focus-pane-left",
-            crate::i18n::text("Focus pane left", "Фокус на панель слева"),
+            crate::i18n::text(
+                "Focus pane or group left",
+                "Фокус на панель или группу слева",
+            ),
             &["<Primary><Alt>Left"],
         ),
         (
             Action::FocusPaneRight,
             "focus-pane-right",
-            crate::i18n::text("Focus pane right", "Фокус на панель справа"),
+            crate::i18n::text(
+                "Focus pane or group right",
+                "Фокус на панель или группу справа",
+            ),
             &["<Primary><Alt>Right"],
+        ),
+        (
+            Action::FocusGroupUp,
+            "focus-group-up",
+            crate::i18n::text("Focus tab group above", "Группа вкладок выше"),
+            &[],
+        ),
+        (
+            Action::FocusGroupDown,
+            "focus-group-down",
+            crate::i18n::text("Focus tab group below", "Группа вкладок ниже"),
+            &[],
+        ),
+        (
+            Action::FocusGroupLeft,
+            "focus-group-left",
+            crate::i18n::text("Focus tab group left", "Группа вкладок слева"),
+            &[],
+        ),
+        (
+            Action::FocusGroupRight,
+            "focus-group-right",
+            crate::i18n::text("Focus tab group right", "Группа вкладок справа"),
+            &[],
+        ),
+        (
+            Action::NextSplit,
+            "next-split",
+            crate::i18n::text("Next split", "Следующий сплит"),
+            &["<Primary>Tab"],
+        ),
+        (
+            Action::PreviousSplit,
+            "previous-split",
+            crate::i18n::text("Previous split", "Предыдущий сплит"),
+            &[],
+        ),
+        (
+            Action::ToggleZoom,
+            "toggle-zoom",
+            crate::i18n::text(
+                "Maximize or restore terminal",
+                "Развернуть или восстановить терминал",
+            ),
+            &["<Primary><Shift>z"],
         ),
         (
             Action::Copy,
@@ -361,7 +439,7 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             Action::About,
             "about",
             crate::i18n::text("About Korvus Terminal", "О Korvus Terminal"),
-            &["F1"],
+            &[],
         ),
     ]
 });
@@ -380,7 +458,7 @@ fn accelerators_of<'a>(
     }
 }
 
-/// Whether `key` is F1 to F12: a key that may be a shortcut by itself.
+/// Whether `key` is F1 to F12 (including keypad F1 to F4): a key that may be a shortcut by itself.
 pub fn is_function_key(key: Key) -> bool {
     matches!(
         key,
@@ -396,7 +474,16 @@ pub fn is_function_key(key: Key) -> bool {
             | Key::F10
             | Key::F11
             | Key::F12
+            | Key::KP_F1
+            | Key::KP_F2
+            | Key::KP_F3
+            | Key::KP_F4
     )
+}
+
+/// Whether `accelerator` uses F1 to F12 (with or without modifiers).
+pub fn is_function_key_accelerator(accelerator: &str) -> bool {
+    gtk4::accelerator_parse(accelerator).is_some_and(|(key, _)| is_function_key(key))
 }
 
 /// Whether `name` is the config name of an action.
@@ -407,12 +494,22 @@ pub fn is_action_name(name: &str) -> bool {
 /// The key bindings in effect: every accelerator resolved to a key and modifiers.
 pub struct Bindings {
     entries: Vec<(Action, Key, ModifierType)>,
+    ignore_function_keys: bool,
+}
+
+fn normalize_key_and_mods(key: Key, state: ModifierType) -> (Key, ModifierType) {
+    let mods = shortcut_modifiers(state);
+    if key == Key::ISO_Left_Tab {
+        (Key::Tab, mods | ModifierType::SHIFT_MASK)
+    } else {
+        (key.to_lower(), mods)
+    }
 }
 
 impl Bindings {
     /// Builds the bindings from the defaults and the user's overrides. An accelerator GTK
     /// does not understand is reported and skipped.
-    pub fn from_settings(overrides: &BTreeMap<String, String>) -> Self {
+    pub fn from_settings(overrides: &BTreeMap<String, String>, ignore_function_keys: bool) -> Self {
         let mut entries = Vec::new();
         // Explicit bindings must win over newly introduced defaults, including F4.
         let mut actions: Vec<_> = ACTIONS.iter().collect();
@@ -420,7 +517,10 @@ impl Bindings {
         for (action, name, _, defaults) in actions {
             for accelerator in accelerators_of(overrides, name, defaults) {
                 match gtk4::accelerator_parse(accelerator) {
-                    Some((key, mods)) => entries.push((*action, key.to_lower(), mods)),
+                    Some((key, mods)) => {
+                        let (key, mods) = normalize_key_and_mods(key, mods);
+                        entries.push((*action, key, mods));
+                    }
                     None => eprintln!(
                         "korterm: {} {accelerator:?} {} {name}",
                         crate::i18n::text("unknown shortcut", "неизвестное сочетание клавиш"),
@@ -429,15 +529,20 @@ impl Bindings {
                 }
             }
         }
-        Self { entries }
+        Self {
+            entries,
+            ignore_function_keys,
+        }
     }
 
     /// The action bound to a key press, if any. `key` is the Latin key of the press (see
     /// `input::latin_keyval`). Lock keys and other non-modifier bits are ignored, and letters
     /// match in either case.
     pub fn lookup(&self, key: Key, state: ModifierType) -> Option<Action> {
-        let mods = shortcut_modifiers(state);
-        let key = key.to_lower();
+        if self.ignore_function_keys && is_function_key(key) {
+            return None;
+        }
+        let (key, mods) = normalize_key_and_mods(key, state);
         // An exact match wins. Otherwise only tolerate an added Shift for shifted punctuation
         // such as Ctrl+Shift+= producing '+' for "<Primary>plus", so extra modifiers never
         // leak e.g. a disabled "<Primary><Alt>1" into "<Alt>1".
@@ -471,7 +576,8 @@ pub fn label_for(accelerator: &str) -> String {
 
 /// The accelerator GTK writes for a key press with these modifiers.
 pub fn accelerator_for(key: Key, state: ModifierType) -> String {
-    gtk4::accelerator_name(key, shortcut_modifiers(state)).to_string()
+    let (key, mods) = normalize_key_and_mods(key, state);
+    gtk4::accelerator_name(key, mods).to_string()
 }
 
 fn shortcut_modifiers(state: ModifierType) -> ModifierType {
@@ -497,14 +603,20 @@ mod tests {
     }
 
     #[test]
-    fn f1_and_f3_are_the_defaults_for_about_and_the_host_list() {
+    fn f3_is_default_for_host_list_and_about_has_no_default() {
         assert_eq!(default_of(Action::ToggleHosts), "F3");
-        assert_eq!(default_of(Action::About), "F1");
+        let about_defaults = ACTIONS
+            .iter()
+            .find(|(a, _, _, _)| *a == Action::About)
+            .map(|(_, _, _, defaults)| *defaults)
+            .unwrap();
+        assert!(about_defaults.is_empty());
         let bindings = Bindings {
             entries: vec![
                 (Action::ToggleHosts, Key::F3, ModifierType::empty()),
                 (Action::About, Key::F1, ModifierType::empty()),
             ],
+            ignore_function_keys: false,
         };
         assert_eq!(
             bindings.lookup(Key::F3, ModifierType::empty()),
@@ -524,7 +636,121 @@ mod tests {
             assert_eq!(bindings.lookup(Key::F1, mods), None);
         }
         assert!(
-            is_function_key(Key::F2) && !is_function_key(Key::a) && !is_function_key(Key::Escape)
+            is_function_key(Key::F2)
+                && is_function_key(Key::KP_F1)
+                && is_function_key(Key::KP_F4)
+                && !is_function_key(Key::a)
+                && !is_function_key(Key::Escape)
+        );
+    }
+
+    #[test]
+    fn ignore_function_keys_suppresses_f1_to_f12_only() {
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        let bindings = Bindings {
+            entries: vec![
+                (Action::QuickCommandsList, Key::F2, ModifierType::empty()),
+                (Action::ToggleHosts, Key::F3, ModifierType::empty()),
+                (Action::About, Key::F1, ModifierType::CONTROL_MASK),
+                (Action::ToggleZoom, Key::z, ctrl_shift),
+            ],
+            ignore_function_keys: true,
+        };
+        assert_eq!(bindings.lookup(Key::F2, ModifierType::empty()), None);
+        assert_eq!(bindings.lookup(Key::F3, ModifierType::empty()), None);
+        assert_eq!(bindings.lookup(Key::KP_F1, ModifierType::empty()), None);
+        assert_eq!(bindings.lookup(Key::F1, ModifierType::CONTROL_MASK), None);
+        assert_eq!(
+            bindings.lookup(Key::z, ctrl_shift),
+            Some(Action::ToggleZoom)
+        );
+    }
+
+    #[test]
+    fn group_focus_and_zoom_shortcuts_exist() {
+        for name in [
+            "focus-group-up",
+            "focus-group-down",
+            "focus-group-left",
+            "focus-group-right",
+        ] {
+            assert!(is_action_name(name), "missing action {name}");
+            assert!(accelerators_of(&BTreeMap::new(), name, &[]).is_empty());
+        }
+        assert!(is_action_name("toggle-zoom"));
+        assert_eq!(default_of(Action::ToggleZoom), "<Primary><Shift>z");
+        assert!(is_action_name("next-split"));
+        assert_eq!(default_of(Action::NextSplit), "<Primary>Tab");
+        assert!(is_action_name("previous-split"));
+        assert!(accelerators_of(&BTreeMap::new(), "previous-split", &[]).is_empty());
+        assert!(is_action_name("next-session"));
+        assert_eq!(default_of(Action::NextSession), "<Primary><Shift>Tab");
+        assert!(is_action_name("previous-session"));
+        assert!(accelerators_of(&BTreeMap::new(), "previous-session", &[]).is_empty());
+    }
+
+    #[test]
+    fn iso_left_tab_normalizes_for_ctrl_shift_tab_and_leaves_shift_tab_free() {
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        let bindings = Bindings {
+            entries: vec![
+                (Action::NextSplit, Key::Tab, ModifierType::CONTROL_MASK),
+                (Action::NextSession, Key::Tab, ctrl_shift),
+            ],
+            ignore_function_keys: false,
+        };
+        assert_eq!(
+            bindings.lookup(Key::Tab, ModifierType::CONTROL_MASK),
+            Some(Action::NextSplit)
+        );
+        assert_eq!(
+            bindings.lookup(Key::ISO_Left_Tab, ctrl_shift),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            bindings.lookup(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            bindings.lookup(Key::ISO_Left_Tab, ModifierType::SHIFT_MASK),
+            None
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_fkeys_and_split_navigation_accelerators_parse_and_normalize() {
+        gtk4::init().expect("GTK display");
+        assert!(is_function_key_accelerator("F4"));
+        assert!(is_function_key_accelerator("<Primary>F12"));
+        assert!(is_function_key_accelerator("KP_F1"));
+        assert!(!is_function_key_accelerator("<Primary>Tab"));
+
+        let accel = accelerator_for(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK);
+        assert!(accel.contains("Shift"), "{accel}");
+        assert!(accel.contains("Tab"), "{accel}");
+
+        let defaults = Bindings::from_settings(&BTreeMap::new(), false);
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        assert_eq!(
+            defaults.lookup(Key::Tab, ModifierType::CONTROL_MASK),
+            Some(Action::NextSplit)
+        );
+        assert_eq!(
+            defaults.lookup(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            defaults.lookup(Key::z, ctrl_shift),
+            Some(Action::ToggleZoom)
+        );
+        assert_eq!(defaults.lookup(Key::F1, ModifierType::empty()), None);
+
+        let bypassed = Bindings::from_settings(&BTreeMap::new(), true);
+        assert_eq!(bypassed.lookup(Key::F4, ModifierType::empty()), None);
+        assert_eq!(
+            bypassed.lookup(Key::z, ctrl_shift),
+            Some(Action::ToggleZoom)
         );
     }
 
@@ -533,19 +759,19 @@ mod tests {
     fn assistant_f4_default_yields_to_explicit_user_bindings() {
         gtk4::init().expect("GTK display");
         assert_eq!(default_of(Action::ToggleAiPanel), "F4");
-        let defaults = Bindings::from_settings(&BTreeMap::new());
+        let defaults = Bindings::from_settings(&BTreeMap::new(), false);
         assert_eq!(
             defaults.lookup(Key::F4, ModifierType::empty()),
             Some(Action::ToggleAiPanel)
         );
         let overrides = BTreeMap::from([("about".into(), "F4".into())]);
         assert_eq!(
-            Bindings::from_settings(&overrides).lookup(Key::F4, ModifierType::empty()),
+            Bindings::from_settings(&overrides, false).lookup(Key::F4, ModifierType::empty()),
             Some(Action::About)
         );
         let disabled = BTreeMap::from([("toggle-ai-panel".into(), String::new())]);
         assert_eq!(
-            Bindings::from_settings(&disabled).lookup(Key::F4, ModifierType::empty()),
+            Bindings::from_settings(&disabled, false).lookup(Key::F4, ModifierType::empty()),
             None
         );
     }
@@ -579,6 +805,7 @@ mod tests {
         assert_eq!(default_of(Action::QuickCommandsList), "F2");
         let bindings = Bindings {
             entries: vec![(Action::QuickCommandsList, Key::F2, ModifierType::empty())],
+            ignore_function_keys: false,
         };
         assert_eq!(
             bindings.lookup(Key::F2, ModifierType::empty()),
@@ -595,6 +822,7 @@ mod tests {
                 (Action::Copy, Key::c, modifiers),
                 (Action::Paste, Key::v, modifiers),
             ],
+            ignore_function_keys: false,
         };
 
         assert_eq!(bindings.lookup(Key::c, modifiers), Some(Action::Copy));
@@ -607,6 +835,7 @@ mod tests {
         let modifiers = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
         let bindings = Bindings {
             entries: vec![(Action::Copy, Key::c, modifiers)],
+            ignore_function_keys: false,
         };
 
         assert_eq!(bindings.lookup(Key::C, modifiers), Some(Action::Copy));
@@ -681,6 +910,7 @@ mod tests {
                 (Action::FindNext, Key::g, ModifierType::CONTROL_MASK),
                 (Action::ZoomIn, Key::plus, ModifierType::CONTROL_MASK),
             ],
+            ignore_function_keys: false,
         };
 
         assert_eq!(
@@ -715,6 +945,7 @@ mod tests {
         // Removing FocusSession1 must not cause Ctrl+Alt+1 or Super+Alt+1 to match FocusTab1.
         let without_session = Bindings {
             entries: vec![(Action::FocusTab1, Key::_1, ModifierType::ALT_MASK)],
+            ignore_function_keys: false,
         };
         assert_eq!(without_session.lookup(Key::_1, ctrl_alt), None);
         assert_eq!(
@@ -727,7 +958,7 @@ mod tests {
     #[ignore = "requires a GTK display; run on test VM"]
     fn gtk_focus_shortcuts_parse_and_do_not_leak_disabled_session_to_tab() {
         gtk4::init().expect("GTK display");
-        let defaults = Bindings::from_settings(&BTreeMap::new());
+        let defaults = Bindings::from_settings(&BTreeMap::new(), false);
         let digits = [
             Key::_1,
             Key::_2,
@@ -787,7 +1018,7 @@ mod tests {
         );
 
         let disabled_session = BTreeMap::from([("focus-session-1".into(), String::new())]);
-        let bindings = Bindings::from_settings(&disabled_session);
+        let bindings = Bindings::from_settings(&disabled_session, false);
         assert_eq!(
             bindings.lookup(Key::_1, ModifierType::ALT_MASK),
             Some(Action::FocusTab1)
@@ -802,6 +1033,7 @@ mod tests {
         let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
         let bindings = Bindings {
             entries: vec![(Action::ClearScrollback, Key::k, ctrl_shift)],
+            ignore_function_keys: false,
         };
         assert_eq!(
             bindings.lookup(Key::k, ctrl_shift),
