@@ -57,6 +57,7 @@ fn terminal() -> Terminal {
         bar_hot: false,
         bar_dragging: Cell::new(false),
         divider_dragging: Cell::new(None),
+        selection_drag: None,
         bar_motion_at: Instant::now(),
         trace_key: None,
         trace_wakeup: None,

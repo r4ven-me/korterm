@@ -2,15 +2,63 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::index::Side;
 use alacritty_terminal::selection::SelectionType;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio};
+use korterm_core::Session;
 
 use crate::settings::CopyOnSelect;
 use crate::{input, mouse, PasteTarget, Shared, Terminal};
+
+const AUTOSCROLL_MIN_EDGE_LOGICAL: f32 = 2.0;
+const AUTOSCROLL_TICK_MS: u64 = 16;
+const AUTOSCROLL_MAX_DT_SECS: f32 = 0.1;
+const AUTOSCROLL_BASE_LINES_PER_SEC: f32 = 10.0;
+const AUTOSCROLL_LINEAR_LINES_PER_SEC: f32 = 14.0;
+const AUTOSCROLL_QUAD_LINES_PER_SEC: f32 = 3.0;
+const AUTOSCROLL_MAX_LINES_PER_SEC: f32 = 300.0;
+
+static NEXT_SELECTION_DRAG: AtomicU64 = AtomicU64::new(1);
+
+fn next_selection_generation() -> u64 {
+    NEXT_SELECTION_DRAG.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Stable identity of the pane owning an active selection drag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SelectionTarget {
+    workspace: usize,
+    group: usize,
+    tab_id: u64,
+    pane_id: usize,
+    identity: u64,
+}
+
+/// State of an active primary-button selection drag (or pending single-click anchor).
+#[derive(Debug)]
+pub(crate) struct SelectionDrag {
+    generation: u64,
+    target: SelectionTarget,
+    origin_px: (f32, f32),
+    pointer_px: (f32, f32),
+    kind: SelectionType,
+    anchor_set: bool,
+    started: bool,
+    scroll_accum: f32,
+    scroll_dir: i8,
+    autoscroll_running: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum VerticalZone {
+    Above { overshoot: f32 },
+    Inside,
+    Below { overshoot: f32 },
+}
 
 /// A pane held by a reported press. The tab is kept by stable id, not by its current index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +86,6 @@ pub fn install(
 ) {
     let window_handle = window.clone();
     let origin = Rc::new(Cell::new((0.0_f64, 0.0_f64)));
-    let started = Rc::new(Cell::new(false));
     // Index of the split whose divider is being dragged, if a drag started on one.
     let dragging = Rc::new(Cell::new(None::<usize>));
     // Index of the line between two groups being dragged, if a drag started on one.
@@ -54,7 +101,6 @@ pub fn install(
     drag.set_button(gdk::BUTTON_PRIMARY);
     {
         let origin = Rc::clone(&origin);
-        let started = Rc::clone(&started);
         let dragging = Rc::clone(&dragging);
         let scrolling = Rc::clone(&scrolling);
         let grab = Rc::clone(&grab);
@@ -64,9 +110,13 @@ pub fn install(
         let area = area.clone();
         drag.connect_drag_begin(move |_, x, y| {
             origin.set((x, y));
-            started.set(false);
             group_dragging.set(None);
             if mouse_press.get().is_some() {
+                return;
+            }
+            if terminal.borrow().selection_drag.is_some() {
+                dragging.set(None);
+                scrolling.set(None);
                 return;
             }
             // A line between groups is dragged to resize them without shifting focus first.
@@ -113,26 +163,29 @@ pub fn install(
             let t = terminal.borrow();
             let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
             // The scrollbar strip takes the press before selection or dividers do.
-            if let Some(id) = t.hovered_pane {
-                if let Some(bar) = crate::scrollbar_of(&t, id) {
-                    if bar.strip.contains(px, py) {
-                        scrolling.set(Some(id));
-                        t.bar_dragging.set(true);
-                        dragging.set(None);
-                        area.set_cursor(gdk::Cursor::from_name("grabbing", None).as_ref());
-                        if bar.thumb.contains(px, py) {
-                            // Held where it is: it follows the pointer without jumping.
-                            grab.set(py - bar.thumb.y);
-                        } else {
-                            // A press on the track first moves the thumb under the pointer. At
-                            // the ends the thumb stops short of the pointer, so the grab is
-                            // measured from where it actually landed.
-                            scroll_bar_to(&t, id, &bar, py - bar.thumb.h / 2.0);
-                            let landed = crate::scrollbar_of(&t, id).unwrap_or(bar);
-                            grab.set(py - landed.thumb.y);
+            if t.behavior.scrollbar {
+                if let Some((id, _)) = crate::pane_at(&t, px, py) {
+                    if let Some(bar) = crate::scrollbar_of(&t, id) {
+                        if bar.strip.contains(px, py) {
+                            scrolling.set(Some(id));
+                            t.bar_dragging.set(true);
+                            dragging.set(None);
+                            area.set_cursor(gdk::Cursor::from_name("grabbing", None).as_ref());
+                            if bar.thumb.contains(px, py) {
+                                // Held where it is: it follows the pointer without jumping.
+                                grab.set(py - bar.thumb.y);
+                            } else {
+                                // A press on the track first moves the thumb under the pointer. At
+                                // the ends the thumb stops short of the pointer, so the grab is
+                                // measured from where it actually landed.
+                                scroll_bar_to(&t, id, &bar, py - bar.thumb.h / 2.0);
+                                let landed = crate::scrollbar_of(&t, id).unwrap_or(bar);
+                                grab.set(py - landed.thumb.y);
+                            }
+                            drop(t);
+                            area.queue_render();
+                            return;
                         }
-                        area.queue_render();
-                        return;
                     }
                 }
             }
@@ -155,7 +208,6 @@ pub fn install(
     {
         let terminal = Rc::clone(&terminal);
         let origin = Rc::clone(&origin);
-        let started = Rc::clone(&started);
         let dragging = Rc::clone(&dragging);
         let scrolling = Rc::clone(&scrolling);
         let grab = Rc::clone(&grab);
@@ -229,25 +281,46 @@ pub fn install(
                 area.queue_render();
                 return;
             }
-            let t = terminal.borrow();
-            let Some((row, col, side)) = cell_at(&t, x0 + dx, y0 + dy) else {
-                return;
+            let (needs_autoscroll, changed) = {
+                let mut t = terminal.borrow_mut();
+                let (px, py) = ((x0 + dx) as f32 * t.scale, (y0 + dy) as f32 * t.scale);
+                let Some(started) = t.selection_drag.as_ref().map(|d| d.started) else {
+                    return;
+                };
+                if !started && dx == 0.0 && dy == 0.0 {
+                    return;
+                }
+                let Some(target) = resolve_active_selection_target(&mut t) else {
+                    return;
+                };
+                if let Some(drag_state) = t.selection_drag.as_mut() {
+                    drag_state.pointer_px = (px, py);
+                }
+                let changed = update_selection_for_drag(&mut t, target);
+                let zone = drag_vertical_zone(&t, target, py).map(|(zone, _)| zone);
+                let needs_autoscroll = match zone {
+                    Some(VerticalZone::Above { .. } | VerticalZone::Below { .. }) => true,
+                    Some(VerticalZone::Inside) | None => {
+                        if let Some(drag_state) = t.selection_drag.as_mut() {
+                            drag_state.scroll_accum = 0.0;
+                            drag_state.scroll_dir = 0;
+                        }
+                        false
+                    }
+                };
+                (needs_autoscroll, changed)
             };
-            if started.get() {
-                t.session().update_selection(row, col, side);
-            } else if let Some((r0, c0, s0)) = cell_at(&t, x0, y0) {
-                t.session()
-                    .start_selection(SelectionType::Simple, r0, c0, s0);
-                t.session().update_selection(row, col, side);
-                started.set(true);
+            if needs_autoscroll {
+                ensure_selection_autoscroll(&area, &terminal, drag);
             }
-            area.queue_render();
+            if changed {
+                area.queue_render();
+            }
         });
     }
     {
         let terminal = Rc::clone(&terminal);
         let origin = Rc::clone(&origin);
-        let started = Rc::clone(&started);
         let dragging = Rc::clone(&dragging);
         let scrolling = Rc::clone(&scrolling);
         let group_dragging = Rc::clone(&group_dragging);
@@ -293,10 +366,47 @@ pub fn install(
                 );
                 return;
             }
-            if !started.get() {
-                return;
+            let (x0, y0) = origin.get();
+            let inside = {
+                let mut t = terminal.borrow_mut();
+                let Some(drag_state) = t.selection_drag.take() else {
+                    return;
+                };
+                if let Some(target) = resolve_selection_target(&t, drag_state.target) {
+                    if let Some(session) = t.session_of(target) {
+                        if drag_state.started && session.has_selection() {
+                            copy_finished_selection_of(&area, &t, session);
+                        } else if !session.has_selection() {
+                            session.clear_selection();
+                        }
+                    }
+                }
+                let (px, py) = ((x0 + dx) as f32 * t.scale, (y0 + dy) as f32 * t.scale);
+                let inside = px >= 0.0 && py >= 0.0 && px < t.viewport[0] && py < t.viewport[1];
+                if inside {
+                    t.pointer_at = Some((px, py));
+                    let hovered = crate::pane_at(&t, px, py).map(|(id, _)| id);
+                    t.hovered_pane = hovered;
+                    if hovered.is_some() {
+                        t.bar_pane = hovered;
+                    }
+                    t.bar_hot = t.behavior.scrollbar
+                        && hovered
+                            .and_then(|id| crate::scrollbar_of(&t, id))
+                            .is_some_and(|bar| bar.strip.contains(px, py));
+                    crate::sync_pointer_cursor_px(&area, &t, px, py, drag.current_event_state());
+                } else {
+                    t.pointer_at = None;
+                    t.hovered_pane = None;
+                    t.bar_hot = false;
+                    area.set_cursor(gdk::Cursor::from_name("text", None).as_ref());
+                }
+                inside
+            };
+            if !inside {
+                crate::start_bar_fade(&area, &terminal);
             }
-            copy_finished_selection(&area, &terminal.borrow());
+            area.queue_render();
         });
     }
     {
@@ -309,6 +419,7 @@ pub fn install(
         drag.connect_cancel(move |gesture, _| {
             let state = gesture.current_event_state();
             release_reported_at_pointer(&terminal, &mouse_press, mouse::Button::Left, state);
+            clear_selection_drag(&terminal);
             group_dragging.set(None);
             dragging.set(None);
             let was_scrolling = scrolling.take().is_some();
@@ -345,6 +456,7 @@ pub fn install(
             // Keyboard input follows the pointer back to the terminal, away from the search field.
             area.grab_focus();
             release_any_reported(&terminal, &mouse_press, gesture.current_event_state());
+            clear_selection_drag(&terminal);
             let on_group_divider = {
                 let t = terminal.borrow();
                 let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
@@ -428,6 +540,14 @@ pub fn install(
             if focus_changed {
                 gtk4::prelude::ActionGroupExt::activate_action(&window_click, "refresh-rows", None);
             }
+            let on_chrome = {
+                let t = terminal.borrow();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                ui_chrome_at(&t, px, py)
+            };
+            if on_chrome {
+                return;
+            }
             let state = gesture.current_event_state();
             if !state.contains(gdk::ModifierType::SHIFT_MASK) {
                 let reported = {
@@ -459,35 +579,112 @@ pub fn install(
                     return;
                 }
             }
-            let t = terminal.borrow();
-            let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
-            if ctrl && t.behavior.link_url {
-                if let Some(url) = link_at(&t, x, y) {
-                    open_url(&url);
-                    return;
+            {
+                let mut t = terminal.borrow_mut();
+                let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
+                let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+                if ctrl && t.behavior.link_url {
+                    if let Some(url) = link_at(&t, x, y) {
+                        open_url(&url);
+                        return;
+                    }
                 }
-            }
-            t.session().clear_selection();
-            // Double click selects a word, triple click the whole line.
-            if n_press == 2 || n_press == 3 {
-                if let Some((row, col, side)) = cell_at(&t, x, y) {
+                let Some((pane_id, _)) = crate::pane_at(&t, px, py) else {
+                    return;
+                };
+                let target = PasteTarget {
+                    group: t.focus,
+                    tab: t.active,
+                    pane: pane_id,
+                };
+                let Some(sel_target) = selection_target_for(&t, target) else {
+                    return;
+                };
+                let Some((row, col, side)) = cell_for_target_px(&t, target, px, py, false) else {
+                    return;
+                };
+                let Some(session) = t.session_of(target) else {
+                    return;
+                };
+                let app_mouse = mouse::reporting(session.with_term(|term| *term.mode()));
+                let drag_state = if n_press == 1
+                    && state.contains(gdk::ModifierType::SHIFT_MASK)
+                    && !app_mouse
+                    && session.has_selection()
+                {
+                    session.update_selection(row, col, side);
+                    SelectionDrag {
+                        generation: next_selection_generation(),
+                        target: sel_target,
+                        origin_px: (px, py),
+                        pointer_px: (px, py),
+                        kind: SelectionType::Simple,
+                        anchor_set: true,
+                        started: true,
+                        scroll_accum: 0.0,
+                        scroll_dir: 0,
+                        autoscroll_running: false,
+                    }
+                } else if n_press == 2 || n_press == 3 {
+                    // Double click selects a word, triple click the whole line.
+                    session.clear_selection();
                     let kind = if n_press == 3 {
                         SelectionType::Lines
                     } else {
                         SelectionType::Semantic
                     };
-                    t.session().start_selection(kind, row, col, side);
-                    t.session().update_selection(row, col, side);
+                    session.start_selection(kind, row, col, side);
+                    session.update_selection(row, col, side);
                     // A double click on blank space selects nothing: no highlighted empty cells.
-                    if t.session()
+                    if session
                         .selected_text()
                         .is_some_and(|text| text.trim().is_empty())
                     {
-                        t.session().clear_selection();
+                        session.clear_selection();
+                        SelectionDrag {
+                            generation: next_selection_generation(),
+                            target: sel_target,
+                            origin_px: (px, py),
+                            pointer_px: (px, py),
+                            kind: SelectionType::Simple,
+                            anchor_set: false,
+                            started: false,
+                            scroll_accum: 0.0,
+                            scroll_dir: 0,
+                            autoscroll_running: false,
+                        }
                     } else {
-                        copy_finished_selection(&area, &t);
+                        copy_finished_selection_of(&area, &t, session);
+                        SelectionDrag {
+                            generation: next_selection_generation(),
+                            target: sel_target,
+                            origin_px: (px, py),
+                            pointer_px: (px, py),
+                            kind,
+                            anchor_set: true,
+                            started: true,
+                            scroll_accum: 0.0,
+                            scroll_dir: 0,
+                            autoscroll_running: false,
+                        }
                     }
-                }
+                } else {
+                    session.clear_selection();
+                    session.start_selection(SelectionType::Simple, row, col, side);
+                    SelectionDrag {
+                        generation: next_selection_generation(),
+                        target: sel_target,
+                        origin_px: (px, py),
+                        pointer_px: (px, py),
+                        kind: SelectionType::Simple,
+                        anchor_set: true,
+                        started: false,
+                        scroll_accum: 0.0,
+                        scroll_dir: 0,
+                        autoscroll_running: false,
+                    }
+                };
+                t.selection_drag = Some(drag_state);
             }
             area.queue_render();
         });
@@ -538,6 +735,7 @@ pub fn install(
         middle.connect_pressed(move |gesture, _, x, y| {
             let state = gesture.current_event_state();
             release_any_reported(&terminal, &mouse_press, state);
+            clear_selection_drag(&terminal);
             let on_divider = {
                 let t = terminal.borrow();
                 let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
@@ -629,6 +827,7 @@ pub fn install(
         right.connect_pressed(move |gesture, _, x, y| {
             let state = gesture.current_event_state();
             release_any_reported(&terminal, &mouse_press, state);
+            clear_selection_drag(&terminal);
             let on_divider = {
                 let t = terminal.borrow();
                 let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
@@ -843,9 +1042,348 @@ pub(crate) fn ui_chrome_at(t: &Terminal, px: f32, py: f32) -> bool {
     if crate::group_divider_at(t, px, py).is_some() || crate::pane_divider_at(t, px, py).is_some() {
         return true;
     }
-    crate::pane_at(t, px, py)
-        .and_then(|(id, _)| crate::scrollbar_of(t, id))
-        .is_some_and(|bar| bar.strip.contains(px, py))
+    t.behavior.scrollbar
+        && crate::pane_at(t, px, py)
+            .and_then(|(id, _)| crate::scrollbar_of(t, id))
+            .is_some_and(|bar| bar.strip.contains(px, py))
+}
+
+fn selection_target_for(t: &Terminal, target: PasteTarget) -> Option<SelectionTarget> {
+    let tab = t.tabs_ref(target.group)?.get(target.tab)?;
+    let pane = tab.pane_entry(target.pane)?;
+    Some(SelectionTarget {
+        workspace: t.current_id(),
+        group: target.group,
+        tab_id: tab.id,
+        pane_id: pane.id,
+        identity: pane.session.identity(),
+    })
+}
+
+fn resolve_selection_target(t: &Terminal, target: SelectionTarget) -> Option<PasteTarget> {
+    if t.current_id() != target.workspace {
+        return None;
+    }
+    let (tabs, active) = t.tabs_of(target.group)?;
+    let tab = tabs.get(active)?;
+    if tab.id != target.tab_id {
+        return None;
+    }
+    let pane = tab.pane_entry(target.pane_id)?;
+    if pane.session.identity() != target.identity {
+        return None;
+    }
+    Some(PasteTarget {
+        group: target.group,
+        tab: active,
+        pane: target.pane_id,
+    })
+}
+
+pub(crate) fn resolve_active_selection_target(t: &mut Terminal) -> Option<PasteTarget> {
+    let target = t.selection_drag.as_ref()?.target;
+    let resolved = resolve_selection_target(t, target);
+    if resolved.is_none() {
+        t.selection_drag = None;
+    }
+    resolved
+}
+
+fn clear_selection_drag(terminal: &Shared) {
+    let mut t = terminal.borrow_mut();
+    let Some(drag_state) = t.selection_drag.take() else {
+        return;
+    };
+    if let Some(target) = resolve_selection_target(&t, drag_state.target) {
+        if let Some(session) = t.session_of(target) {
+            if !session.has_selection() {
+                session.clear_selection();
+            }
+        }
+    }
+}
+
+fn selection_vertical_zone(
+    rect: crate::layout::Rect,
+    pad: f32,
+    scale: f32,
+    shown_lines: usize,
+    cell_height: f32,
+    py: f32,
+) -> VerticalZone {
+    let text_top = rect.y + pad;
+    let text_bottom = text_top + shown_lines as f32 * cell_height;
+    let min_edge = (AUTOSCROLL_MIN_EDGE_LOGICAL * scale).min(rect.h * 0.25);
+    let top_edge = (rect.y + pad.max(min_edge)).min(rect.y + rect.h * 0.5);
+    let bottom_edge = text_bottom.min(rect.y + rect.h - min_edge).max(top_edge);
+    if py < top_edge {
+        VerticalZone::Above {
+            overshoot: top_edge - py,
+        }
+    } else if py >= bottom_edge {
+        VerticalZone::Below {
+            overshoot: py - bottom_edge,
+        }
+    } else {
+        VerticalZone::Inside
+    }
+}
+
+fn autoscroll_lines_per_sec(overshoot: f32, cell_height: f32) -> f32 {
+    if cell_height <= 0.0 {
+        return AUTOSCROLL_BASE_LINES_PER_SEC;
+    }
+    let cells = overshoot.max(0.0) / cell_height;
+    (AUTOSCROLL_BASE_LINES_PER_SEC
+        + AUTOSCROLL_LINEAR_LINES_PER_SEC * cells
+        + AUTOSCROLL_QUAD_LINES_PER_SEC * cells * cells)
+        .min(AUTOSCROLL_MAX_LINES_PER_SEC)
+}
+
+fn column_and_side(col_f: f32, columns: usize) -> (usize, Side) {
+    if col_f <= 0.0 {
+        (0, Side::Left)
+    } else if col_f >= columns as f32 {
+        (columns.saturating_sub(1), Side::Right)
+    } else {
+        let col = (col_f as usize).min(columns - 1);
+        let side = if col_f.fract() < 0.5 {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        (col, side)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cell_in_rect(
+    rect: crate::layout::Rect,
+    metrics: korterm_render::CellMetrics,
+    pad: f32,
+    scale: f32,
+    columns: usize,
+    lines: usize,
+    skip_top: usize,
+    shown_lines: usize,
+    px: f32,
+    py: f32,
+    edge_endpoints: bool,
+) -> Option<(usize, usize, Side)> {
+    if metrics.width <= 0.0 || metrics.height <= 0.0 || columns == 0 || lines == 0 {
+        return None;
+    }
+    let top_visible = skip_top.min(lines - 1);
+    let bottom_visible = skip_top
+        .saturating_add(shown_lines.saturating_sub(1))
+        .min(lines - 1);
+    if edge_endpoints {
+        match selection_vertical_zone(rect, pad, scale, shown_lines, metrics.height, py) {
+            VerticalZone::Above { .. } => return Some((top_visible, 0, Side::Left)),
+            VerticalZone::Below { .. } => return Some((bottom_visible, columns - 1, Side::Right)),
+            VerticalZone::Inside => {}
+        }
+    }
+    let col_f = (px - rect.x - pad) / metrics.width;
+    let row_f = (py - rect.y - pad) / metrics.height;
+    let (col, side) = column_and_side(col_f, columns);
+    let row = (row_f.max(0.0) as usize)
+        .saturating_add(skip_top)
+        .clamp(top_visible, bottom_visible);
+    Some((row, col, side))
+}
+
+fn cell_for_target_px(
+    t: &Terminal,
+    target: PasteTarget,
+    px: f32,
+    py: f32,
+    edge_endpoints: bool,
+) -> Option<(usize, usize, Side)> {
+    let rect = pane_rect_for_target(t, target)?;
+    let metrics = crate::metrics_at(t, pane_points_for_target(t, target)?)?;
+    let pad = (t.behavior.padding * t.scale).round();
+    let session = t.session_of(target)?;
+    let (columns, lines) = session.with_term(|term| {
+        (
+            alacritty_terminal::grid::Dimensions::columns(term),
+            alacritty_terminal::grid::Dimensions::screen_lines(term),
+        )
+    });
+    let (skip_top, shown_lines) = crate::pane_visible_rows(t, target, rect, lines);
+    cell_in_rect(
+        rect,
+        metrics,
+        pad,
+        t.scale,
+        columns,
+        lines,
+        skip_top,
+        shown_lines,
+        px,
+        py,
+        edge_endpoints,
+    )
+}
+
+fn drag_vertical_zone(t: &Terminal, target: PasteTarget, py: f32) -> Option<(VerticalZone, f32)> {
+    let rect = pane_rect_for_target(t, target)?;
+    let metrics = crate::metrics_at(t, pane_points_for_target(t, target)?)?;
+    let pad = (t.behavior.padding * t.scale).round();
+    let session = t.session_of(target)?;
+    let lines = session.with_term(alacritty_terminal::grid::Dimensions::screen_lines);
+    let (_, shown_lines) = crate::pane_visible_rows(t, target, rect, lines);
+    let zone = selection_vertical_zone(rect, pad, t.scale, shown_lines, metrics.height, py);
+    Some((zone, metrics.height))
+}
+
+fn update_selection_for_drag(t: &mut Terminal, target: PasteTarget) -> bool {
+    let (origin_px, pointer_px, kind, anchor_set) = match t.selection_drag.as_ref() {
+        Some(drag) => (drag.origin_px, drag.pointer_px, drag.kind, drag.anchor_set),
+        None => return false,
+    };
+    let Some((row, col, side)) = cell_for_target_px(t, target, pointer_px.0, pointer_px.1, true)
+    else {
+        return false;
+    };
+    let origin_cell = if anchor_set {
+        None
+    } else {
+        cell_for_target_px(t, target, origin_px.0, origin_px.1, false)
+    };
+    let Some(session) = t.session_of(target) else {
+        return false;
+    };
+    if !anchor_set {
+        let Some((r0, c0, s0)) = origin_cell else {
+            return false;
+        };
+        session.start_selection(kind, r0, c0, s0);
+    }
+    session.update_selection(row, col, side);
+    if let Some(drag) = t.selection_drag.as_mut() {
+        drag.anchor_set = true;
+        drag.started = true;
+    }
+    true
+}
+
+pub(crate) fn sync_selection_after_scroll(t: &mut Terminal, target: PasteTarget) {
+    if resolve_active_selection_target(t) == Some(target) {
+        update_selection_for_drag(t, target);
+    }
+}
+
+fn ensure_selection_autoscroll(
+    area: &gtk4::GLArea,
+    terminal: &Shared,
+    drag_gesture: &gtk4::GestureDrag,
+) {
+    let generation = {
+        let mut t = terminal.borrow_mut();
+        let Some(drag) = t.selection_drag.as_mut() else {
+            return;
+        };
+        if drag.autoscroll_running {
+            return;
+        }
+        drag.autoscroll_running = true;
+        drag.generation
+    };
+    let area = area.downgrade();
+    let gesture = drag_gesture.downgrade();
+    let terminal = Rc::clone(terminal);
+    let mut last = Instant::now();
+    gtk4::glib::timeout_add_local(Duration::from_millis(AUTOSCROLL_TICK_MS), move || {
+        let (Some(area), Some(gesture)) = (area.upgrade(), gesture.upgrade()) else {
+            return gtk4::glib::ControlFlow::Break;
+        };
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(AUTOSCROLL_MAX_DT_SECS);
+        last = now;
+        let (keep_going, should_render) = {
+            let mut t = terminal.borrow_mut();
+            if t.popup_open || !area.is_mapped() || !gesture.is_active() {
+                let stale = t
+                    .selection_drag
+                    .as_ref()
+                    .is_some_and(|d| d.generation == generation)
+                    .then(|| t.selection_drag.take())
+                    .flatten();
+                if let Some(drag_state) = stale {
+                    if let Some(target) = resolve_selection_target(&t, drag_state.target) {
+                        if let Some(session) = t.session_of(target) {
+                            if !session.has_selection() {
+                                session.clear_selection();
+                            }
+                        }
+                    }
+                }
+                return gtk4::glib::ControlFlow::Break;
+            }
+            if !t
+                .selection_drag
+                .as_ref()
+                .is_some_and(|d| d.generation == generation)
+            {
+                return gtk4::glib::ControlFlow::Break;
+            }
+            let Some(target) = resolve_active_selection_target(&mut t) else {
+                return gtk4::glib::ControlFlow::Break;
+            };
+            let pointer_py = t
+                .selection_drag
+                .as_ref()
+                .map_or(0.0, |drag| drag.pointer_px.1);
+            let Some((zone, cell_height)) = drag_vertical_zone(&t, target, pointer_py) else {
+                if let Some(drag) = t.selection_drag.as_mut() {
+                    drag.autoscroll_running = false;
+                    drag.scroll_accum = 0.0;
+                    drag.scroll_dir = 0;
+                }
+                return gtk4::glib::ControlFlow::Break;
+            };
+            let (dir, overshoot) = match zone {
+                VerticalZone::Above { overshoot } => (1_i8, overshoot),
+                VerticalZone::Below { overshoot } => (-1_i8, overshoot),
+                VerticalZone::Inside => {
+                    if let Some(drag) = t.selection_drag.as_mut() {
+                        drag.autoscroll_running = false;
+                        drag.scroll_accum = 0.0;
+                        drag.scroll_dir = 0;
+                    }
+                    return gtk4::glib::ControlFlow::Break;
+                }
+            };
+            let steps = match t.selection_drag.as_mut() {
+                Some(drag) => {
+                    if drag.scroll_dir != dir {
+                        drag.scroll_accum = 0.0;
+                        drag.scroll_dir = dir;
+                    }
+                    drag.scroll_accum += dt * autoscroll_lines_per_sec(overshoot, cell_height);
+                    let steps = drag.scroll_accum.trunc() as i32;
+                    drag.scroll_accum -= steps as f32;
+                    steps
+                }
+                None => return gtk4::glib::ControlFlow::Break,
+            };
+            let mut should_render = false;
+            if steps > 0 && crate::scroll_pane_checked(&t, target, i32::from(dir) * steps) {
+                sync_selection_after_scroll(&mut t, target);
+                should_render = true;
+            }
+            (true, should_render)
+        };
+        if should_render {
+            area.queue_render();
+        }
+        if keep_going {
+            gtk4::glib::ControlFlow::Continue
+        } else {
+            gtk4::glib::ControlFlow::Break
+        }
+    });
 }
 
 /// Clears a press whose release was lost before a new press is handled.
@@ -927,22 +1465,22 @@ fn release_reported_px(
     }
 }
 
-fn copy_finished_selection(area: &gtk4::GLArea, t: &Terminal) {
+fn copy_finished_selection_of(area: &gtk4::GLArea, t: &Terminal, session: &Session) {
     match t.behavior.copy_on_select {
         CopyOnSelect::Off => {}
-        CopyOnSelect::Primary => copy_selection(area, t, true),
+        CopyOnSelect::Primary => copy_selection_of(area, t, session, true),
         CopyOnSelect::Clipboard => {
             // Keep the X11 primary selection useful for middle-click paste while also honoring
             // the explicit request to copy into the regular clipboard.
-            copy_selection(area, t, true);
-            copy_selection(area, t, false);
+            copy_selection_of(area, t, session, true);
+            copy_selection_of(area, t, session, false);
         }
     }
 }
 
-/// Copies the selection to the clipboard, or to the primary selection if `primary`.
-pub fn copy_selection(area: &gtk4::GLArea, t: &Terminal, primary: bool) {
-    let Some(text) = t.session().selected_text() else {
+/// Copies the selection of `session` to the clipboard, or to the primary selection if `primary`.
+fn copy_selection_of(area: &gtk4::GLArea, t: &Terminal, session: &Session, primary: bool) {
+    let Some(text) = session.selected_text() else {
         return;
     };
     let text = if t.behavior.trim_trailing_spaces {
@@ -960,6 +1498,11 @@ pub fn copy_selection(area: &gtk4::GLArea, t: &Terminal, primary: bool) {
         area.clipboard()
     };
     clipboard.set_text(&text);
+}
+
+/// Copies the selection to the clipboard, or to the primary selection if `primary`.
+pub fn copy_selection(area: &gtk4::GLArea, t: &Terminal, primary: bool) {
+    copy_selection_of(area, t, t.session(), primary);
 }
 
 /// Http or https URL under a point in the widget, if any.
@@ -982,29 +1525,13 @@ fn open_url(url: &str) {
 /// Coordinates are logical pixels relative to the `GLArea`.
 fn cell_at(t: &Terminal, x: f64, y: f64) -> Option<(usize, usize, Side)> {
     let (px, py) = (x as f32 * t.scale, y as f32 * t.scale);
-    let (id, rect) = crate::pane_at(t, px, py)?;
-    let metrics = crate::metrics_at(t, crate::pane_points(t, id)?)?;
-    let pad = (t.behavior.padding * t.scale).round();
-    let col_f = (px - rect.x - pad) / metrics.width;
-    let row_f = (py - rect.y - pad) / metrics.height;
-    let session = t.tabs[t.active].pane(id)?;
-    let (columns, lines) = session.with_term(|term| {
-        (
-            alacritty_terminal::grid::Dimensions::columns(term),
-            alacritty_terminal::grid::Dimensions::screen_lines(term),
-        )
-    });
-    let col = (col_f.max(0.0) as usize).min(columns.saturating_sub(1));
-    let skip_top = crate::pane_replay_skip_top(t, t.focus, id, rect);
-    let row = (row_f.max(0.0) as usize)
-        .saturating_add(skip_top)
-        .min(lines.saturating_sub(1));
-    let side = if col_f.fract() < 0.5 {
-        Side::Left
-    } else {
-        Side::Right
+    let (id, _) = crate::pane_at(t, px, py)?;
+    let target = PasteTarget {
+        group: t.focus,
+        tab: t.active,
+        pane: id,
     };
-    Some((row, col, side))
+    cell_for_target_px(t, target, px, py, false)
 }
 
 fn context_menu(parent: &impl IsA<gtk4::Widget>) -> gtk4::Popover {
@@ -1334,6 +1861,163 @@ fn scroll_bar_to(t: &Terminal, id: usize, bar: &crate::Scrollbar, top: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_vertical_zone_handles_default_and_zero_padding() {
+        let rect = crate::layout::Rect {
+            x: 0.0,
+            y: 100.0,
+            w: 400.0,
+            h: 216.0,
+        };
+        let cell_h = 20.0;
+        let shown = 10;
+
+        assert!(matches!(
+            selection_vertical_zone(rect, 8.0, 1.0, shown, cell_h, 107.5),
+            VerticalZone::Above { overshoot } if (overshoot - 0.5).abs() < 1e-4
+        ));
+        assert_eq!(
+            selection_vertical_zone(rect, 8.0, 1.0, shown, cell_h, 108.0),
+            VerticalZone::Inside
+        );
+        assert_eq!(
+            selection_vertical_zone(rect, 8.0, 1.0, shown, cell_h, 307.9),
+            VerticalZone::Inside
+        );
+        assert!(matches!(
+            selection_vertical_zone(rect, 8.0, 1.0, shown, cell_h, 308.0),
+            VerticalZone::Below { overshoot } if overshoot.abs() < 1e-4
+        ));
+
+        // Zero padding still reserves a 2px edge band at 1x and 4px at 2x scale.
+        assert!(matches!(
+            selection_vertical_zone(rect, 0.0, 1.0, shown, cell_h, 101.9),
+            VerticalZone::Above { .. }
+        ));
+        assert_eq!(
+            selection_vertical_zone(rect, 0.0, 1.0, shown, cell_h, 102.0),
+            VerticalZone::Inside
+        );
+        assert!(matches!(
+            selection_vertical_zone(rect, 0.0, 1.0, shown, cell_h, 314.0),
+            VerticalZone::Below { .. }
+        ));
+        assert!(matches!(
+            selection_vertical_zone(rect, 0.0, 2.0, shown, cell_h, 103.5),
+            VerticalZone::Above { .. }
+        ));
+        assert_eq!(
+            selection_vertical_zone(rect, 0.0, 2.0, shown, cell_h, 104.0),
+            VerticalZone::Inside
+        );
+    }
+
+    #[test]
+    fn autoscroll_speed_accelerates_and_caps() {
+        let slow = autoscroll_lines_per_sec(0.0, 20.0);
+        let medium = autoscroll_lines_per_sec(20.0, 20.0);
+        let fast = autoscroll_lines_per_sec(80.0, 20.0);
+        let capped = autoscroll_lines_per_sec(5_000.0, 20.0);
+        assert_eq!(slow, AUTOSCROLL_BASE_LINES_PER_SEC);
+        assert!(medium > slow);
+        assert!(fast > medium);
+        assert_eq!(capped, AUTOSCROLL_MAX_LINES_PER_SEC);
+        assert_eq!(
+            autoscroll_lines_per_sec(40.0, 0.0),
+            AUTOSCROLL_BASE_LINES_PER_SEC
+        );
+    }
+
+    #[test]
+    fn column_and_side_clamps_left_and_right_edges() {
+        assert_eq!(column_and_side(-0.5, 80), (0, Side::Left));
+        assert_eq!(column_and_side(0.0, 80), (0, Side::Left));
+        assert_eq!(column_and_side(3.2, 80), (3, Side::Left));
+        assert_eq!(column_and_side(3.7, 80), (3, Side::Right));
+        assert_eq!(column_and_side(80.0, 80), (79, Side::Right));
+        assert_eq!(column_and_side(95.0, 80), (79, Side::Right));
+    }
+
+    #[test]
+    fn cell_in_rect_clamps_to_edge_endpoints_during_drag() {
+        let rect = crate::layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 816.0,
+            h: 216.0,
+        };
+        let metrics = korterm_render::CellMetrics {
+            width: 10.0,
+            height: 20.0,
+            baseline: 15.0,
+        };
+        assert_eq!(
+            cell_in_rect(rect, metrics, 8.0, 1.0, 80, 10, 0, 10, 200.0, 2.0, true),
+            Some((0, 0, Side::Left))
+        );
+        assert_eq!(
+            cell_in_rect(rect, metrics, 8.0, 1.0, 80, 10, 0, 10, 200.0, 212.0, true),
+            Some((9, 79, Side::Right))
+        );
+        assert_eq!(
+            cell_in_rect(rect, metrics, 8.0, 1.0, 80, 10, 0, 10, 205.0, 2.0, false),
+            Some((0, 19, Side::Right))
+        );
+        assert_eq!(
+            cell_in_rect(rect, metrics, 8.0, 1.0, 80, 10, 0, 10, 205.0, 212.0, false),
+            Some((9, 19, Side::Right))
+        );
+    }
+
+    #[test]
+    fn active_selection_target_rejects_workspace_tab_or_session_change() {
+        let mut t = crate::tests::headless_terminal();
+        let target = PasteTarget {
+            group: t.focus,
+            tab: t.active,
+            pane: t.tabs[t.active].active_pane,
+        };
+        let sel_target = selection_target_for(&t, target).expect("selection target");
+        let make_drag = |target| SelectionDrag {
+            generation: next_selection_generation(),
+            target,
+            origin_px: (0.0, 0.0),
+            pointer_px: (0.0, 0.0),
+            kind: SelectionType::Simple,
+            anchor_set: false,
+            started: false,
+            scroll_accum: 0.0,
+            scroll_dir: 0,
+            autoscroll_running: false,
+        };
+
+        t.selection_drag = Some(make_drag(sel_target));
+        assert_eq!(resolve_active_selection_target(&mut t), Some(target));
+
+        let mut wrong_ws = sel_target;
+        wrong_ws.workspace += 1;
+        t.selection_drag = Some(make_drag(wrong_ws));
+        assert_eq!(resolve_active_selection_target(&mut t), None);
+        assert!(t.selection_drag.is_none());
+
+        let mut wrong_tab = sel_target;
+        wrong_tab.tab_id += 1;
+        t.selection_drag = Some(make_drag(wrong_tab));
+        assert_eq!(resolve_active_selection_target(&mut t), None);
+        assert!(t.selection_drag.is_none());
+
+        let mut wrong_identity = sel_target;
+        wrong_identity.identity += 1;
+        t.selection_drag = Some(make_drag(wrong_identity));
+        assert_eq!(resolve_active_selection_target(&mut t), None);
+        assert!(t.selection_drag.is_none());
+
+        // Scrollbar hit-testing must honor behavior.scrollbar = false.
+        t.behavior.scrollbar = false;
+        let area = t.focus_panes();
+        assert!(!ui_chrome_at(&t, area.x + area.w - 4.0, area.y + 40.0));
+    }
 
     #[test]
     fn prompts_follow_the_three_direct_four_submenu_rule() {

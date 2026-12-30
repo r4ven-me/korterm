@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Allow scrolling terminal output up and down while selecting text (by dragging past the top or bottom edge with auto-scroll, using the mouse wheel, Page Up/Down shortcuts, or Shift+Click to extend an active selection).
 - Lower idle CPU usage by attaching the playback frame-clock tick only while a recording is playing, switching PTY and tray dispatch from polling to event-driven wakeups, scheduling cursor blink on its exact phase interval, and skipping redundant recording button/action updates.
 - Speed up scrollback search when a pattern has no match by scanning the buffer once instead of twice.
 - Answer OSC 4, 10, 11, and 12 terminal color queries with the active theme colors (respecting runtime OSC overrides) so TUI applications can detect light or dark themes.

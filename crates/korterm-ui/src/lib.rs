@@ -498,6 +498,8 @@ struct Terminal {
     /// Orientation of a divider currently being dragged (`Some(true)` = vertical,
     /// `Some(false)` = horizontal), so the resize cursor stays locked during the drag.
     divider_dragging: Cell<Option<bool>>,
+    /// Active primary-button text selection drag, if any.
+    selection_drag: Option<pointer::SelectionDrag>,
     /// When the pointer last moved over a pane; the scrollbar fades out a while after that.
     bar_motion_at: Instant,
     /// Latency trace, written when `KORTERM_TRACE` is set: when the last key press reached the
@@ -1650,6 +1652,7 @@ fn open_window(
         bar_hot: false,
         bar_dragging: Cell::new(false),
         divider_dragging: Cell::new(None),
+        selection_drag: None,
         bar_motion_at: Instant::now(),
         trace_key: None,
         trace_wakeup: None,
@@ -2406,7 +2409,14 @@ fn open_window(
                 }
                 return glib::Propagation::Stop;
             }
-            if !state.contains(gdk::ModifierType::SHIFT_MASK) && dy != 0.0 {
+            let selection_target = {
+                let mut t = terminal.borrow_mut();
+                pointer::resolve_active_selection_target(&mut t)
+            };
+            if selection_target.is_none()
+                && !state.contains(gdk::ModifierType::SHIFT_MASK)
+                && dy != 0.0
+            {
                 let reported = {
                     let t = terminal.borrow();
                     t.pointer_at.and_then(|(px, py)| {
@@ -2442,18 +2452,26 @@ fn open_window(
             // The clamp keeps huge deltas from overflowing alacritty's offset arithmetic.
             let lines = (-dy * WHEEL_LINES).clamp(-MAX_WHEEL_LINES, MAX_WHEEL_LINES) as i32;
             if lines != 0 {
-                // The pane under the pointer scrolls, focused or not; focus does not move.
-                let t = terminal.borrow();
-                let target = t
-                    .pointer_at
-                    .and_then(|(x, y)| t.pane_target_at(x, y))
-                    .unwrap_or(PasteTarget {
-                        group: t.focus,
-                        tab: t.active,
-                        pane: t.tabs[t.active].active_pane,
-                    });
-                scroll_pane(&t, target, lines);
-                area.queue_render();
+                if let Some(target) = selection_target {
+                    let mut t = terminal.borrow_mut();
+                    if scroll_pane_checked(&t, target, lines) {
+                        pointer::sync_selection_after_scroll(&mut t, target);
+                        area.queue_render();
+                    }
+                } else {
+                    // The pane under the pointer scrolls, focused or not; focus does not move.
+                    let t = terminal.borrow();
+                    let target = t
+                        .pointer_at
+                        .and_then(|(x, y)| t.pane_target_at(x, y))
+                        .unwrap_or(PasteTarget {
+                            group: t.focus,
+                            tab: t.active,
+                            pane: t.tabs[t.active].active_pane,
+                        });
+                    scroll_pane(&t, target, lines);
+                    area.queue_render();
+                }
             }
             glib::Propagation::Stop
         });
@@ -2491,6 +2509,8 @@ fn open_window(
                 } else if let Some(vertical) = t.divider_dragging.get() {
                     let name = if vertical { "col-resize" } else { "row-resize" };
                     (name, None, false)
+                } else if t.selection_drag.is_some() {
+                    ("text", t.hovered_pane, false)
                 } else {
                     let hovered = pane_at(&t, px, py).map(|(id, _)| id);
                     let on_bar = t.behavior.scrollbar
@@ -2537,7 +2557,9 @@ fn open_window(
             let state = motion.current_event_state();
             let dragging_ui = {
                 let t = terminal.borrow();
-                t.bar_dragging.get() || t.divider_dragging.get().is_some()
+                t.bar_dragging.get()
+                    || t.divider_dragging.get().is_some()
+                    || t.selection_drag.is_some()
             };
             if !dragging_ui
                 && !state.intersects(
@@ -2589,6 +2611,7 @@ fn open_window(
         motion.connect_leave(move |_| {
             if terminal.borrow().bar_dragging.get()
                 || terminal.borrow().divider_dragging.get().is_some()
+                || terminal.borrow().selection_drag.is_some()
                 || terminal.borrow().popup_open
             {
                 return;
@@ -4337,38 +4360,53 @@ impl Ui {
             Action::ScrollPageUp | Action::ScrollPageDown => {
                 let forward = matches!(action, Action::ScrollPageUp);
                 {
-                    let t = self.terminal.borrow();
-                    let target = PasteTarget {
+                    let mut t = self.terminal.borrow_mut();
+                    let selection_target = pointer::resolve_active_selection_target(&mut t);
+                    let target = selection_target.unwrap_or(PasteTarget {
                         group: t.focus,
                         tab: t.active,
                         pane: t.tabs[t.active].active_pane,
-                    };
-                    let pane = t.focused_pane();
-                    let replay_step = pane
-                        .session
-                        .is_replay()
-                        .then(|| {
-                            let area = t.focus_panes();
-                            let (panes, _) = t.tabs[t.active]
-                                .layout
-                                .layout(area, t.behavior.divider_width);
-                            let rect = panes
-                                .into_iter()
-                                .find(|(id, _)| *id == pane.id)
-                                .map(|(_, rect)| rect)?;
-                            let rv = replay_viewport_for_pane(&t, pane, rect)?;
-                            (rv.overflow > 0)
-                                .then_some(rv.visible_lines.min(i32::MAX as usize) as i32)
-                        })
-                        .flatten();
-                    if let Some(step) = replay_step {
-                        scroll_pane(&t, target, if forward { step } else { -step });
-                    } else {
-                        pane.session.scroll(if forward {
-                            Scroll::PageUp
-                        } else {
-                            Scroll::PageDown
-                        });
+                    });
+                    let before = pane_scroll_position(&t, target);
+                    if let Some(tab) = t
+                        .tabs_ref(target.group)
+                        .and_then(|tabs| tabs.get(target.tab))
+                    {
+                        if let Some(pane) = tab.pane_entry(target.pane) {
+                            let replay_step = pane
+                                .session
+                                .is_replay()
+                                .then(|| {
+                                    let area = t
+                                        .group_areas()
+                                        .into_iter()
+                                        .find(|area| area.id == target.group)
+                                        .map(|area| area.panes)?;
+                                    let (panes, _) =
+                                        tab.layout.layout(area, t.behavior.divider_width);
+                                    let rect = panes
+                                        .into_iter()
+                                        .find(|(id, _)| *id == pane.id)
+                                        .map(|(_, rect)| rect)?;
+                                    let rv = replay_viewport_for_pane(&t, pane, rect)?;
+                                    (rv.overflow > 0)
+                                        .then_some(rv.visible_lines.min(i32::MAX as usize) as i32)
+                                })
+                                .flatten();
+                            if let Some(step) = replay_step {
+                                scroll_pane(&t, target, if forward { step } else { -step });
+                            } else {
+                                pane.session.scroll(if forward {
+                                    Scroll::PageUp
+                                } else {
+                                    Scroll::PageDown
+                                });
+                            }
+                        }
+                    }
+                    let after = pane_scroll_position(&t, target);
+                    if before.is_some() && before != after && selection_target == Some(target) {
+                        pointer::sync_selection_after_scroll(&mut t, target);
                     }
                 }
                 self.area.queue_render();
@@ -6987,6 +7025,60 @@ pub(crate) fn pane_replay_skip_top(
         .map_or(0, |rv| rv.skip_top)
 }
 
+pub(crate) fn pane_visible_rows(
+    t: &Terminal,
+    target: PasteTarget,
+    rect: layout::Rect,
+    screen_lines: usize,
+) -> (usize, usize) {
+    let pane = t
+        .tabs_ref(target.group)
+        .and_then(|tabs| tabs.get(target.tab))
+        .and_then(|tab| tab.pane_entry(target.pane));
+    if let Some(rv) = pane.and_then(|pane| replay_viewport_for_pane(t, pane, rect)) {
+        (
+            rv.skip_top,
+            screen_lines
+                .saturating_sub(rv.skip_top)
+                .min(rv.visible_lines)
+                .max(1),
+        )
+    } else {
+        (0, screen_lines)
+    }
+}
+
+pub(crate) fn pane_scroll_position(t: &Terminal, target: PasteTarget) -> Option<(usize, usize)> {
+    let tab = t
+        .tabs_ref(target.group)
+        .and_then(|tabs| tabs.get(target.tab))?;
+    let pane = tab.pane_entry(target.pane)?;
+    let display_offset = pane.session.with_term(|term| term.grid().display_offset());
+    let skip_top = if pane.session.is_replay() {
+        let area = t
+            .group_areas()
+            .into_iter()
+            .find(|area| area.id == target.group)
+            .map(|area| area.panes)?;
+        let (panes, _) = tab.layout.layout(area, t.behavior.divider_width);
+        panes
+            .into_iter()
+            .find(|(id, _)| *id == target.pane)
+            .and_then(|(_, rect)| replay_viewport_for_pane(t, pane, rect))
+            .map_or(0, |rv| rv.skip_top)
+    } else {
+        0
+    };
+    Some((display_offset, skip_top))
+}
+
+pub(crate) fn scroll_pane_checked(t: &Terminal, target: PasteTarget, delta: i32) -> bool {
+    let before = pane_scroll_position(t, target);
+    scroll_pane(t, target, delta);
+    let after = pane_scroll_position(t, target);
+    before.is_some() && before != after
+}
+
 pub(crate) fn scroll_pane(t: &Terminal, target: PasteTarget, delta: i32) {
     if delta == 0 {
         return;
@@ -8823,6 +8915,7 @@ mod tests {
             bar_hot: false,
             bar_dragging: Cell::new(false),
             divider_dragging: Cell::new(None),
+            selection_drag: None,
             bar_motion_at: Instant::now(),
             trace_key: None,
             trace_wakeup: None,

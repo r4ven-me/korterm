@@ -1379,6 +1379,16 @@ impl Session {
         self.term.lock().selection = None;
     }
 
+    /// Whether a non-empty selection is active inside the grid.
+    pub fn has_selection(&self) -> bool {
+        self.with_term(|term| {
+            term.selection
+                .as_ref()
+                .and_then(|selection| selection.to_range(term))
+                .is_some()
+        })
+    }
+
     /// Plain text of the rows the viewport shows, one string per row, trailing blanks removed.
     /// While the view is scrolled up these are the scrollback rows on the screen; in the
     /// alternate screen (vim, less, another TUI) they are the application's screen, not the
@@ -2286,6 +2296,60 @@ mod tests {
         assert_eq!(session.selected_text().as_deref(), Some("hello"));
         session.clear_selection();
         assert_eq!(session.selected_text(), None);
+    }
+
+    #[test]
+    fn has_selection_distinguishes_empty_anchor_from_active_selection() {
+        let session = Session::spawn(sh("printf 'hello world'; sleep 5")).expect("spawn");
+        assert!(wait_for_row(
+            &session,
+            "hello world",
+            Duration::from_secs(5)
+        ));
+        assert!(!session.has_selection());
+        session.start_selection(SelectionType::Simple, 0, 0, Side::Left);
+        assert!(!session.has_selection());
+        session.update_selection(0, 4, Side::Right);
+        assert!(session.has_selection());
+        session.clear_selection();
+        assert!(!session.has_selection());
+    }
+
+    #[test]
+    fn selection_extends_across_scrollback_when_scrolled() {
+        let lines = (1..=80)
+            .map(|n| format!("line-{n:02}"))
+            .collect::<Vec<_>>()
+            .join("\\n");
+        let session = Session::spawn(sh(&format!("printf '{lines}\\n'; sleep 5"))).expect("spawn");
+        assert!(wait_for_row(&session, "line-80", Duration::from_secs(5)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.with_term(|t| t.grid().history_size()) < 10 && Instant::now() < deadline {
+            session.try_events();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let history = session.with_term(|t| t.grid().history_size());
+        assert!(history >= 10, "expected scrollback, got {history}");
+        let bottom_row = session
+            .visible_text()
+            .iter()
+            .position(|row| row == "line-80")
+            .expect("line-80 visible at bottom");
+        session.start_selection(SelectionType::Simple, bottom_row, 6, Side::Right);
+        session.scroll(Scroll::Delta(10));
+        assert_eq!(session.with_term(|t| t.grid().display_offset()), 10);
+        session.update_selection(0, 0, Side::Left);
+        let text = session.selected_text().expect("selected text");
+        assert!(
+            text.contains("line-80"),
+            "expected anchor line-80 in selection, got {text:?}"
+        );
+        let top_line = session.viewport_line(0);
+        let top_trimmed = top_line.trim_end();
+        assert!(
+            text.contains(top_trimmed),
+            "expected scrolled top line {top_trimmed:?} in selection, got {text:?}"
+        );
     }
 
     #[test]
