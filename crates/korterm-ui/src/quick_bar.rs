@@ -17,7 +17,7 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, pango};
 use korterm_quick::{Command, CommandDestination, CommandLocation, Commands, Item, Send};
 
-use crate::hosts_panel::{danger, item, popup_menu, popup_menu_then, MenuItem};
+use crate::hosts_panel::{danger, fill_menu, item, popup_menu, popup_menu_then, MenuItem};
 use crate::i18n::{is_russian, text};
 use crate::quick_dialogs::{self, CommandForm};
 use crate::tabler_icons;
@@ -673,14 +673,22 @@ impl QuickBar {
                 let Some(inner) = weak.upgrade() else {
                     return glib::Propagation::Proceed;
                 };
-                if key == gdk::Key::Escape
-                    || ui(&inner).is_some_and(|ui| {
-                        let latin =
-                            crate::input::latin_keyval(&ui.area.display(), keycode, key, state);
-                        ui.terminal.borrow().bindings.lookup(latin, state)
-                            == Some(crate::shortcut::Action::QuickCommandsList)
-                    })
-                {
+                if key == gdk::Key::Escape {
+                    if inner
+                        .list_popover
+                        .child()
+                        .is_some_and(|content| close_list_context_menus(&content))
+                    {
+                        return glib::Propagation::Stop;
+                    }
+                    inner.list_popover.popdown();
+                    return glib::Propagation::Stop;
+                }
+                if ui(&inner).is_some_and(|ui| {
+                    let latin = crate::input::latin_keyval(&ui.area.display(), keycode, key, state);
+                    ui.terminal.borrow().bindings.lookup(latin, state)
+                        == Some(crate::shortcut::Action::QuickCommandsList)
+                }) {
                     inner.list_popover.popdown();
                     return glib::Propagation::Stop;
                 }
@@ -688,6 +696,38 @@ impl QuickBar {
             });
             list_popover.add_controller(keys);
         }
+
+        // The list owns the grab. A click inside the list dismisses a nested menu, while a click
+        // on the menu's own surface reaches its action and a click outside both surfaces falls
+        // through to the list's autohide grab (including X11 grabs routed to the list surface).
+        let clicks = gtk4::EventControllerLegacy::new();
+        clicks.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let popup = list_popover.downgrade();
+        clicks.connect_event(move |_, event| {
+            if matches!(
+                event.event_type(),
+                gdk::EventType::ButtonPress | gdk::EventType::TouchBegin
+            ) {
+                if let Some(popup) = popup.upgrade() {
+                    let inside_list = event
+                        .surface()
+                        .is_some_and(|surface| Some(surface) == popup.surface())
+                        && event.position().is_some_and(|(x, y)| {
+                            let (shift_x, shift_y) = popup.surface_transform();
+                            popup.contains(x - shift_x, y - shift_y)
+                        });
+                    if inside_list {
+                        if let Some(content) = popup.child() {
+                            if close_list_context_menus(&content) {
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        list_popover.add_controller(clicks);
 
         // A right click on the bar itself (not on a command) offers to add one.
         let right = gtk4::GestureClick::new();
@@ -3032,22 +3072,26 @@ fn make_list_row(
     row
 }
 
-/// Dismisses and unparents context menus nested directly in the list popover.
-fn close_list_context_menus(parent: &gtk4::Widget) {
+/// Dismisses context menus nested directly in the list popover.
+fn close_list_context_menus(parent: &gtk4::Widget) -> bool {
+    let mut dismissed = false;
     let mut child = parent.first_child();
     while let Some(widget) = child {
         child = widget.next_sibling();
         let Some(menu) = widget.downcast_ref::<gtk4::Popover>() else {
             continue;
         };
-        menu.popdown();
-        let menu = menu.clone();
-        glib::idle_add_local_once(move || {
-            if menu.parent().is_some() {
-                menu.unparent();
-            }
-        });
+        // Hover previews (`quick-preview-popup`) are also parented to the list's content box;
+        // only dismiss command context menus here.
+        if !menu.has_css_class("korterm-context-menu") {
+            continue;
+        }
+        if menu.is_visible() || menu.is_mapped() {
+            dismissed = true;
+            menu.popdown();
+        }
     }
+    dismissed
 }
 
 fn list_command_menu(
@@ -3408,7 +3452,32 @@ fn command_menu(
         "korkit-tabler-trash-symbolic",
         close_owner_then(on(delete_command)),
     ));
-    popup_menu_owned(parent, x, y, items, owner);
+    if let Some(list) = inner.list_popover.child().filter(|list| list == parent) {
+        popup_list_context_menu(&list, x, y, items);
+    } else {
+        popup_menu_owned(parent, x, y, items, owner);
+    }
+}
+
+fn popup_list_context_menu(parent: &gtk4::Widget, x: f64, y: f64, items: Vec<MenuItem>) {
+    let menu = gtk4::Popover::new();
+    // Giving a nested popup its own grab can leave the list mapped without a grab after
+    // dismissal, particularly on X11. The list alone handles clicks outside both surfaces.
+    menu.set_autohide(false);
+    menu.set_has_arrow(false);
+    menu.set_halign(gtk4::Align::Start);
+    menu.set_parent(parent);
+    menu.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+    fill_menu(&menu, items);
+    menu.connect_closed(|menu| {
+        let menu = menu.clone();
+        glib::idle_add_local_once(move || {
+            if menu.parent().is_some() {
+                menu.unparent();
+            }
+        });
+    });
+    menu.popup();
 }
 
 /// A menu for something in `owner`. See `command_menu`.
@@ -3557,7 +3626,11 @@ fn move_to_group_menu(
             Rc::new(|| {}),
         ));
     }
-    popup_menu(parent, x, y, items);
+    if let Some(list) = inner.list_popover.child().filter(|list| list == parent) {
+        popup_list_context_menu(&list, x, y, items);
+    } else {
+        popup_menu(parent, x, y, items);
+    }
 }
 
 fn new_group(inner: &Rc<Inner>) {
@@ -4110,6 +4183,11 @@ mod tests {
             .and_then(|widget| widget.downcast::<gtk4::Popover>().ok())
             .expect("the context menu is inside the list");
         assert_ne!(menu, inner.list_popover);
+        assert!(inner.list_popover.is_autohide(), "the list owns the grab");
+        assert!(
+            !menu.is_autohide(),
+            "the nested menu must not take the grab"
+        );
         assert!(menu.is_mapped());
         assert!(
             inner.list_popover.is_mapped(),
@@ -4117,8 +4195,24 @@ mod tests {
         );
         assert_eq!(inner.search.text(), "Tool");
         assert_eq!(adjustment.value(), scroll_before);
-        menu.popdown();
+        let content = inner.list_popover.child().unwrap();
+        let preview = gtk4::Popover::new();
+        preview.add_css_class("quick-preview-popup");
+        preview.set_autohide(false);
+        preview.set_parent(&content);
+        preview.popup();
         settle();
+        assert!(preview.is_mapped());
+        assert!(close_list_context_menus(&content));
+        settle();
+        assert!(
+            preview.is_mapped(),
+            "hover previews must not be dismissed as context menus"
+        );
+        preview.popdown();
+        preview.unparent();
+        settle();
+        assert!(menu.parent().is_none());
         assert!(inner.list_popover.is_mapped());
         assert_eq!(inner.search.text(), "Tool");
         assert_eq!(adjustment.value(), scroll_before);
