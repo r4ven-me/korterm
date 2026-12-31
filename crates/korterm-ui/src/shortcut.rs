@@ -161,68 +161,74 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
         (
             Action::FocusSession1,
             "focus-session-1",
-            crate::i18n::text("Focus session 1", "Сеанс 1"),
+            crate::i18n::text("Focus session (workspace) 1", "Сеанс (рабочая область) 1"),
             &["<Primary><Alt>1"],
         ),
         (
             Action::FocusSession2,
             "focus-session-2",
-            crate::i18n::text("Focus session 2", "Сеанс 2"),
+            crate::i18n::text("Focus session (workspace) 2", "Сеанс (рабочая область) 2"),
             &["<Primary><Alt>2"],
         ),
         (
             Action::FocusSession3,
             "focus-session-3",
-            crate::i18n::text("Focus session 3", "Сеанс 3"),
+            crate::i18n::text("Focus session (workspace) 3", "Сеанс (рабочая область) 3"),
             &["<Primary><Alt>3"],
         ),
         (
             Action::FocusSession4,
             "focus-session-4",
-            crate::i18n::text("Focus session 4", "Сеанс 4"),
+            crate::i18n::text("Focus session (workspace) 4", "Сеанс (рабочая область) 4"),
             &["<Primary><Alt>4"],
         ),
         (
             Action::FocusSession5,
             "focus-session-5",
-            crate::i18n::text("Focus session 5", "Сеанс 5"),
+            crate::i18n::text("Focus session (workspace) 5", "Сеанс (рабочая область) 5"),
             &["<Primary><Alt>5"],
         ),
         (
             Action::FocusSession6,
             "focus-session-6",
-            crate::i18n::text("Focus session 6", "Сеанс 6"),
+            crate::i18n::text("Focus session (workspace) 6", "Сеанс (рабочая область) 6"),
             &["<Primary><Alt>6"],
         ),
         (
             Action::FocusSession7,
             "focus-session-7",
-            crate::i18n::text("Focus session 7", "Сеанс 7"),
+            crate::i18n::text("Focus session (workspace) 7", "Сеанс (рабочая область) 7"),
             &["<Primary><Alt>7"],
         ),
         (
             Action::FocusSession8,
             "focus-session-8",
-            crate::i18n::text("Focus session 8", "Сеанс 8"),
+            crate::i18n::text("Focus session (workspace) 8", "Сеанс (рабочая область) 8"),
             &["<Primary><Alt>8"],
         ),
         (
             Action::FocusSession9,
             "focus-session-9",
-            crate::i18n::text("Focus session 9", "Сеанс 9"),
+            crate::i18n::text("Focus session (workspace) 9", "Сеанс (рабочая область) 9"),
             &["<Primary><Alt>9"],
         ),
         (
             Action::NextSession,
             "next-session",
-            crate::i18n::text("Next session", "Следующий сеанс"),
-            &["<Primary><Shift>Tab"],
+            crate::i18n::text(
+                "Next session (workspace)",
+                "Следующий сеанс (рабочая область)",
+            ),
+            &["<Primary><Alt>Page_Down"],
         ),
         (
             Action::PreviousSession,
             "previous-session",
-            crate::i18n::text("Previous session", "Предыдущий сеанс"),
-            &[],
+            crate::i18n::text(
+                "Previous session (workspace)",
+                "Предыдущий сеанс (рабочая область)",
+            ),
+            &["<Primary><Alt>Page_Up"],
         ),
         (
             Action::SplitSide,
@@ -246,73 +252,76 @@ pub static ACTIONS: LazyLock<Vec<ActionEntry>> = LazyLock::new(|| {
             Action::FocusPaneUp,
             "focus-pane-up",
             crate::i18n::text(
-                "Focus pane or group above",
-                "Фокус на панель или группу выше",
+                "Focus pane above within tab",
+                "Фокус на панель выше внутри вкладки",
             ),
-            &["<Primary><Alt>Up"],
+            &["<Primary><Shift>Up"],
         ),
         (
             Action::FocusPaneDown,
             "focus-pane-down",
             crate::i18n::text(
-                "Focus pane or group below",
-                "Фокус на панель или группу ниже",
+                "Focus pane below within tab",
+                "Фокус на панель ниже внутри вкладки",
             ),
-            &["<Primary><Alt>Down"],
+            &["<Primary><Shift>Down"],
         ),
         (
             Action::FocusPaneLeft,
             "focus-pane-left",
             crate::i18n::text(
-                "Focus pane or group left",
-                "Фокус на панель или группу слева",
+                "Focus pane left within tab",
+                "Фокус на панель слева внутри вкладки",
             ),
-            &["<Primary><Alt>Left"],
+            &["<Primary><Shift>Left"],
         ),
         (
             Action::FocusPaneRight,
             "focus-pane-right",
             crate::i18n::text(
-                "Focus pane or group right",
-                "Фокус на панель или группу справа",
+                "Focus pane right within tab",
+                "Фокус на панель справа внутри вкладки",
             ),
-            &["<Primary><Alt>Right"],
+            &["<Primary><Shift>Right"],
         ),
         (
             Action::FocusGroupUp,
             "focus-group-up",
             crate::i18n::text("Focus tab group above", "Группа вкладок выше"),
-            &[],
+            &["<Alt><Shift>Up"],
         ),
         (
             Action::FocusGroupDown,
             "focus-group-down",
             crate::i18n::text("Focus tab group below", "Группа вкладок ниже"),
-            &[],
+            &["<Alt><Shift>Down"],
         ),
         (
             Action::FocusGroupLeft,
             "focus-group-left",
             crate::i18n::text("Focus tab group left", "Группа вкладок слева"),
-            &[],
+            &["<Alt><Shift>Left"],
         ),
         (
             Action::FocusGroupRight,
             "focus-group-right",
             crate::i18n::text("Focus tab group right", "Группа вкладок справа"),
-            &[],
+            &["<Alt><Shift>Right"],
         ),
         (
             Action::NextSplit,
             "next-split",
-            crate::i18n::text("Next split", "Следующий сплит"),
+            crate::i18n::text("Next pane within tab", "Следующая панель внутри вкладки"),
             &["<Primary>Tab"],
         ),
         (
             Action::PreviousSplit,
             "previous-split",
-            crate::i18n::text("Previous split", "Предыдущий сплит"),
-            &[],
+            crate::i18n::text(
+                "Previous pane within tab",
+                "Предыдущая панель внутри вкладки",
+            ),
+            &["<Primary><Shift>Tab"],
         ),
         (
             Action::ToggleZoom,
@@ -668,25 +677,37 @@ mod tests {
 
     #[test]
     fn group_focus_and_zoom_shortcuts_exist() {
-        for name in [
-            "focus-group-up",
-            "focus-group-down",
-            "focus-group-left",
-            "focus-group-right",
+        for (action, name, accelerator) in [
+            (Action::FocusGroupUp, "focus-group-up", "<Alt><Shift>Up"),
+            (
+                Action::FocusGroupDown,
+                "focus-group-down",
+                "<Alt><Shift>Down",
+            ),
+            (
+                Action::FocusGroupLeft,
+                "focus-group-left",
+                "<Alt><Shift>Left",
+            ),
+            (
+                Action::FocusGroupRight,
+                "focus-group-right",
+                "<Alt><Shift>Right",
+            ),
         ] {
             assert!(is_action_name(name), "missing action {name}");
-            assert!(accelerators_of(&BTreeMap::new(), name, &[]).is_empty());
+            assert_eq!(default_of(action), accelerator);
         }
         assert!(is_action_name("toggle-zoom"));
         assert_eq!(default_of(Action::ToggleZoom), "<Primary><Shift>z");
         assert!(is_action_name("next-split"));
         assert_eq!(default_of(Action::NextSplit), "<Primary>Tab");
         assert!(is_action_name("previous-split"));
-        assert!(accelerators_of(&BTreeMap::new(), "previous-split", &[]).is_empty());
+        assert_eq!(default_of(Action::PreviousSplit), "<Primary><Shift>Tab");
         assert!(is_action_name("next-session"));
-        assert_eq!(default_of(Action::NextSession), "<Primary><Shift>Tab");
+        assert_eq!(default_of(Action::NextSession), "<Primary><Alt>Page_Down");
         assert!(is_action_name("previous-session"));
-        assert!(accelerators_of(&BTreeMap::new(), "previous-session", &[]).is_empty());
+        assert_eq!(default_of(Action::PreviousSession), "<Primary><Alt>Page_Up");
     }
 
     #[test]
@@ -695,7 +716,7 @@ mod tests {
         let bindings = Bindings {
             entries: vec![
                 (Action::NextSplit, Key::Tab, ModifierType::CONTROL_MASK),
-                (Action::NextSession, Key::Tab, ctrl_shift),
+                (Action::PreviousSplit, Key::Tab, ctrl_shift),
             ],
             ignore_function_keys: false,
         };
@@ -705,11 +726,11 @@ mod tests {
         );
         assert_eq!(
             bindings.lookup(Key::ISO_Left_Tab, ctrl_shift),
-            Some(Action::NextSession)
+            Some(Action::PreviousSplit)
         );
         assert_eq!(
             bindings.lookup(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK),
-            Some(Action::NextSession)
+            Some(Action::PreviousSplit)
         );
         assert_eq!(
             bindings.lookup(Key::ISO_Left_Tab, ModifierType::SHIFT_MASK),
@@ -738,19 +759,132 @@ mod tests {
         );
         assert_eq!(
             defaults.lookup(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK),
-            Some(Action::NextSession)
+            Some(Action::PreviousSplit)
         );
         assert_eq!(
             defaults.lookup(Key::z, ctrl_shift),
             Some(Action::ToggleZoom)
         );
         assert_eq!(defaults.lookup(Key::F1, ModifierType::empty()), None);
+        assert_eq!(
+            defaults.lookup(Key::Tab, ctrl_shift),
+            Some(Action::PreviousSplit)
+        );
+        assert_eq!(
+            defaults.lookup(Key::ISO_Left_Tab, ctrl_shift),
+            Some(Action::PreviousSplit)
+        );
+        assert_eq!(
+            defaults.lookup(Key::ISO_Left_Tab, ModifierType::SHIFT_MASK),
+            None
+        );
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        assert_eq!(
+            defaults.lookup(Key::Page_Down, ctrl_alt),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            defaults.lookup(Key::Page_Up, ctrl_alt),
+            Some(Action::PreviousSession)
+        );
 
         let bypassed = Bindings::from_settings(&BTreeMap::new(), true);
         assert_eq!(bypassed.lookup(Key::F4, ModifierType::empty()), None);
         assert_eq!(
             bypassed.lookup(Key::z, ctrl_shift),
             Some(Action::ToggleZoom)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_defaults_are_unique_after_normalization() {
+        gtk4::init().expect("GTK display");
+        let bindings = Bindings::from_settings(&BTreeMap::new(), false);
+        let mut seen = Vec::new();
+        for (action, name, _, accelerators) in ACTIONS.iter() {
+            for accelerator in *accelerators {
+                let (key, mods) = gtk4::accelerator_parse(*accelerator)
+                    .unwrap_or_else(|| panic!("invalid default for {name}: {accelerator}"));
+                let (key, mods) = normalize_key_and_mods(key, mods);
+                assert!(
+                    !seen
+                        .iter()
+                        .any(|(other_key, other_mods)| *other_key == key && *other_mods == mods),
+                    "duplicate default for {name}: {accelerator}"
+                );
+                seen.push((key, mods));
+                assert_eq!(bindings.lookup(key, mods), Some(*action), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a GTK display; run on test VM"]
+    fn gtk_navigation_overrides_are_preserved_and_win_over_defaults() {
+        gtk4::init().expect("GTK display");
+        for (action, name, _, accelerators) in ACTIONS.iter().filter(|(_, name, _, _)| {
+            name.starts_with("focus-pane-")
+                || name.starts_with("focus-group-")
+                || matches!(
+                    *name,
+                    "next-split" | "previous-split" | "next-session" | "previous-session"
+                )
+        }) {
+            let accelerator = accelerators[0];
+            let (key, mods) = gtk4::accelerator_parse(accelerator).unwrap();
+            let disabled = BTreeMap::from([(name.to_string(), String::new())]);
+            assert_eq!(
+                Bindings::from_settings(&disabled, false).lookup(key, mods),
+                None
+            );
+
+            let custom = BTreeMap::from([(name.to_string(), "<Primary>F12".into())]);
+            let bindings = Bindings::from_settings(&custom, false);
+            assert_eq!(bindings.lookup(key, mods), None);
+            assert_eq!(
+                bindings.lookup(Key::F12, ModifierType::CONTROL_MASK),
+                Some(*action)
+            );
+
+            // About follows navigation in ACTIONS: its explicit binding must still win.
+            let claimed = BTreeMap::from([("about".into(), accelerator.to_string())]);
+            assert_eq!(
+                Bindings::from_settings(&claimed, false).lookup(key, mods),
+                Some(Action::About)
+            );
+        }
+
+        let legacy = BTreeMap::from([
+            ("next-session".into(), "<Primary><Shift>Tab".into()),
+            ("focus-pane-up".into(), "<Primary><Alt>Up".into()),
+            ("focus-group-up".into(), "<Primary><Alt><Shift>Up".into()),
+        ]);
+        let bindings = Bindings::from_settings(&legacy, false);
+        let ctrl_alt = ModifierType::CONTROL_MASK | ModifierType::ALT_MASK;
+        assert_eq!(
+            bindings.lookup(Key::ISO_Left_Tab, ModifierType::CONTROL_MASK),
+            Some(Action::NextSession)
+        );
+        assert_eq!(
+            bindings.lookup(Key::Up, ctrl_alt),
+            Some(Action::FocusPaneUp)
+        );
+        assert_eq!(
+            bindings.lookup(Key::Up, ctrl_alt | ModifierType::SHIFT_MASK),
+            Some(Action::FocusGroupUp)
+        );
+        assert_eq!(bindings.lookup(Key::Page_Down, ctrl_alt), None);
+        assert_eq!(
+            bindings.lookup(
+                Key::Up,
+                ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK
+            ),
+            None
+        );
+        assert_eq!(
+            bindings.lookup(Key::Up, ModifierType::ALT_MASK | ModifierType::SHIFT_MASK),
+            None
         );
     }
 
@@ -874,21 +1008,21 @@ mod tests {
             (Action::FocusSession9, "focus-session-9", "<Primary><Alt>9"),
         ];
         let pane_actions = [
-            (Action::FocusPaneUp, "focus-pane-up", "<Primary><Alt>Up"),
+            (Action::FocusPaneUp, "focus-pane-up", "<Primary><Shift>Up"),
             (
                 Action::FocusPaneDown,
                 "focus-pane-down",
-                "<Primary><Alt>Down",
+                "<Primary><Shift>Down",
             ),
             (
                 Action::FocusPaneLeft,
                 "focus-pane-left",
-                "<Primary><Alt>Left",
+                "<Primary><Shift>Left",
             ),
             (
                 Action::FocusPaneRight,
                 "focus-pane-right",
-                "<Primary><Alt>Right",
+                "<Primary><Shift>Right",
             ),
         ];
 
@@ -906,7 +1040,11 @@ mod tests {
             entries: vec![
                 (Action::FocusTab1, Key::_1, ModifierType::ALT_MASK),
                 (Action::FocusSession1, Key::_1, ctrl_alt),
-                (Action::FocusPaneUp, Key::Up, ctrl_alt),
+                (
+                    Action::FocusPaneUp,
+                    Key::Up,
+                    ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK,
+                ),
                 (Action::FindNext, Key::g, ModifierType::CONTROL_MASK),
                 (Action::ZoomIn, Key::plus, ModifierType::CONTROL_MASK),
             ],
@@ -921,7 +1059,7 @@ mod tests {
             bindings.lookup(Key::_1, ctrl_alt),
             Some(Action::FocusSession1)
         );
-        // Ctrl+Shift+Alt+Up must not match <Primary><Alt>Up, and Ctrl+Shift+G must not match <Primary>g.
+        // Extra Alt must not match pane navigation; extra Shift must not match <Primary>g.
         assert_eq!(
             bindings.lookup(Key::Up, ctrl_alt | ModifierType::SHIFT_MASK),
             None
@@ -1000,22 +1138,22 @@ mod tests {
             );
             assert_eq!(defaults.lookup(*key, ctrl_alt), Some(session_actions[idx]));
         }
-        assert_eq!(
-            defaults.lookup(Key::Up, ctrl_alt),
-            Some(Action::FocusPaneUp)
-        );
-        assert_eq!(
-            defaults.lookup(Key::Down, ctrl_alt),
-            Some(Action::FocusPaneDown)
-        );
-        assert_eq!(
-            defaults.lookup(Key::Left, ctrl_alt),
-            Some(Action::FocusPaneLeft)
-        );
-        assert_eq!(
-            defaults.lookup(Key::Right, ctrl_alt),
-            Some(Action::FocusPaneRight)
-        );
+        let ctrl_shift = ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK;
+        let alt_shift = ModifierType::ALT_MASK | ModifierType::SHIFT_MASK;
+        for (key, pane, group) in [
+            (Key::Up, Action::FocusPaneUp, Action::FocusGroupUp),
+            (Key::Down, Action::FocusPaneDown, Action::FocusGroupDown),
+            (Key::Left, Action::FocusPaneLeft, Action::FocusGroupLeft),
+            (Key::Right, Action::FocusPaneRight, Action::FocusGroupRight),
+        ] {
+            assert_eq!(defaults.lookup(key, ctrl_shift), Some(pane));
+            assert_eq!(defaults.lookup(key, alt_shift), Some(group));
+            assert_eq!(defaults.lookup(key, ctrl_alt), None);
+            assert_eq!(
+                defaults.lookup(key, ctrl_alt | ModifierType::SHIFT_MASK),
+                None
+            );
+        }
 
         let disabled_session = BTreeMap::from([("focus-session-1".into(), String::new())]);
         let bindings = Bindings::from_settings(&disabled_session, false);

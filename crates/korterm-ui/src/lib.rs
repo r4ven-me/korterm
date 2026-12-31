@@ -454,8 +454,7 @@ struct Terminal {
     focus: usize,
     /// How the groups are arranged over the terminal area. Leaves are group ids.
     arrangement: layout::Node,
-    /// When true and split tab groups exist, the focused group fills the workspace without altering layout trees.
-    zoomed_group: bool,
+
     next_group: usize,
     /// Every session of the window. The current one's entry holds only its id.
     workspaces: Vec<Workspace>,
@@ -718,9 +717,6 @@ impl Terminal {
                 .then_some((self.active, tab, pane));
         }
         for group in self.arrangement.leaves() {
-            if self.is_group_zoomed() && group != self.focus {
-                continue;
-            }
             let Some((tabs, active)) = self.tabs_of(group) else {
                 continue;
             };
@@ -730,7 +726,7 @@ impl Terminal {
             if tab.id != bound.tab_id {
                 continue;
             }
-            if self.is_tab_pane_zoomed(group, active, tab) && tab.active_pane != bound.pane_id {
+            if tab.zoomed && tab.layout.leaves().len() > 1 && tab.active_pane != bound.pane_id {
                 return None;
             }
             let pane = tab.pane_entry(bound.pane_id)?;
@@ -779,9 +775,8 @@ impl Terminal {
             .map(|(index, _)| *index)
     }
 
-    /// Moves pane focus to the neighbor on `side` in the active tab, or across split tab groups
-    /// when the active tab has no neighbor on that edge. Preserves zoom mode if active.
-    /// Returns `(changed, keep_zoom)`.
+    /// Moves pane focus only within the active tab, preserving its zoom and stopping at edges.
+    /// Returns `(changed, keep_zoom)`, where `keep_zoom` requests resizing after leaving a zoomed pane.
     fn focus_pane_side(&mut self, side: layout::Side) -> (bool, bool) {
         let areas = self.group_areas_unzoomed();
         let active_panes = areas
@@ -809,49 +804,11 @@ impl Terminal {
             }
             return (false, false);
         }
-        if areas.len() < 2 {
-            return (false, false);
-        }
-        let mut entries: Vec<(usize, usize, layout::Rect)> = Vec::new();
-        let mut current_idx: Option<usize> = None;
-        for group in &areas {
-            let Some((tabs, active)) = self.tabs_of(group.id) else {
-                continue;
-            };
-            let Some(tab) = tabs.get(active) else {
-                continue;
-            };
-            let (panes, _) = tab.layout.layout(group.panes, self.behavior.divider_width);
-            for (pane_id, rect) in panes {
-                if group.id == self.focus && pane_id == tab.active_pane {
-                    current_idx = Some(entries.len());
-                }
-                entries.push((group.id, pane_id, rect));
-            }
-        }
-        let Some(current_idx) = current_idx else {
-            return (false, false);
-        };
-        let indexed: Vec<(usize, layout::Rect)> = entries
-            .iter()
-            .enumerate()
-            .map(|(idx, (_, _, rect))| (idx, *rect))
-            .collect();
-        let Some(next_idx) = layout::neighbor(&indexed, current_idx, side) else {
-            return (false, false);
-        };
-        let (next_group, next_pane, _) = entries[next_idx];
-        if next_group == self.focus && next_pane == self.tabs[self.active].active_pane {
-            return (false, false);
-        }
-        let keep_zoom = self.is_zoomed();
-        self.focus_split_group(next_group, keep_zoom);
-        focus_pane(self, next_pane);
-        (true, keep_zoom)
+        (false, false)
     }
 
-    /// Moves focus directly to the adjacent split tab group on `side`, preserving each group's
-    /// active tab and pane (and keeping zoom active if enabled). Returns `(changed, keep_zoom)`.
+    /// Moves focus to the adjacent group, preserving each tab's active pane and independent zoom.
+    /// Returns `(changed, keep_zoom)` with the source tab's zoom state.
     fn focus_group_side(&mut self, side: layout::Side) -> (bool, bool) {
         if self.arrangement.leaves().len() < 2 {
             return (false, false);
@@ -870,53 +827,29 @@ impl Terminal {
             return (false, false);
         }
         let keep_zoom = self.is_zoomed();
-        self.focus_split_group(next_group, keep_zoom);
+        self.focus_group(next_group);
         (true, keep_zoom)
     }
 
-    fn focus_split_group(&mut self, group: usize, keep_zoom: bool) {
-        if keep_zoom && group != self.focus && !self.is_group_zoomed() {
-            // Promote tab-local zoom when navigating across groups. Clear the source tab's
-            // local flag so restoring the workspace does not leave that tab maximized.
-            self.tabs[self.active].zoomed = false;
-            self.zoomed_group = true;
-        }
-        self.focus_group(group);
-    }
-
-    /// All visible `(group_id, pane_id)` pairs in layout tree order.
-    fn all_visible_splits(&self) -> Vec<(usize, usize)> {
-        let mut out = Vec::new();
-        for group_id in self.arrangement.leaves() {
-            let Some((tabs, active)) = self.tabs_of(group_id) else {
-                continue;
-            };
-            let Some(tab) = tabs.get(active) else {
-                continue;
-            };
-            for pane_id in tab.layout.leaves() {
-                out.push((group_id, pane_id));
-            }
-        }
-        out
-    }
-
-    /// Cycles focus to the next or previous visible split (across panes and split tab groups),
-    /// keeping zoom active if currently zoomed. Returns `(changed, keep_zoom)`.
+    /// Cycles through all leaves of the active tab, including panes hidden by zoom.
+    /// Returns `(changed, keep_zoom)` with the source tab's zoom state.
     fn step_split(&mut self, delta: isize) -> (bool, bool) {
-        let splits = self.all_visible_splits();
+        let tab = &self.tabs[self.active];
+        let splits = tab.layout.leaves();
         if splits.len() < 2 {
             return (false, false);
         }
-        let current = (self.focus, self.tabs[self.active].active_pane);
+        let current = tab.active_pane;
         let idx = splits
             .iter()
             .position(|entry| *entry == current)
             .unwrap_or(0);
         let next_idx = (idx as isize + delta).rem_euclid(splits.len() as isize) as usize;
-        let (next_group, next_pane) = splits[next_idx];
+        let next_pane = splits[next_idx];
+        if next_pane == current {
+            return (false, false);
+        }
         let keep_zoom = self.is_zoomed();
-        self.focus_split_group(next_group, keep_zoom);
         focus_pane(self, next_pane);
         (true, keep_zoom)
     }
@@ -1729,7 +1662,6 @@ fn open_window(
         }],
         focus: 0,
         arrangement: layout::Node::leaf(0),
-        zoomed_group: false,
         next_group: 1,
         workspaces: vec![Workspace::slot(0)],
         session_names: load_session_names(),
@@ -2369,6 +2301,7 @@ fn open_window(
     // terminal windows never hold `GdkFrameClock` awake.
 
     let keys = gtk4::EventControllerKey::new();
+    keys.set_name(Some("terminal-keys"));
     // Function keys are also taken in the capture phase, before the class bindings GTK tries on
     // every widget between the window and the focus: `GtkPaned` claims F6 and F8 for its handle,
     // and the window claims F10 for its default widget (the focus moves into the title bar when
@@ -2401,8 +2334,9 @@ fn open_window(
                     // Let GTK handle button activation and navigation, not terminal input.
                     return glib::Propagation::Proceed;
                 }
-                let in_text_field =
-                    focus.is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
+                let in_text_field = focus
+                    .as_ref()
+                    .is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
                 if in_text_field && !shortcut::is_function_key(keyval) {
                     return glib::Propagation::Proceed;
                 }
@@ -2437,20 +2371,46 @@ fn open_window(
                 // in every keyboard layout.
                 let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
                 let action = ui.terminal.borrow().bindings.lookup(latin, state);
-                // A shortcut that has nothing to do (the host list with its plugin off) leaves the
-                // key to whatever would get it otherwise.
-                if let Some(action) = action.filter(|action| ui.can_perform(*action)) {
-                    if active_exited && matches!(action, shortcut::Action::Paste) {
-                        // Nothing to paste into.
-                    } else {
-                        ui.perform(action);
+                if let Some(action) = action {
+                    if ui.can_perform(action) {
+                        if !(active_exited && matches!(action, shortcut::Action::Paste)) {
+                            ui.perform(action);
+                        }
+                        return glib::Propagation::Stop;
                     }
-                    return glib::Propagation::Stop;
+                    // A bound navigation key remains an action even without a destination.
+                    // Disabled plugins still leave their keys to the focused widget/terminal.
+                    if matches!(
+                        action,
+                        shortcut::Action::NextSplit
+                            | shortcut::Action::PreviousSplit
+                            | shortcut::Action::NextSession
+                            | shortcut::Action::PreviousSession
+                    ) {
+                        return glib::Propagation::Stop;
+                    }
                 }
                 // A function key that is not a shortcut belongs to the text field it was pressed
                 // in, not to the terminal behind it.
                 if in_text_field {
                     return glib::Propagation::Proceed;
+                }
+                // Global shortcuts above do not grant permission to forward raw function keys.
+                // Keep capture ahead of GTK's F6/F8/F10 bindings for terminal tab controls only.
+                if shortcut::is_function_key(keyval) {
+                    let terminal_focus = area.has_focus()
+                        || focus.as_ref().is_some_and(|w| {
+                            w.is::<gtk4::Button>()
+                                && (w.has_css_class("session-tab")
+                                    || w.has_css_class("tab-close")
+                                    || w.has_css_class("tab-zoom"))
+                        });
+                    if !terminal_focus
+                        || ui.quick.interaction_active()
+                        || terminal.borrow().popup_open
+                    {
+                        return glib::Propagation::Proceed;
+                    }
                 }
                 if active_exited {
                     let no_mods = !state.intersects(
@@ -3652,17 +3612,15 @@ impl Ui {
         self.sync_recording();
         let (title, placements) = {
             let mut t = self.terminal.borrow_mut();
-            if !t.has_split_groups() {
-                t.zoomed_group = false;
-            }
+
             for tab in &mut t.tabs {
-                if tab.panes.len() < 2 {
+                if tab.layout.leaves().len() < 2 {
                     tab.zoomed = false;
                 }
             }
             for group in &mut t.groups {
                 for tab in &mut group.tabs {
-                    if tab.panes.len() < 2 {
+                    if tab.layout.leaves().len() < 2 {
                         tab.zoomed = false;
                     }
                 }
@@ -3687,7 +3645,7 @@ impl Ui {
             }
             fit_grid(&mut t);
             let t = &*t;
-            let all_splits = t.all_visible_splits();
+
             let scale = t.scale;
             let title = t.window_title();
             let placements: Vec<chrome::RowPlacement> = t
@@ -3747,37 +3705,7 @@ impl Ui {
                                     if stack.is_some() {
                                         return chrome::TabSplit::None;
                                     }
-                                    let tab = &tabs[*index];
-                                    let is_group_active = *index == active;
-                                    let group_split = t.has_split_groups() && is_group_active;
-                                    let pane_split = tab.panes.len() > 1;
-                                    if !group_split && !pane_split {
-                                        chrome::TabSplit::None
-                                    } else {
-                                        let (current, total) = if group_split {
-                                            let current = all_splits
-                                                .iter()
-                                                .position(|&(g, p)| {
-                                                    g == area.id && p == tab.active_pane
-                                                })
-                                                .unwrap_or(0)
-                                                + 1;
-                                            (current, all_splits.len())
-                                        } else {
-                                            let leaves = tab.layout.leaves();
-                                            let current = leaves
-                                                .iter()
-                                                .position(|&p| p == tab.active_pane)
-                                                .unwrap_or(0)
-                                                + 1;
-                                            (current, leaves.len())
-                                        };
-                                        if t.is_tab_zoomed(area.id, *index) {
-                                            chrome::TabSplit::Zoomed { current, total }
-                                        } else {
-                                            chrome::TabSplit::Split { current, total }
-                                        }
-                                    }
+                                    Terminal::tab_split(&tabs[*index])
                                 })
                                 .collect(),
                             indices: entries.iter().map(|(index, _)| *index).collect(),
@@ -4675,7 +4603,8 @@ impl Ui {
                 self.terminal.borrow().workspaces.len() > 1
             }
             shortcut::Action::NextSplit | shortcut::Action::PreviousSplit => {
-                self.terminal.borrow().can_zoom()
+                let t = self.terminal.borrow();
+                t.tabs[t.active].layout.leaves().len() > 1
             }
             _ => true,
         }
@@ -5350,7 +5279,6 @@ impl Ui {
             tab.next_pane += 1;
             tab.panes.push(Pane::new(id, session, points));
             tab.active_pane = id;
-            t.zoomed_group = false;
             fit_grid(&mut t);
         }
         self.refresh();
@@ -5946,8 +5874,7 @@ impl Ui {
         self.select_session(next_id);
     }
 
-    /// Toggles maximizing the focused pane across the entire workspace (hiding split panes
-    /// and split tab groups without changing their layout trees).
+    /// Toggles maximizing the focused pane within its tab, leaving neighboring groups visible.
     fn toggle_zoom(&self) {
         {
             let mut t = self.terminal.borrow_mut();
@@ -5976,7 +5903,7 @@ impl Ui {
         }
     }
 
-    /// Cycles focus to the next or previous visible split, keeping zoom active if enabled.
+    /// Cycles through the active tab's panes, preserving independent tab-local zoom.
     fn step_split(&self, delta: isize) {
         let (changed, keep_zoom) = self.terminal.borrow_mut().step_split(delta);
         if keep_zoom {
@@ -5989,7 +5916,7 @@ impl Ui {
         }
     }
 
-    /// Moves pane focus to the neighbor on `side` in the active tab or adjacent split group.
+    /// Moves pane focus to the neighbor on `side` only within the active tab.
     fn focus_pane_side(&self, side: layout::Side) {
         let (changed, keep_zoom) = self.terminal.borrow_mut().focus_pane_side(side);
         if keep_zoom {
@@ -6048,7 +5975,6 @@ impl Ui {
                 }],
                 focus: 0,
                 arrangement: layout::Node::leaf(0),
-                zoomed_group: false,
                 next_group: 1,
             }
         };
@@ -6114,9 +6040,7 @@ impl Ui {
             }
             removed
         };
-        if was_focused_pane || !t.has_split_groups() {
-            t.zoomed_group = false;
-        }
+
         // The panes left behind take the freed space.
         fit_grid(&mut t);
         // Dropping a session waits for its shell to exit, which must not block the UI.
@@ -6371,110 +6295,76 @@ impl Terminal {
             .collect()
     }
 
-    fn has_split_groups(&self) -> bool {
-        self.arrangement.leaves().len() > 1
-    }
-
-    /// Whether there are multiple split panes or split tab groups that can be maximized.
+    /// Whether the focused tab has multiple layout panes that can be maximized.
     pub(crate) fn can_zoom(&self) -> bool {
-        self.has_split_groups()
-            || self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.panes.len() > 1)
-    }
-
-    /// Whether split tab groups are currently collapsed to show only the focused group.
-    pub(crate) fn is_group_zoomed(&self) -> bool {
-        self.zoomed_group && self.has_split_groups()
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.layout.leaves().len() > 1)
     }
 
     /// Whether zoom mode is currently active (always false if there are no splits).
     pub(crate) fn is_zoomed(&self) -> bool {
-        self.is_group_zoomed()
-            || self
-                .tabs
-                .get(self.active)
-                .is_some_and(|tab| tab.zoomed && tab.panes.len() > 1)
+        self.is_tab_zoomed(self.focus, self.active)
     }
 
     fn is_tab_zoomed(&self, group: usize, index: usize) -> bool {
-        let Some((tabs, active)) = self.tabs_of(group) else {
-            return false;
-        };
-        let Some(tab) = tabs.get(index) else {
-            return false;
-        };
-        (self.is_group_zoomed() && group == self.focus && index == active)
-            || (tab.panes.len() > 1 && tab.zoomed)
+        self.tabs_ref(group)
+            .and_then(|tabs| tabs.get(index))
+            .is_some_and(|tab| tab.zoomed && tab.layout.leaves().len() > 1)
     }
 
-    fn is_tab_pane_zoomed(&self, group_id: usize, tab_index: usize, tab: &Tab) -> bool {
-        tab.panes.len() > 1
-            && (tab.zoomed
-                || (self.is_group_zoomed() && group_id == self.focus && tab_index == self.active))
-    }
-
-    /// Toggles zoom mode on the focused tab/group without altering layout trees.
-    fn toggle_zoom_focused(&mut self) {
-        if self.is_zoomed() {
-            self.zoomed_group = false;
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.zoomed = false;
-            }
-        } else if self.can_zoom() {
-            if self.has_split_groups() {
-                self.zoomed_group = true;
-            } else if let Some(tab) = self.tabs.get_mut(self.active) {
-                if tab.panes.len() > 1 {
-                    tab.zoomed = true;
-                }
-            }
+    fn tab_split(tab: &Tab) -> chrome::TabSplit {
+        let leaves = tab.layout.leaves();
+        let total = leaves.len();
+        if total < 2 {
+            return chrome::TabSplit::None;
         }
+        let current = leaves
+            .iter()
+            .position(|&pane| pane == tab.active_pane)
+            .unwrap_or(0)
+            + 1;
+        if tab.zoomed {
+            chrome::TabSplit::Zoomed { current, total }
+        } else {
+            chrome::TabSplit::Split { current, total }
+        }
+    }
+
+    /// Toggles pane zoom inside the focused tab without altering layout trees.
+    fn toggle_zoom_focused(&mut self) {
+        self.toggle_zoom_at(self.focus, self.active);
     }
 
     /// Focuses `(group, index)` and toggles zoom using that tab's displayed zoomed state.
-    /// Returns `false` without mutating state when `group` or `index` is out of range.
+    /// Returns `false` without mutation for an unknown tab or a tab without pane splits.
     fn toggle_zoom_at(&mut self, group: usize, index: usize) -> bool {
-        let Some(len) = self.tabs_ref(group).map(Vec::len) else {
+        let Some(tab) = self.tabs_ref(group).and_then(|tabs| tabs.get(index)) else {
             return false;
         };
-        if index >= len {
+        if tab.layout.leaves().len() < 2 {
             return false;
         }
-        let was_zoomed = self.is_tab_zoomed(group, index);
+        let was_zoomed = tab.zoomed;
         if group != self.focus {
             self.focus_group(group);
         }
         if index != self.active {
             self.set_active_of(group, index);
         }
-        if was_zoomed {
-            self.zoomed_group = false;
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.zoomed = false;
-            }
-        } else if self.can_zoom() {
-            if self.has_split_groups() {
-                self.zoomed_group = true;
-            } else if let Some(tab) = self.tabs.get_mut(self.active) {
-                if tab.panes.len() > 1 {
-                    tab.zoomed = true;
-                }
-            }
-        }
+        self.tabs[self.active].zoomed = !was_zoomed;
         true
     }
 
     /// Layouts a tab's panes, collapsing to the active pane alone when zoomed.
     pub(crate) fn effective_pane_layout(
         &self,
-        group_id: usize,
-        tab_index: usize,
+        _group_id: usize,
+        _tab_index: usize,
         tab: &Tab,
         area: layout::Rect,
     ) -> (Vec<(usize, layout::Rect)>, Vec<layout::Divider>) {
-        if self.is_tab_pane_zoomed(group_id, tab_index, tab) {
+        if tab.zoomed && tab.layout.leaves().len() > 1 {
             (vec![(tab.active_pane, area)], Vec::new())
         } else {
             tab.layout.layout(area, self.behavior.divider_width)
@@ -6508,27 +6398,8 @@ impl Terminal {
             .collect()
     }
 
-    /// Pane areas of every visible group, in device pixels (just the focused group when zoomed).
+    /// Pane areas of every group; tab-local zoom never changes group geometry.
     fn group_areas(&self) -> Vec<GroupArea> {
-        if self.is_group_zoomed() {
-            let full = layout::Rect {
-                x: 0.0,
-                y: 0.0,
-                w: self.viewport[0],
-                h: self.viewport[1],
-            };
-            let row = self.group_row_space(self.focus);
-            return vec![GroupArea {
-                id: self.focus,
-                area: full,
-                panes: layout::Rect {
-                    x: full.x,
-                    y: full.y + row,
-                    w: full.w,
-                    h: (full.h - row).max(0.0),
-                },
-            }];
-        }
         self.group_areas_unzoomed()
     }
 
@@ -6604,8 +6475,7 @@ impl Terminal {
         if index >= len {
             return None;
         }
-        let active_was_removed =
-            id == self.focus && self.tabs_of(id).is_some_and(|(_, active)| active == index);
+
         if len == 1 {
             if self.arrangement.leaves().len() == 1 {
                 if self.workspaces.len() > 1 {
@@ -6617,9 +6487,7 @@ impl Terminal {
             }
             let tab = self.tabs_mut(id)?.remove(0);
             self.remove_group(id);
-            if active_was_removed || !self.has_split_groups() {
-                self.zoomed_group = false;
-            }
+
             return Some(tab);
         }
         let tab = self.tabs_mut(id)?.remove(index);
@@ -6632,9 +6500,7 @@ impl Terminal {
             active
         };
         self.set_active_of(id, new_active);
-        if active_was_removed || !self.has_split_groups() {
-            self.zoomed_group = false;
-        }
+
         Some(tab)
     }
 
@@ -6655,9 +6521,6 @@ impl Terminal {
                 self.active = active;
             }
             self.focus = next;
-        }
-        if was_focus || !self.has_split_groups() {
-            self.zoomed_group = false;
         }
     }
 
@@ -6718,7 +6581,6 @@ impl Terminal {
         if self.tabs_ref(from).is_some_and(Vec::is_empty) {
             self.remove_group(from);
         }
-        self.zoomed_group = false;
         self.focus_group(id);
         true
     }
@@ -6762,7 +6624,6 @@ impl Terminal {
             self.tabs.extend(group.tabs);
         }
         self.arrangement = layout::Node::leaf(focus);
-        self.zoomed_group = false;
     }
 }
 
@@ -6775,7 +6636,6 @@ struct Workspace {
     groups: Vec<TabGroup>,
     focus: usize,
     arrangement: layout::Node,
-    zoomed_group: bool,
     next_group: usize,
 }
 
@@ -6789,7 +6649,6 @@ impl Workspace {
             groups: Vec::new(),
             focus: 0,
             arrangement: layout::Node::leaf(0),
-            zoomed_group: false,
             next_group: 1,
         }
     }
@@ -6821,7 +6680,6 @@ impl Terminal {
             groups: std::mem::take(&mut self.groups),
             focus: self.focus,
             arrangement: std::mem::replace(&mut self.arrangement, layout::Node::leaf(0)),
-            zoomed_group: self.zoomed_group,
             next_group: self.next_group,
         };
         self.workspaces[self.current] = stored;
@@ -6831,7 +6689,6 @@ impl Terminal {
         self.groups = next.groups;
         self.focus = next.focus;
         self.arrangement = next.arrangement;
-        self.zoomed_group = next.zoomed_group;
         self.next_group = next.next_group;
         self.current = pos;
     }
@@ -6867,7 +6724,6 @@ impl Terminal {
         self.groups = target.groups;
         self.focus = target.focus;
         self.arrangement = target.arrangement;
-        self.zoomed_group = target.zoomed_group;
         self.next_group = target.next_group;
         self.current = next;
     }
@@ -7154,16 +7010,15 @@ fn fit_grid(t: &mut Terminal) {
     let pad = (t.behavior.padding * t.scale).round() * 2.0;
     // The scrollbar floats over the right edge, shown only while the pointer is over the pane,
     // so it takes no column from the grid: the text uses the whole width.
-    let visible_groups = t.group_areas();
-    for group in t.group_areas_unzoomed() {
+    for group in t.group_areas() {
         let Some((tabs, active)) = t.tabs_of(group.id) else {
             continue;
         };
-        let visible = visible_groups.iter().find(|area| area.id == group.id);
+
         for (tab_index, tab) in tabs.iter().enumerate() {
             let (panes, _) = tab.layout.layout(group.panes, t.behavior.divider_width);
-            let visible_panes = visible.filter(|_| tab_index == active).map(|area| {
-                t.effective_pane_layout(group.id, tab_index, tab, area.panes)
+            let visible_panes = (tab_index == active).then(|| {
+                t.effective_pane_layout(group.id, tab_index, tab, group.panes)
                     .0
             });
             for (id, normal_rect) in panes {
@@ -7971,9 +7826,6 @@ fn in_tab_rows(areas: impl IntoIterator<Item = GroupArea>, x: f32, y: f32) -> bo
 
 /// The line between two groups under device-pixel point `(x, y)`, if there is one.
 pub(crate) fn group_divider_at(t: &Terminal, x: f32, y: f32) -> Option<layout::Divider> {
-    if t.is_group_zoomed() {
-        return None;
-    }
     let slack = DIVIDER_SLACK * t.scale;
     let full = layout::Rect {
         x: 0.0,
@@ -8023,8 +7875,7 @@ fn clamp_group_arrangement(t: &mut Terminal, target: Option<(usize, f32)>) {
 /// Moves the line between two groups to the pointer, keeping each group large enough for its tab
 /// bars, and resizes the panes of each group.
 pub(crate) fn drag_group_divider(t: &mut Terminal, index: usize, x: f32, y: f32) {
-    if t.is_group_zoomed()
-        || !t.viewport[0].is_finite()
+    if !t.viewport[0].is_finite()
         || !t.viewport[1].is_finite()
         || t.viewport[0] <= 0.0
         || t.viewport[1] <= 0.0
@@ -8379,12 +8230,7 @@ fn draw(t: &mut Terminal) {
         h: viewport[1],
     };
     let areas = t.group_areas();
-    let group_zoomed = t.is_group_zoomed();
-    let (_, group_dividers) = if group_zoomed {
-        (Vec::new(), Vec::new())
-    } else {
-        t.arrangement.layout(full, divider_width)
-    };
+    let (_, group_dividers) = t.arrangement.layout(full, divider_width);
     let show_cursor = t.blink_on || !t.behavior.cursor_blink;
     // Scrollbars: every pane shows its thin thumb; the hovered one belongs to the focused group.
     let mut bars: Vec<(usize, usize, Scrollbar)> = Vec::new();
@@ -8455,8 +8301,7 @@ fn draw(t: &mut Terminal) {
             continue;
         };
         let background = to_f32(palette.background);
-        let pane_zoomed = tab.panes.len() > 1
-            && (tab.zoomed || (group_zoomed && group.id == focus && group_active == *active));
+        let pane_zoomed = tab.zoomed && tab.layout.leaves().len() > 1;
         let (panes, dividers) = if pane_zoomed {
             (vec![(tab.active_pane, group.panes)], Vec::new())
         } else {
@@ -9267,7 +9112,7 @@ mod tests {
     }
 
     /// A cheap session for tests that only need a `Tab` to exist, not run anything real.
-    fn test_session() -> Session {
+    pub(super) fn test_session() -> Session {
         Session::spawn(SessionOptions {
             shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
             ..SessionOptions::default()
@@ -9419,7 +9264,6 @@ mod tests {
             ],
             focus: 0,
             arrangement: layout::Node::leaf(0),
-            zoomed_group: false,
             next_group: 2,
             workspaces: vec![Workspace::slot(0), stored],
             session_names: Default::default(),
@@ -9541,7 +9385,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_pane_side_moves_within_tab_and_across_split_groups() {
+    fn focus_pane_side_stays_in_active_tab_at_group_boundaries() {
         let mut terminal = headless_terminal();
         assert_eq!(
             terminal.focus_pane_side(layout::Side::Right),
@@ -9575,19 +9419,28 @@ mod tests {
         assert_eq!(terminal.focus, 0);
         assert_eq!(terminal.tabs[0].active_pane, 1);
 
-        // Moving right from the rightmost pane of group 0 crosses into group 1's pane 0.
-        assert_eq!(terminal.focus_pane_side(layout::Side::Right), (true, false));
+        // A neighboring group must not turn a tab edge into a pane target, even in zoom.
+        for zoomed in [false, true] {
+            terminal.tabs[0].zoomed = zoomed;
+            assert_eq!(
+                terminal.focus_pane_side(layout::Side::Right),
+                (false, false)
+            );
+            assert_eq!((terminal.focus, terminal.active), (0, 0));
+            assert_eq!(terminal.tabs[0].active_pane, 1);
+            assert_eq!(terminal.tabs[0].zoomed, zoomed);
+            assert_eq!(terminal.focus_pane_side(layout::Side::Left), (true, zoomed));
+            assert_eq!(terminal.tabs[0].active_pane, 0);
+            assert_eq!(terminal.focus_pane_side(layout::Side::Left), (false, false));
+            assert_eq!(
+                terminal.focus_pane_side(layout::Side::Right),
+                (true, zoomed)
+            );
+        }
+        terminal.focus_group(1);
+        assert_eq!(terminal.focus_pane_side(layout::Side::Left), (false, false));
         assert_eq!(terminal.focus, 1);
-        assert_eq!(terminal.tabs[0].active_pane, 0);
-        assert_eq!(
-            terminal.focus_pane_side(layout::Side::Right),
-            (false, false)
-        );
-
-        // Moving left returns to group 0's rightmost pane (pane 1).
-        assert_eq!(terminal.focus_pane_side(layout::Side::Left), (true, false));
-        assert_eq!(terminal.focus, 0);
-        assert_eq!(terminal.tabs[0].active_pane, 1);
+        terminal.focus_group(0);
 
         // Vertical cross-group split: group 0 (top) and group 1 (bottom).
         terminal.arrangement = layout::Node::Split {
@@ -9598,16 +9451,14 @@ mod tests {
         };
         assert_eq!(
             terminal.focus_pane_side(layout::Side::Bottom),
-            (true, false)
-        );
-        assert_eq!(terminal.focus, 1);
-        assert_eq!(terminal.tabs[0].active_pane, 0);
-        assert_eq!(
-            terminal.focus_pane_side(layout::Side::Bottom),
             (false, false)
         );
-        assert_eq!(terminal.focus_pane_side(layout::Side::Top), (true, false));
         assert_eq!(terminal.focus, 0);
+        assert_eq!(terminal.tabs[0].active_pane, 1);
+        assert!(terminal.tabs[0].zoomed);
+        terminal.focus_group(1);
+        assert_eq!(terminal.focus_pane_side(layout::Side::Top), (false, false));
+        assert_eq!(terminal.focus, 1);
     }
 
     #[test]
@@ -9670,142 +9521,225 @@ mod tests {
         assert_eq!(terminal.focus, 0);
     }
 
-    #[test]
-    fn crossing_split_groups_preserves_tab_local_zoom() {
+    fn two_split_groups() -> Terminal {
         let mut terminal = headless_terminal();
-        terminal.viewport = [800.0, 600.0];
-        terminal.tabs.push(Tab::new(99, test_session(), 12.0));
-        assert!(terminal.tabs[0].layout.split(0, true, 1));
-        terminal.tabs[0]
-            .panes
-            .push(Pane::new(1, test_session(), 12.0));
-        terminal.toggle_zoom_focused();
-        assert!(terminal.tabs[0].zoomed);
-
-        // Moving the zoomed tab to a new group leaves tab-local zoom active.
-        assert!(terminal.split_tab(0, 0, 0, layout::Side::Right));
-        let source = terminal.focus;
-        assert!(terminal.is_zoomed());
-        assert!(!terminal.is_group_zoomed());
-        let arrangement = terminal.arrangement.clone();
-
-        assert_eq!(terminal.step_split(-1), (true, true));
-        assert_eq!(terminal.focus, 0);
-        assert!(terminal.is_group_zoomed());
-        assert_eq!(terminal.group_areas().len(), 1);
-        terminal.toggle_zoom_focused();
-        assert!(!terminal.is_zoomed());
-        assert!(!terminal.tabs_ref(source).unwrap()[0].zoomed);
-        assert_eq!(terminal.arrangement, arrangement);
-    }
-
-    #[test]
-    fn zoom_covers_split_panes_and_groups_and_preserves_layout() {
-        let mut terminal = headless_terminal();
-        terminal.viewport = [800.0, 600.0];
-        assert!(!terminal.can_zoom());
-        assert!(!terminal.is_zoomed());
-
-        // Split tab in group 0 with a non-default ratio and add split group 1.
-        assert!(terminal.tabs[0].layout.split(0, true, 1));
-        terminal.tabs[0]
-            .panes
-            .push(Pane::new(1, test_session(), 12.0));
-        terminal.tabs[0].active_pane = 1;
         terminal.arrangement = layout::Node::Split {
             vertical: true,
             ratio: 0.35,
             first: Box::new(layout::Node::leaf(0)),
             second: Box::new(layout::Node::leaf(1)),
         };
-        let saved_arrangement = terminal.arrangement.clone();
-        let saved_tab_layout = terminal.tabs[0].layout.clone();
+        terminal
+    }
 
-        assert!(terminal.can_zoom());
-        terminal.toggle_zoom_focused();
-        assert!(terminal.is_zoomed());
-        assert!(terminal.is_group_zoomed());
-        let areas = terminal.group_areas();
-        assert_eq!(areas.len(), 1);
-        assert_eq!(areas[0].id, 0);
-        assert_eq!(areas[0].area.w, 800.0);
-        let (panes, dividers) =
-            terminal.effective_pane_layout(0, 0, &terminal.tabs[0], areas[0].panes);
-        assert_eq!(panes.len(), 1);
-        assert_eq!(panes[0].0, 1);
-        assert!(dividers.is_empty());
-        assert!(group_divider_at(&terminal, 280.0, 300.0).is_none());
-        assert!(!has_pane_beside(&terminal, layout::Side::Left));
-
-        // Moving toward an outer edge with no neighbor keeps zoom active.
-        assert_eq!(
-            terminal.focus_group_side(layout::Side::Left),
-            (false, false)
-        );
-        assert!(terminal.is_zoomed());
-
-        // Moving to an existing neighbor group keeps zoom active and preserves the saved trees.
-        assert_eq!(terminal.focus_group_side(layout::Side::Right), (true, true));
-        assert!(terminal.is_zoomed());
-        assert_eq!(terminal.focus, 1);
-        assert_eq!(terminal.arrangement, saved_arrangement);
-        assert_eq!(terminal.group_areas().len(), 1);
-
-        // Switching sessions and returning preserves group zoom.
-        terminal.switch_workspace(7);
-        assert!(!terminal.is_zoomed());
-        terminal.switch_workspace(0);
-        assert!(terminal.is_zoomed());
-        assert!(terminal.is_group_zoomed());
-        assert_eq!(terminal.focus, 1);
-
-        // Cycling splits with step_split keeps zoom active across groups and panes.
-        assert_eq!(terminal.step_split(1), (true, true));
-        assert!(terminal.is_zoomed());
-        assert_eq!((terminal.focus, terminal.tabs[0].active_pane), (0, 0));
-        assert_eq!(terminal.step_split(-1), (true, true));
-        assert!(terminal.is_zoomed());
-        assert_eq!((terminal.focus, terminal.tabs[0].active_pane), (1, 0));
-        assert_eq!(terminal.step_split(1), (true, true));
-        assert_eq!((terminal.focus, terminal.tabs[0].active_pane), (0, 0));
-        assert_eq!(terminal.step_split(1), (true, true));
-        assert_eq!((terminal.focus, terminal.tabs[0].active_pane), (0, 1));
-        assert_eq!(terminal.step_split(1), (true, true));
-        assert_eq!((terminal.focus, terminal.tabs[0].active_pane), (1, 0));
-
-        // Moving between panes while zoomed keeps zoom active.
-        terminal.focus_group(0);
-        assert_eq!(terminal.focus_pane_side(layout::Side::Left), (true, true));
-        assert!(terminal.is_zoomed());
-        assert_eq!(terminal.tabs[0].active_pane, 0);
-        assert_eq!(terminal.tabs[0].layout, saved_tab_layout);
-
-        // Toggling off restores the full unzoomed layout; merging clears group zoom.
-        terminal.toggle_zoom_focused();
-        assert!(!terminal.is_zoomed());
-        assert_eq!(terminal.group_areas().len(), 2);
-
-        // Intra-tab pane zoom persists across session switches and toggling off clears it.
-        terminal.merge_groups();
-        assert!(!terminal.zoomed_group);
-        terminal.toggle_zoom_focused();
-        assert!(terminal.is_zoomed());
-        assert!(terminal.tabs[0].zoomed);
-        terminal.switch_workspace(7);
-        assert!(!terminal.is_zoomed());
-        terminal.switch_workspace(0);
-        assert!(terminal.is_zoomed());
-        assert!(terminal.tabs[0].zoomed);
-        assert_eq!(terminal.step_split(1), (true, true));
-        assert!(terminal.is_zoomed());
-        assert_eq!(terminal.tabs[0].active_pane, 1);
-        terminal.toggle_zoom_focused();
-        assert!(!terminal.is_zoomed());
-        assert!(!terminal.tabs[0].zoomed);
+    pub(super) fn add_test_pane(tab: &mut Tab, id: usize) {
+        assert!(tab.layout.split(0, true, id));
+        tab.panes.push(Pane::new(id, test_session(), 12.0));
+        tab.active_pane = id;
     }
 
     #[test]
-    fn resolve_bound_target_rejects_panes_and_groups_hidden_by_zoom() {
+    fn step_split_wraps_active_tab_leaves_in_both_directions_including_zoom() {
+        let mut terminal = two_split_groups();
+        let mut tab = Tab::new(99, test_session(), 12.0);
+        add_test_pane(&mut tab, 7);
+        add_test_pane(&mut tab, 3);
+        terminal.tabs.push(tab);
+        terminal.active = 1;
+        add_test_pane(&mut terminal.groups[1].tabs[0], 9);
+        terminal.groups[1].tabs[0].zoomed = true;
+        let arrangement = terminal.arrangement.clone();
+        let layout = terminal.tabs[1].layout.clone();
+        assert_eq!(layout.leaves(), vec![0, 3, 7]);
+
+        for zoomed in [false, true] {
+            terminal.tabs[1].zoomed = zoomed;
+            terminal.tabs[1].active_pane = 7;
+            for (delta, expected) in [(1, 0), (1, 3), (1, 7), (-1, 3), (-1, 0), (-1, 7)] {
+                assert_eq!(terminal.step_split(delta), (true, zoomed));
+                assert_eq!((terminal.focus, terminal.active), (0, 1));
+                assert_eq!(terminal.tabs[1].active_pane, expected);
+                assert_eq!(terminal.tabs[1].zoomed, zoomed);
+                assert_eq!(terminal.tabs[1].layout, layout);
+                assert_eq!(terminal.tabs[0].active_pane, 0);
+                assert!(!terminal.tabs[0].zoomed);
+                let target = &terminal.groups[1].tabs[0];
+                assert_eq!(target.active_pane, 9);
+                assert!(target.zoomed);
+            }
+            assert_eq!(terminal.step_split(0), (false, false));
+            assert_eq!(terminal.step_split(3), (false, false));
+        }
+        terminal.active = 0;
+        assert_eq!(terminal.step_split(1), (false, false));
+        assert_eq!(terminal.step_split(-1), (false, false));
+        assert_eq!((terminal.focus, terminal.active), (0, 0));
+        assert_eq!(terminal.arrangement, arrangement);
+    }
+
+    #[test]
+    fn focus_group_side_preserves_target_active_tab_pane_and_independent_zoom() {
+        let mut terminal = two_split_groups();
+        add_test_pane(&mut terminal.tabs[0], 7);
+        let mut target = Tab::new(99, test_session(), 12.0);
+        add_test_pane(&mut target, 9);
+        terminal.groups[1].tabs.push(target);
+        terminal.groups[1].active = 1;
+        let arrangement = terminal.arrangement.clone();
+
+        for (source_zoom, target_zoom) in [(true, false), (false, true), (true, true)] {
+            terminal.tabs[0].zoomed = source_zoom;
+            terminal.groups[1].tabs[1].zoomed = target_zoom;
+            assert_eq!(
+                terminal.focus_group_side(layout::Side::Right),
+                (true, source_zoom)
+            );
+            assert_eq!((terminal.focus, terminal.active), (1, 1));
+            assert_eq!(terminal.tabs[1].id, 99);
+            assert_eq!(terminal.tabs[1].active_pane, 9);
+            assert_eq!(terminal.is_zoomed(), target_zoom);
+            assert_eq!(
+                terminal.focus_group_side(layout::Side::Right),
+                (false, false)
+            );
+            assert_eq!(
+                terminal.focus_group_side(layout::Side::Left),
+                (true, target_zoom)
+            );
+            assert_eq!((terminal.focus, terminal.active), (0, 0));
+            assert_eq!(terminal.tabs[0].active_pane, 7);
+            assert_eq!(terminal.is_zoomed(), source_zoom);
+            assert_eq!(terminal.groups[1].active, 1);
+            assert_eq!(terminal.groups[1].tabs[1].active_pane, 9);
+            assert_eq!(terminal.groups[1].tabs[1].zoomed, target_zoom);
+            assert_eq!(terminal.arrangement, arrangement);
+        }
+    }
+
+    #[test]
+    fn split_groups_without_pane_splits_cannot_zoom() {
+        let mut terminal = two_split_groups();
+        assert_eq!(terminal.tabs[terminal.active].layout.leaves(), vec![0]);
+        assert!(!terminal.can_zoom());
+        terminal.toggle_zoom_focused();
+        assert!(!terminal.is_zoomed());
+        assert!(!terminal.toggle_zoom_at(1, 0));
+        assert_eq!(terminal.focus, 0);
+        for group in [0, 1] {
+            assert_eq!(
+                Terminal::tab_split(&terminal.tabs_ref(group).unwrap()[0]),
+                chrome::TabSplit::None
+            );
+        }
+        assert_eq!(terminal.step_split(1), (false, false));
+        assert_eq!(terminal.step_split(-1), (false, false));
+        assert_eq!(terminal.focus, 0);
+        assert_eq!(terminal.group_areas().len(), 2);
+    }
+
+    #[test]
+    fn crossing_split_groups_preserves_tab_local_zoom() {
+        let mut terminal = headless_terminal();
+        terminal.tabs.push(Tab::new(99, test_session(), 12.0));
+        add_test_pane(&mut terminal.tabs[0], 1);
+        terminal.tabs[0].active_pane = 0;
+        terminal.toggle_zoom_focused();
+        assert!(terminal.split_tab(0, 0, 0, layout::Side::Right));
+        let source = terminal.focus;
+        let arrangement = terminal.arrangement.clone();
+        assert_eq!(terminal.focus_group_side(layout::Side::Left), (true, true));
+        assert_eq!(terminal.focus, 0);
+        assert!(!terminal.is_zoomed());
+        assert!(terminal.tabs_ref(source).unwrap()[0].zoomed);
+        assert_eq!(terminal.group_areas().len(), 2);
+        terminal.toggle_zoom_focused();
+        assert!(!terminal.is_zoomed());
+        assert_eq!(
+            terminal.focus_group_side(layout::Side::Right),
+            (true, false)
+        );
+        assert!(terminal.is_zoomed());
+        assert_eq!(terminal.arrangement, arrangement);
+    }
+
+    #[test]
+    fn zoom_is_independent_in_two_groups_with_pane_splits() {
+        let mut terminal = two_split_groups();
+        add_test_pane(&mut terminal.tabs[0], 7);
+        add_test_pane(&mut terminal.groups[1].tabs[0], 9);
+        add_test_pane(&mut terminal.groups[1].tabs[0], 3);
+        let arrangement = terminal.arrangement.clone();
+        let layouts = [0, 1].map(|group| terminal.tabs_ref(group).unwrap()[0].layout.clone());
+        let areas = terminal.group_areas();
+        assert_eq!(
+            Terminal::tab_split(&terminal.tabs[0]),
+            chrome::TabSplit::Split {
+                current: 2,
+                total: 2
+            }
+        );
+        assert_eq!(
+            Terminal::tab_split(&terminal.groups[1].tabs[0]),
+            chrome::TabSplit::Split {
+                current: 2,
+                total: 3
+            }
+        );
+        terminal.toggle_zoom_focused();
+        assert_eq!(terminal.focus_group_side(layout::Side::Right), (true, true));
+        assert!(!terminal.is_zoomed());
+        assert!(terminal.tabs_ref(0).unwrap()[0].zoomed);
+        terminal.toggle_zoom_focused();
+        for (group, area) in terminal.group_areas().iter().enumerate() {
+            assert_eq!(area.area, areas[group].area);
+            let tab = &terminal.tabs_ref(area.id).unwrap()[0];
+            let (panes, dividers) = terminal.effective_pane_layout(area.id, 0, tab, area.panes);
+            assert_eq!(panes, vec![(tab.active_pane, area.panes)]);
+            assert!(dividers.is_empty());
+            assert_eq!(tab.layout, layouts[group]);
+        }
+        // Group dividers span the window, not the focused group's pane area.
+        let full = layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            w: terminal.viewport[0],
+            h: terminal.viewport[1],
+        };
+        let (_, dividers) = terminal
+            .arrangement
+            .layout(full, terminal.behavior.divider_width);
+        let divider = dividers[0].rect;
+        assert!(group_divider_at(
+            &terminal,
+            divider.x + divider.w / 2.0,
+            divider.y + divider.h / 2.0,
+        )
+        .is_some());
+        assert_eq!(terminal.step_split(1), (true, true));
+        assert!(terminal.is_zoomed());
+        terminal.focus_group(0);
+        terminal.tabs[0].active_pane = 7;
+        assert_eq!(
+            terminal.focus_pane_side(layout::Side::Right),
+            (false, false)
+        );
+        assert_eq!(terminal.focus, 0);
+        assert_eq!(terminal.focus_group_side(layout::Side::Right), (true, true));
+        assert_eq!(terminal.focus, 1);
+        assert!(terminal.tabs_ref(0).unwrap()[0].zoomed);
+        assert!(terminal.is_zoomed());
+        terminal.switch_workspace(7);
+        terminal.switch_workspace(0);
+        assert!(terminal.is_zoomed());
+        terminal.toggle_zoom_focused();
+        assert!(!terminal.is_zoomed());
+        terminal.focus_group(0);
+        assert!(terminal.is_zoomed());
+        assert_eq!(terminal.arrangement, arrangement);
+    }
+
+    #[test]
+    fn resolve_bound_target_rejects_hidden_panes_but_keeps_neighbor_groups() {
         let mut terminal = headless_terminal();
         terminal.viewport = [800.0, 600.0];
         let p0_id = terminal.tabs[0].panes[0].session.identity();
@@ -9838,14 +9772,14 @@ mod tests {
             .is_none());
         terminal.tabs[0].zoomed = false;
 
-        // Group zoom hides unfocused group 1 and non-active pane 1 in focused group 0.
+        // Tab zoom hides pane 1, but the neighboring group remains a valid target.
         terminal.arrangement = layout::Node::Split {
             vertical: true,
             ratio: 0.5,
             first: Box::new(layout::Node::leaf(0)),
             second: Box::new(layout::Node::leaf(1)),
         };
-        terminal.zoomed_group = true;
+        terminal.tabs[0].zoomed = true;
         assert!(terminal
             .resolve_bound_target(bind(tab0_id, 0, p0_id))
             .is_some());
@@ -9854,13 +9788,14 @@ mod tests {
             .is_none());
         assert!(terminal
             .resolve_bound_target(bind(g1_tab_id, 0, g1_p0_id))
-            .is_none());
+            .is_some());
     }
 
     #[test]
     fn toggle_zoom_at_matches_displayed_state_and_guards_bounds() {
         let mut terminal = headless_terminal();
         terminal.viewport = [800.0, 600.0];
+        add_test_pane(&mut terminal.tabs[0], 1);
         // Add a second multi-pane tab in group 0.
         let mut tab_b = Tab::new(99, test_session(), 12.0);
         assert!(tab_b.layout.split(0, true, 1));
@@ -9872,33 +9807,306 @@ mod tests {
             first: Box::new(layout::Node::leaf(0)),
             second: Box::new(layout::Node::leaf(1)),
         };
-        terminal.zoomed_group = true;
+        terminal.tabs[0].zoomed = true;
 
         // Out-of-range indices on focused and unfocused groups are rejected without mutation.
         assert!(!terminal.toggle_zoom_at(0, 99));
         assert!(!terminal.toggle_zoom_at(1, 99));
         assert_eq!((terminal.focus, terminal.active), (0, 0));
-        assert!(terminal.is_group_zoomed());
+        assert!(terminal.tabs[0].zoomed);
 
         // Inactive multi-pane tab B is not displayed as zoomed; clicking it switches to B and
-        // keeps zoom active instead of unzooming.
+        // toggles its own zoom on without changing the source tab.
         assert!(!terminal.is_tab_zoomed(0, 1));
         assert!(terminal.toggle_zoom_at(0, 1));
         assert_eq!((terminal.focus, terminal.active), (0, 1));
-        assert!(terminal.is_group_zoomed());
+        assert!(terminal.is_zoomed());
 
-        // Clicking an already-zoomed tab (even while unfocused) switches to it and unzooms.
-        assert!(terminal.tabs[0].layout.split(0, true, 1));
-        terminal.tabs[0]
-            .panes
-            .push(Pane::new(1, test_session(), 12.0));
-        terminal.tabs[0].zoomed = true;
-        terminal.zoomed_group = false;
+        // Clicking an already-zoomed inactive tab switches to it and unzooms only that tab.
+        assert!(terminal.tabs[0].zoomed);
         assert!(terminal.is_tab_zoomed(0, 0));
         assert!(terminal.toggle_zoom_at(0, 0));
         assert_eq!((terminal.focus, terminal.active), (0, 0));
         assert!(!terminal.is_zoomed());
         assert!(!terminal.tabs[0].zoomed);
+        assert!(terminal.tabs[1].zoomed);
+        assert!(!terminal.toggle_zoom_at(99, 0));
+        assert!(!terminal.toggle_zoom_at(1, 0));
+        assert_eq!((terminal.focus, terminal.active), (0, 0));
+    }
+
+    #[test]
+    #[ignore = "requires GTK display on the test VM"]
+    fn gtk_tab_local_zoom_keeps_neighbor_groups_and_independent_buttons() {
+        use gtk4::prelude::*;
+
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let app = gtk4::Application::builder()
+            .application_id("org.korterm.test.tab_local_zoom")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("register test application");
+
+        let mut settings = Settings::default();
+        settings.tray_icon = false;
+        settings.confirm_close = false;
+        settings.restore_tabs = false;
+        settings.hide_single_tab_bar = false;
+        settings.ssh_manager = false;
+        settings.ai_assistant = false;
+        settings.quick_commands = false;
+
+        let themes = Theme::builtin().to_vec();
+        let palette = settings.resolved_palette(&themes).expect("palette");
+        let font = settings.font.clone();
+        let behavior = Behavior::from_settings(&settings);
+        let startup = Startup {
+            active_profile: Rc::new(RefCell::new(profiles::ActiveProfile {
+                target: profiles::ProfileTarget::Named(profiles::DEFAULT_PROFILE.into()),
+                path: None,
+                explicit_cli: true,
+            })),
+            behavior,
+            font,
+            palette,
+            options: SessionOptions {
+                shell: Some(("/bin/sh".into(), vec!["-c".into(), "sleep 5".into()])),
+                ..SessionOptions::default()
+            },
+            settings,
+            themes,
+        };
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let tray_manager = Rc::new(tray::Manager::new(
+            tx,
+            "org.korterm.test.tab_local_zoom",
+            "test",
+        ));
+        let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+        assert!(open_window(
+            &app,
+            &startup,
+            &windows,
+            tray_manager,
+            false,
+            false
+        ));
+
+        let ui = windows.borrow()[0].clone();
+        fn zoom_buttons(root: &gtk4::Widget) -> Vec<gtk4::Button> {
+            let mut buttons = Vec::new();
+            if root.has_css_class("tab-zoom") {
+                buttons.push(
+                    root.clone()
+                        .downcast::<gtk4::Button>()
+                        .expect("zoom button"),
+                );
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                buttons.extend(zoom_buttons(&widget));
+                child = widget.next_sibling();
+            }
+            buttons
+        }
+
+        ui.new_tab();
+        {
+            let mut t = ui.terminal.borrow_mut();
+            assert!(t.split_tab(0, 1, 0, layout::Side::Right));
+            t.focus_group(0);
+        }
+        ui.refresh();
+        let root: gtk4::Widget = ui.window.clone().upcast();
+        assert!(zoom_buttons(&root).is_empty());
+        ui.toggle_zoom();
+        assert!(!ui.terminal.borrow().is_zoomed());
+        assert!(!ui.can_perform(shortcut::Action::NextSplit));
+        assert!(!ui.can_perform(shortcut::Action::PreviousSplit));
+        ui.step_split(1);
+        ui.step_split(-1);
+        ui.focus_pane_side(layout::Side::Right);
+        assert_eq!(ui.terminal.borrow().focus, 0);
+
+        // The unmapped test window has no geometry; group and pane neighbors need a real one.
+        ui.terminal.borrow_mut().viewport = [800.0, 600.0];
+        ui.split(true);
+        assert!(ui.can_perform(shortcut::Action::NextSplit));
+        assert!(ui.can_perform(shortcut::Action::PreviousSplit));
+        // Pane cycling stays inside this tab: the other group keeps one pane.
+        let other_group = (0..2).find(|id| *id != ui.terminal.borrow().focus).unwrap();
+        let other_panes = ui
+            .terminal
+            .borrow()
+            .tabs_of(other_group)
+            .map(|(tabs, _)| tabs.len());
+        ui.step_split(1);
+        assert_eq!(ui.terminal.borrow().focus, 0);
+        assert_eq!(
+            ui.terminal
+                .borrow()
+                .tabs_of(other_group)
+                .map(|(tabs, _)| tabs.len()),
+            other_panes
+        );
+        // The other group holds one pane, so pane cycling must be unavailable there.
+        let first_group = ui.terminal.borrow().focus;
+        let towards_other = {
+            let t = ui.terminal.borrow();
+            let pos = t
+                .arrangement
+                .leaves()
+                .iter()
+                .position(|&id| id == other_group)
+                .unwrap();
+            if pos == 0 {
+                layout::Side::Left
+            } else {
+                layout::Side::Right
+            }
+        };
+        let towards_first = if towards_other == layout::Side::Left {
+            layout::Side::Right
+        } else {
+            layout::Side::Left
+        };
+        ui.focus_group_side(towards_other);
+        assert_eq!(
+            ui.terminal.borrow().focus,
+            other_group,
+            "the other group takes the focus"
+        );
+        assert!(!ui.can_perform(shortcut::Action::NextSplit));
+        assert!(!ui.can_perform(shortcut::Action::PreviousSplit));
+        // Give the other group a two-pane tab of its own so both can zoom independently.
+        ui.new_tab();
+        ui.split(true);
+        ui.refresh();
+        let buttons = zoom_buttons(&root);
+        assert_eq!(buttons.len(), 2, "one zoom button per two-pane group");
+        for button in &buttons {
+            let tip = button.tooltip_text().unwrap();
+            assert!(tip.contains("/2, Ctrl+Shift+Z"), "{tip}");
+            assert!(!button.has_css_class("zoomed"));
+        }
+        // `refresh` builds the rows in `arrangement.leaves()` order, so the buttons follow it too.
+        let mut buttons = zoom_buttons(&root);
+        assert_eq!(buttons.len(), 2);
+        let other_button = buttons.pop().unwrap();
+        let first_button = buttons.pop().unwrap();
+        first_button.emit_clicked();
+        let buttons = zoom_buttons(&root);
+        assert_eq!(
+            buttons.iter().filter(|b| b.has_css_class("zoomed")).count(),
+            1
+        );
+        let zoomed_groups = |t: &Terminal| -> Vec<bool> {
+            t.arrangement
+                .leaves()
+                .into_iter()
+                .map(|g| {
+                    let (tabs, active) = t.tabs_of(g).unwrap();
+                    tabs[active].zoomed
+                })
+                .collect()
+        };
+        // A button always zooms its own group's tab and moves the focus there.
+        assert_eq!(
+            zoomed_groups(&ui.terminal.borrow()),
+            vec![true, false],
+            "only the first group's tab is zoomed"
+        );
+        assert_eq!(ui.terminal.borrow().focus, first_group);
+        // Leaving the zoomed group neither zooms the neighbour nor loses this tab's zoom.
+        ui.focus_group_side(towards_other);
+        assert!(!ui.terminal.borrow().is_zoomed());
+        other_button.emit_clicked();
+        assert!(zoom_buttons(&root)
+            .iter()
+            .all(|button| button.has_css_class("zoomed")));
+        assert_eq!(zoomed_groups(&ui.terminal.borrow()), vec![true, true]);
+        assert!(ui.terminal.borrow().is_zoomed());
+        ui.focus_group_side(towards_first);
+        assert!(ui.terminal.borrow().is_zoomed());
+        let (first, last) = {
+            let t = ui.terminal.borrow();
+            let leaves = t.tabs[t.active].layout.leaves();
+            (leaves[0], leaves[1])
+        };
+        let active_tab = ui.terminal.borrow().active;
+        let pane_dir = |to_last: bool| {
+            let t = ui.terminal.borrow();
+            let tab = &t.tabs[t.active];
+            let (panes, _) = tab.layout.layout(
+                layout::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 800.0,
+                    h: 600.0,
+                },
+                t.behavior.divider_width,
+            );
+            let target = if to_last { last } else { first };
+            let me = if to_last { first } else { last };
+            let rect = |id: usize| panes.iter().find(|(p, _)| *p == id).unwrap().1;
+            let (a, b) = (rect(me), rect(target));
+            if b.x > a.x {
+                layout::Side::Right
+            } else {
+                layout::Side::Left
+            }
+        };
+        // Pane navigation inside a zoomed tab cycles through the hidden panes and stays put.
+        let before_cycle = ui.terminal.borrow().tabs[active_tab].active_pane;
+        let expected_next = if before_cycle == first { last } else { first };
+        assert_ne!(before_cycle, expected_next);
+        ui.perform(shortcut::Action::NextSplit);
+        {
+            let t = ui.terminal.borrow();
+            assert_eq!((t.focus, t.active), (first_group, active_tab));
+            assert_eq!(t.tabs[t.active].active_pane, expected_next);
+            assert!(t.is_zoomed());
+        }
+        ui.perform(shortcut::Action::PreviousSplit);
+        {
+            let t = ui.terminal.borrow();
+            assert_eq!(t.tabs[t.active].active_pane, before_cycle);
+            assert!(t.is_zoomed());
+        }
+        let to_first = pane_dir(false);
+        ui.focus_pane_side(to_first);
+        assert_eq!(ui.terminal.borrow().tabs[active_tab].active_pane, first);
+        assert_eq!(ui.terminal.borrow().focus, first_group);
+        // The other group is still visible beside the zoomed one, with its own single pane.
+        ui.focus_group_side(towards_other);
+        assert!(ui.terminal.borrow().is_zoomed());
+        {
+            let t = ui.terminal.borrow();
+            assert_eq!(t.focus, other_group);
+            assert!(t.tabs[t.active].zoomed);
+            let areas = t.group_areas();
+            assert_eq!(areas.len(), 2);
+            for area in areas {
+                assert!(area.area.w < t.viewport[0]);
+                let (tabs, active) = t.tabs_of(area.id).unwrap();
+                let tab = &tabs[active];
+                let (panes, _) = t.effective_pane_layout(area.id, active, tab, area.panes);
+                assert_eq!(panes, vec![(tab.active_pane, area.panes)]);
+            }
+        }
+        zoom_buttons(&root)[0].emit_clicked();
+        let buttons = zoom_buttons(&root);
+        assert_eq!(
+            buttons.iter().filter(|b| b.has_css_class("zoomed")).count(),
+            1
+        );
+
+        ui.quitting.set(true);
+        ui.window.close();
+        while glib::MainContext::default().iteration(false) {}
     }
 
     #[test]
@@ -10678,9 +10886,9 @@ mod tests {
         assert!(ui.quitting.get());
     }
 
-    #[test]
-    #[ignore = "GTK only on the test VM; one process per test"]
-    fn gtk_function_keys_reach_the_shell_ahead_of_gtk_bindings() {
+    fn with_function_key_window(
+        run: impl FnOnce(&Rc<Ui>, &gtk4::EventControllerKey, &dyn Fn(u64)),
+    ) {
         use gtk4::prelude::*;
 
         gtk4::init().expect("GTK display");
@@ -10770,51 +10978,196 @@ mod tests {
             gtk4::PropagationPhase::Capture
         );
 
-        let empty = gdk::ModifierType::empty();
-        let shift = gdk::ModifierType::SHIFT_MASK;
-        // The keys GTK's own widgets would otherwise take in the capture phase: `GtkPaned` binds
-        // F6 and F8 for its handle, and the window binds F10 for its default widget.
-        for (key, state) in [
-            (gdk::Key::F6, empty),
-            (gdk::Key::F8, empty),
-            (gdk::Key::F10, empty),
-            (gdk::Key::F6, shift),
-            (gdk::Key::F8, shift),
-            (gdk::Key::F10, shift),
-            (gdk::Key::F5, empty),
-        ] {
-            assert!(
-                function_keys.emit_by_name::<bool>("key-pressed", &[&key, &0_u32, &state]),
-                "{key:?} must be taken for the terminal"
-            );
-        }
-        // Every other key is left to the bubble-phase controller and the focused widget.
-        let (key, code) = (gdk::Key::a, 0_u32);
-        assert!(!function_keys.emit_by_name::<bool>("key-pressed", &[&key, &code, &empty]));
-
-        // The presses go straight to the controller. That the capture phase really runs before
-        // GTK's bindings is a property of event dispatch, checked by hand on the desktop.
-        let expected = "^[[17~^[[19~^[[21~^[[17;2~^[[19;2~^[[21;2~^[[15~";
-        let mut text = String::new();
-        for _ in 0..60 {
-            pump(50);
-            text = ui.terminal.borrow().session().visible_text().join("\n");
-            if text.contains(expected) {
-                break;
-            }
-        }
-        assert!(
-            text.contains(expected),
-            "F5–F10 must reach the shell: {text:?}"
-        );
-        assert_eq!(
-            ui.terminal.borrow().tabs.len(),
-            1,
-            "no shortcut was performed"
-        );
-
+        run(&ui, &function_keys, &pump);
         ui.window.close();
         pump(60);
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_function_keys_reach_the_shell_ahead_of_gtk_bindings() {
+        with_function_key_window(|ui, function_keys, pump| {
+            let empty = gdk::ModifierType::empty();
+            let shift = gdk::ModifierType::SHIFT_MASK;
+            // The keys GTK's own widgets would otherwise take in the capture phase: `GtkPaned` binds
+            // F6 and F8 for its handle, and the window binds F10 for its default widget.
+            for (key, state) in [
+                (gdk::Key::F6, empty),
+                (gdk::Key::F8, empty),
+                (gdk::Key::F10, empty),
+                (gdk::Key::F6, shift),
+                (gdk::Key::F8, shift),
+                (gdk::Key::F10, shift),
+                (gdk::Key::F5, empty),
+            ] {
+                assert!(
+                    function_keys.emit_by_name::<bool>("key-pressed", &[&key, &0_u32, &state]),
+                    "{key:?} must be taken for the terminal"
+                );
+            }
+            // Every other key is left to the bubble-phase controller and the focused widget.
+            let (key, code) = (gdk::Key::a, 0_u32);
+            assert!(!function_keys.emit_by_name::<bool>("key-pressed", &[&key, &code, &empty]));
+
+            // The presses go straight to the controller. That the capture phase really runs before
+            // GTK's bindings is a property of event dispatch, checked by hand on the desktop.
+            let expected = "^[[17~^[[19~^[[21~^[[17;2~^[[19;2~^[[21;2~^[[15~";
+            let mut text = String::new();
+            for _ in 0..60 {
+                pump(50);
+                text = ui.terminal.borrow().session().visible_text().join("\n");
+                if text.contains(expected) {
+                    break;
+                }
+            }
+            assert!(
+                text.contains(expected),
+                "F5–F10 must reach the shell: {text:?}"
+            );
+            assert_eq!(
+                ui.terminal.borrow().tabs.len(),
+                1,
+                "no shortcut was performed"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_function_keys_require_terminal_or_tab_focus() {
+        fn find_widget(widget: &gtk4::Widget, class: &str) -> Option<gtk4::Widget> {
+            if widget.has_css_class(class) {
+                return Some(widget.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(widget) = child {
+                if let Some(found) = find_widget(&widget, class) {
+                    return Some(found);
+                }
+                child = widget.next_sibling();
+            }
+            None
+        }
+
+        with_function_key_window(|ui, function_keys, pump| {
+            let header = find_widget(ui.window.upcast_ref(), "korterm-main-header")
+                .unwrap()
+                .downcast::<gtk4::HeaderBar>()
+                .unwrap();
+            let button = gtk4::Button::with_label("Nonterminal test control");
+            header.pack_start(&button);
+            assert!(button.grab_focus());
+            let before = ui.terminal.borrow().session().visible_text();
+            let controllers = ui.window.observe_controllers();
+            let bubble = (0..controllers.n_items())
+                .filter_map(|index| {
+                    controllers
+                        .item(index)?
+                        .downcast::<gtk4::EventControllerKey>()
+                        .ok()
+                })
+                .find(|controller| controller.name().as_deref() == Some("terminal-keys"))
+                .unwrap();
+            for controller in [function_keys, &bubble] {
+                for key in [gdk::Key::F6, gdk::Key::F8, gdk::Key::F10] {
+                    assert!(!controller.emit_by_name::<bool>(
+                        "key-pressed",
+                        &[&key, &0_u32, &gdk::ModifierType::empty()],
+                    ));
+                }
+            }
+            pump(150);
+            assert_eq!(ui.terminal.borrow().session().visible_text(), before);
+
+            // A global bound action still runs from a nonterminal button.
+            let mut bindings = std::collections::BTreeMap::new();
+            bindings.insert("next-split".into(), "F6".into());
+            ui.terminal.borrow_mut().bindings = shortcut::Bindings::from_settings(&bindings, false);
+            assert!(function_keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::F6, &0_u32, &gdk::ModifierType::empty()],
+            ));
+            ui.terminal.borrow_mut().bindings =
+                shortcut::Bindings::from_settings(&std::collections::BTreeMap::new(), false);
+
+            // A single tab hides the strip; add a second so the tab controls are in the tree.
+            ui.new_tab();
+            ui.refresh();
+            pump(150);
+            let before = ui.terminal.borrow().session().visible_text();
+            let tab = find_widget(ui.window.upcast_ref(), "session-tab").unwrap();
+            assert!(tab.grab_focus());
+            ui.terminal.borrow_mut().popup_open = true;
+            assert!(!function_keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::F8, &0_u32, &gdk::ModifierType::empty()],
+            ));
+            ui.terminal.borrow_mut().popup_open = false;
+            ui.quick.open_list();
+            assert!(ui.quick.interaction_active());
+            // Exercise the quick-interaction guard independently of popup_open and text focus.
+            ui.terminal.borrow_mut().popup_open = false;
+            assert!(tab.grab_focus());
+            assert!(!function_keys.emit_by_name::<bool>(
+                "key-pressed",
+                &[&gdk::Key::F10, &0_u32, &gdk::ModifierType::empty()],
+            ));
+            ui.quick.open_list();
+            pump(150);
+            assert_eq!(ui.terminal.borrow().session().visible_text(), before);
+            assert!(tab.grab_focus());
+            for key in [gdk::Key::F6, gdk::Key::F8, gdk::Key::F10] {
+                assert!(function_keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&key, &0_u32, &gdk::ModifierType::empty()],
+                ));
+            }
+            pump(300);
+            let text = ui.terminal.borrow().session().visible_text().join("\n");
+            assert!(text.contains("^[[17~^[[19~^[[21~"), "{text:?}");
+            header.remove(&button);
+        });
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_unavailable_bound_navigation_never_writes_to_pty() {
+        with_function_key_window(|ui, function_keys, pump| {
+            let before = ui.terminal.borrow().session().visible_text();
+            for (name, action) in [
+                ("next-split", shortcut::Action::NextSplit),
+                ("previous-split", shortcut::Action::PreviousSplit),
+                ("next-session", shortcut::Action::NextSession),
+                ("previous-session", shortcut::Action::PreviousSession),
+            ] {
+                assert!(!ui.can_perform(action));
+                let mut bindings = std::collections::BTreeMap::new();
+                bindings.insert(name.into(), "F6".into());
+                ui.terminal.borrow_mut().bindings =
+                    shortcut::Bindings::from_settings(&bindings, false);
+                assert!(function_keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&gdk::Key::F6, &0_u32, &gdk::ModifierType::empty()],
+                ));
+            }
+            pump(150);
+            assert_eq!(ui.terminal.borrow().session().visible_text(), before);
+
+            // Disabled plugin bindings and explicitly unbound navigation retain passthrough.
+            let mut bindings = std::collections::BTreeMap::new();
+            bindings.insert("next-split".into(), String::new());
+            bindings.insert("toggle-hosts".into(), "F6".into());
+            ui.terminal.borrow_mut().bindings = shortcut::Bindings::from_settings(&bindings, false);
+            for key in [gdk::Key::F6, gdk::Key::F8] {
+                assert!(function_keys.emit_by_name::<bool>(
+                    "key-pressed",
+                    &[&key, &0_u32, &gdk::ModifierType::empty()],
+                ));
+            }
+            pump(300);
+            let text = ui.terminal.borrow().session().visible_text().join("\n");
+            assert!(text.contains("^[[17~^[[19~"), "{text:?}");
+        });
     }
 
     #[test]

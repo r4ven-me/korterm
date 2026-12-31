@@ -35,7 +35,7 @@ fn terminal() -> Terminal {
         }],
         focus: 0,
         arrangement: layout::Node::leaf(0),
-        zoomed_group: false,
+
         next_group: 1,
         workspaces: vec![Workspace::slot(0)],
         session_names: Default::default(),

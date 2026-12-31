@@ -17,6 +17,11 @@ make check   # format check, clippy with warnings as errors, and all tests
 ```
 
 Run `make check` before you send a change. It must pass without warnings.
+For this project's acceptance workflow, first install the candidate on the test VM
+and obtain explicit user approval as required by `AGENTS.md`; run checks afterward.
+Every feature and fix also needs its affected user workflow checked in the GUI on
+that VM. Before release, complete the [baseline GUI checklist](docs/GUI-RELEASE-CHECKLIST.md)
+and record failures, blocked scenarios, and coverage gaps, not just passing tests.
 
 Tests that need a GTK display are marked `#[ignore]`. Run each of them in a separate
 process in a separate graphical session or test VM, not your working desktop.

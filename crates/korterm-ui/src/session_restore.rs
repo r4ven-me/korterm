@@ -593,7 +593,7 @@ impl Terminal {
                     .arrangement
                     .restore(0)
                     .unwrap_or_else(|| layout::Node::leaf(focus)),
-                zoomed_group: false,
+
                 next_group,
             });
         }

@@ -39,12 +39,12 @@ Switch or create profiles live in Preferences > Profiles, or start separate conc
 | Split side by side | Ctrl+Shift+E |
 | Split stacked | Ctrl+Shift+O |
 | Close focused pane | Ctrl+Shift+X |
-| Focus pane or group | Ctrl+Alt+Up/Down/Left/Right |
-| Focus tab group | Unbound (Preferences → Shortcuts) |
-| Next split | Ctrl+Tab |
-| Previous split | Unbound (Preferences → Shortcuts) |
-| Next session | Ctrl+Shift+Tab |
-| Previous session | Unbound (Preferences → Shortcuts) |
+| Focus pane within tab | Ctrl+Shift+Up/Down/Left/Right |
+| Focus tab group | Alt+Shift+Up/Down/Left/Right |
+| Next pane within tab | Ctrl+Tab |
+| Previous pane within tab | Ctrl+Shift+Tab |
+| Next session (workspace) | Ctrl+Alt+Page Down |
+| Previous session (workspace) | Ctrl+Alt+Page Up |
 | Maximize or restore terminal | Ctrl+Shift+Z (or left tab icon when tab bar is visible; shows `tab:split` number) |
 
 - Both split directions have header buttons.
