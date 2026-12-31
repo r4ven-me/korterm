@@ -107,3 +107,23 @@ BLOCKED и NOT RUN не считать пройденными; непровер�
 Это проверка структуры истории, **не заключение об исправности кода**. На момент
 составления этой записи тесты и поведенческое/security ревью ещё не выполнены;
 результаты должны быть добавлены после одобрения установленной на VM версии.
+
+## Тесты с указателем и позиционированием попапов
+
+Рабочий стол `vm-blog` — Cinnamon на Wayland, X11-клиенты работают через Xwayland.
+Тесты, которые двигают указатель через `xdotool` или проверяют сторону открытия
+попапа, там недетерминированы: `chrome::tests::gtk_hover_preview_overlap_does_not_steal_pointer`
+падает всегда, `quick_bar::tests::gtk_group_popover_opens_above_the_bar` иногда (GTK
+переворачивает попап). Запускать их на VM в изолированной сессии, отдельным процессом
+с `--exact`:
+
+```sh
+Xvfb :326 -screen 0 1280x800x24 -nolisten tcp &
+DISPLAY=:326 metacity --composite --replace &
+env -u WAYLAND_DISPLAY DISPLAY=:326 GDK_BACKEND=x11 GSK_RENDERER=ngl LIBGL_ALWAYS_SOFTWARE=1 \
+  <test-binary> <полное имя теста> --ignored --exact
+```
+
+`GSK_RENDERER=ngl` нужен потому, что Vulkan-рендерер GTK на lavapipe под Xvfb иногда
+падает (SIGSEGV/SIGILL в `libvulkan_lvp.so`). После прогона завершить Xvfb и metacity.
+В отчёте указывать, в какой среде прошёл каждый такой тест.

@@ -1160,11 +1160,22 @@ mod tests {
 
         // Wide window dynamic sizing: short stays compact, medium expands, huge caps at max auto width.
         window.set_default_size(1200, 460);
+        // A window manager may ignore a default-size change on a mapped window; a minimum size
+        // request on the content makes GTK ask for the larger window explicitly.
+        overlay.set_size_request(1200, 460);
         let until = Instant::now() + Duration::from_secs(2);
         while overlay.width() < 1100 && Instant::now() < until {
             glib::MainContext::default().iteration(false);
             std::thread::sleep(Duration::from_millis(2));
         }
+        assert!(
+            overlay.width() >= 1100,
+            "window did not grow to the wide size: overlay {}x{}, window {}x{}",
+            overlay.width(),
+            overlay.height(),
+            window.width(),
+            window.height()
+        );
         let measure_presented_width = |sample: &str| {
             *decision.borrow_mut() = None;
             {
