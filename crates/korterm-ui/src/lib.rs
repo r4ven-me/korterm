@@ -2369,127 +2369,152 @@ fn open_window(
     // terminal windows never hold `GdkFrameClock` awake.
 
     let keys = gtk4::EventControllerKey::new();
+    // Function keys are also taken in the capture phase, before the class bindings GTK tries on
+    // every widget between the window and the focus: `GtkPaned` claims F6 and F8 for its handle,
+    // and the window claims F10 for its default widget (the focus moves into the title bar when
+    // there is none), ahead of a bubble-phase controller on the window. TUI programs need those
+    // keys, so they go to the terminal first.
+    let function_keys = gtk4::EventControllerKey::new();
+    function_keys.set_name(Some("function-keys"));
+    function_keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
     {
         let ui = Rc::downgrade(&ui);
         let terminal = Rc::clone(&terminal);
         let area = area.clone();
         let window = window.clone();
-        keys.connect_key_pressed(move |_, keyval, keycode, state| {
-            // A text field (the tab rename entry) takes its own keys.
-            let Some(ui) = ui.upgrade() else {
-                return glib::Propagation::Proceed;
-            };
-            if confirm_overlay::is_active(&window) {
-                return glib::Propagation::Proceed;
-            }
-            // Function keys are the exception: they type nothing, and F3 must hide the host list
-            // even from its own search field.
-            let focus = gtk4::prelude::GtkWindowExt::focus(&window);
-            if focus
-                .as_ref()
-                .is_some_and(|w| w.has_css_class("playback-action"))
-            {
-                // Let GTK handle button activation and navigation, not terminal input.
-                return glib::Propagation::Proceed;
-            }
-            let in_text_field =
-                focus.is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
-            if in_text_field && !shortcut::is_function_key(keyval) {
-                return glib::Propagation::Proceed;
-            }
-            if area.has_focus() && !ui.quick.interaction_active() && !terminal.borrow().popup_open {
-                let status = terminal.borrow().session().replay_status();
-                if let Some(status) = status {
-                    let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
-                    match playback_key_action(keyval, latin, state) {
-                        Some(PlaybackKey::TogglePause) => {
-                            if !status.finished {
-                                ui.control_active_playback(PlaybackKey::TogglePause);
+        let handle = Rc::new(
+            move |keyval: gdk::Key, keycode: u32, state: gdk::ModifierType| -> glib::Propagation {
+                // A text field (the tab rename entry) takes its own keys.
+                let Some(ui) = ui.upgrade() else {
+                    return glib::Propagation::Proceed;
+                };
+                if confirm_overlay::is_active(&window) {
+                    return glib::Propagation::Proceed;
+                }
+                // Function keys are the exception: they type nothing, and F3 must hide the host
+                // list even from its own search field.
+                let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+                if focus
+                    .as_ref()
+                    .is_some_and(|w| w.has_css_class("playback-action"))
+                {
+                    // Let GTK handle button activation and navigation, not terminal input.
+                    return glib::Propagation::Proceed;
+                }
+                let in_text_field =
+                    focus.is_some_and(|w| w.is::<gtk4::Editable>() || w.is::<gtk4::TextView>());
+                if in_text_field && !shortcut::is_function_key(keyval) {
+                    return glib::Propagation::Proceed;
+                }
+                if area.has_focus()
+                    && !ui.quick.interaction_active()
+                    && !terminal.borrow().popup_open
+                {
+                    let status = terminal.borrow().session().replay_status();
+                    if let Some(status) = status {
+                        let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
+                        match playback_key_action(keyval, latin, state) {
+                            Some(PlaybackKey::TogglePause) => {
+                                if !status.finished {
+                                    ui.control_active_playback(PlaybackKey::TogglePause);
+                                }
+                                return glib::Propagation::Stop;
                             }
-                            return glib::Propagation::Stop;
+                            Some(PlaybackKey::Restart) => {
+                                ui.control_active_playback(PlaybackKey::Restart);
+                                return glib::Propagation::Stop;
+                            }
+                            None => {}
                         }
-                        Some(PlaybackKey::Restart) => {
-                            ui.control_active_playback(PlaybackKey::Restart);
-                            return glib::Propagation::Stop;
-                        }
-                        None => {}
                     }
                 }
-            }
-            // A pane held open to show a failed connection's error (see the `ChildExit` handling
-            // in `run`) has nothing to send a key to, or to paste into. Typing must not close it:
-            // the connection can end while the user types. Enter reconnects, Escape closes the
-            // pane, and the buttons over the terminal do the same; other keys do nothing.
-            let active_exited = ui.active_ended_pane().is_some();
-            // Shortcuts and Ctrl+letter use the Latin key of the hardware key, so they work
-            // in every keyboard layout.
-            let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
-            let action = ui.terminal.borrow().bindings.lookup(latin, state);
-            // A shortcut that has nothing to do (the host list with its plugin off) leaves the
-            // key to whatever would get it otherwise.
-            if let Some(action) = action.filter(|action| ui.can_perform(*action)) {
-                if active_exited && matches!(action, shortcut::Action::Paste) {
-                    // Nothing to paste into.
-                } else {
-                    ui.perform(action);
+                // A pane held open to show a failed connection's error (see `ChildExit` handling
+                // in `run`) has nothing to send a key to, or to paste into. Typing must not close
+                // it: the connection can end while the user types. Enter reconnects, Escape closes
+                // the pane, and the buttons over the terminal do the same; other keys do nothing.
+                let active_exited = ui.active_ended_pane().is_some();
+                // Shortcuts and Ctrl+letter use the Latin key of the hardware key, so they work
+                // in every keyboard layout.
+                let latin = input::latin_keyval(&area.display(), keycode, keyval, state);
+                let action = ui.terminal.borrow().bindings.lookup(latin, state);
+                // A shortcut that has nothing to do (the host list with its plugin off) leaves the
+                // key to whatever would get it otherwise.
+                if let Some(action) = action.filter(|action| ui.can_perform(*action)) {
+                    if active_exited && matches!(action, shortcut::Action::Paste) {
+                        // Nothing to paste into.
+                    } else {
+                        ui.perform(action);
+                    }
+                    return glib::Propagation::Stop;
                 }
-                return glib::Propagation::Stop;
-            }
-            // A function key that is not a shortcut belongs to the text field it was pressed in,
-            // not to the terminal behind it.
-            if in_text_field {
-                return glib::Propagation::Proceed;
-            }
-            if active_exited {
-                let no_mods = !state.intersects(
-                    gdk::ModifierType::SHIFT_MASK
-                        | gdk::ModifierType::CONTROL_MASK
-                        | gdk::ModifierType::ALT_MASK
-                        | gdk::ModifierType::SUPER_MASK,
-                );
-                if no_mods && (keyval == gdk::Key::Return || keyval == gdk::Key::KP_Enter) {
-                    ui.reconnect_active_ended_pane();
-                } else if no_mods && keyval == gdk::Key::Escape {
-                    ui.close_active_ended_pane();
+                // A function key that is not a shortcut belongs to the text field it was pressed
+                // in, not to the terminal behind it.
+                if in_text_field {
+                    return glib::Propagation::Proceed;
                 }
-                return glib::Propagation::Stop;
-            }
-            // Typing shows the cursor at once, in its solid phase, as the other terminals do.
-            {
-                let mut t = terminal.borrow_mut();
-                t.blink_on = true;
-                t.blink_started = Instant::now();
-                if trace_enabled() {
-                    // Output that arrives after this key is the echo this trace measures.
-                    t.trace_key = Some(Instant::now());
-                    t.trace_wakeup = None;
+                if active_exited {
+                    let no_mods = !state.intersects(
+                        gdk::ModifierType::SHIFT_MASK
+                            | gdk::ModifierType::CONTROL_MASK
+                            | gdk::ModifierType::ALT_MASK
+                            | gdk::ModifierType::SUPER_MASK,
+                    );
+                    if no_mods && (keyval == gdk::Key::Return || keyval == gdk::Key::KP_Enter) {
+                        ui.reconnect_active_ended_pane();
+                    } else if no_mods && keyval == gdk::Key::Escape {
+                        ui.close_active_ended_pane();
+                    }
+                    return glib::Propagation::Stop;
                 }
-            }
-            ui.sync_cursor_blink(true);
-            let t = terminal.borrow();
-            let app_cursor = t
-                .session()
-                .with_term(|term| term.mode().contains(TermMode::APP_CURSOR));
-            if let Some(bytes) = input::key_bytes(keyval, latin, state, app_cursor) {
-                if let (true, Some(hidden)) = (
-                    t.behavior.hide_while_typing,
-                    gdk::Cursor::from_name("none", None),
-                ) {
-                    area.set_cursor(Some(&hidden));
+                // Typing shows the cursor at once, in its solid phase, as the other terminals do.
+                {
+                    let mut t = terminal.borrow_mut();
+                    t.blink_on = true;
+                    t.blink_started = Instant::now();
+                    if trace_enabled() {
+                        // Output that arrives after this key is the echo this trace measures.
+                        t.trace_key = Some(Instant::now());
+                        t.trace_wakeup = None;
+                    }
                 }
-                // Typing jumps back to the live screen, as most terminals do.
-                if t.behavior.scroll_on_keystroke {
-                    t.session().scroll(Scroll::Bottom);
+                ui.sync_cursor_blink(true);
+                let t = terminal.borrow();
+                let app_cursor = t
+                    .session()
+                    .with_term(|term| term.mode().contains(TermMode::APP_CURSOR));
+                if let Some(bytes) = input::key_bytes(keyval, latin, state, app_cursor) {
+                    if let (true, Some(hidden)) = (
+                        t.behavior.hide_while_typing,
+                        gdk::Cursor::from_name("none", None),
+                    ) {
+                        area.set_cursor(Some(&hidden));
+                    }
+                    // Typing jumps back to the live screen, as most terminals do.
+                    if t.behavior.scroll_on_keystroke {
+                        t.session().scroll(Scroll::Bottom);
+                    }
+                    t.session().write(bytes);
+                    area.queue_render();
+                    return glib::Propagation::Stop;
                 }
-                t.session().write(bytes);
-                area.queue_render();
-                return glib::Propagation::Stop;
+                glib::Propagation::Proceed
+            },
+        );
+        keys.connect_key_pressed({
+            let handle = Rc::clone(&handle);
+            move |_, keyval, keycode, state| handle(keyval, keycode, state)
+        });
+        function_keys.connect_key_pressed(move |_, keyval, keycode, state| {
+            if shortcut::is_function_key(keyval) {
+                handle(keyval, keycode, state)
+            } else {
+                glib::Propagation::Proceed
             }
-            glib::Propagation::Proceed
         });
     }
     // On the window, not the area: keys must reach the terminal even while a tab button has focus.
     window.add_controller(keys);
+    window.add_controller(function_keys);
 
     let wheel = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
     {
@@ -10651,6 +10676,145 @@ mod tests {
         close_btn.emit_clicked();
         pump(40);
         assert!(ui.quitting.get());
+    }
+
+    #[test]
+    #[ignore = "GTK only on the test VM; one process per test"]
+    fn gtk_function_keys_reach_the_shell_ahead_of_gtk_bindings() {
+        use gtk4::prelude::*;
+
+        gtk4::init().expect("GTK display");
+        tabler_icons::init();
+        let app = gtk4::Application::builder()
+            .application_id("org.korterm.test.fkeys")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>)
+            .expect("register test application");
+
+        let mut settings = Settings::default();
+        settings.tray_icon = false;
+        settings.confirm_close = false;
+        settings.restore_tabs = false;
+        settings.ssh_manager = false;
+        settings.ai_assistant = false;
+        settings.quick_commands = false;
+
+        let themes = Theme::builtin().to_vec();
+        let palette = settings.resolved_palette(&themes).expect("palette");
+        let font = settings.font.clone();
+        let behavior = Behavior::from_settings(&settings);
+        let startup = Startup {
+            active_profile: Rc::new(RefCell::new(profiles::ActiveProfile {
+                target: profiles::ProfileTarget::Named(profiles::DEFAULT_PROFILE.into()),
+                path: None,
+                explicit_cli: true,
+            })),
+            behavior,
+            font,
+            palette,
+            options: SessionOptions {
+                // `cat -v` shows every byte it reads as visible text, so the escape sequences the
+                // keys become can be read back from the screen.
+                shell: Some((
+                    "/bin/sh".into(),
+                    vec!["-c".into(), "stty raw -echo; exec cat -v".into()],
+                )),
+                ..SessionOptions::default()
+            },
+            settings,
+            themes,
+        };
+
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let tray_manager = Rc::new(tray::Manager::new(tx, "org.korterm.test.fkeys", "test"));
+        let windows: Windows = Rc::new(RefCell::new(Vec::new()));
+        assert!(open_window(
+            &app,
+            &startup,
+            &windows,
+            tray_manager,
+            false,
+            false
+        ));
+
+        let ui = windows.borrow()[0].clone();
+        let pump = |ms: u64| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while Instant::now() < until {
+                glib::MainContext::default().iteration(false);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        pump(300);
+        // The window's own focus widget, whatever window the manager has active.
+        assert_eq!(
+            gtk4::prelude::GtkWindowExt::focus(&ui.window).as_ref(),
+            Some(ui.area.upcast_ref::<gtk4::Widget>()),
+            "terminal starts focused"
+        );
+
+        // Named in `open_window`: the window has other capture-phase key controllers.
+        let controllers = ui.window.observe_controllers();
+        let function_keys = (0..controllers.n_items())
+            .filter_map(|index| {
+                controllers
+                    .item(index)?
+                    .downcast::<gtk4::EventControllerKey>()
+                    .ok()
+            })
+            .find(|controller| controller.name().as_deref() == Some("function-keys"))
+            .expect("the function-key controller on the main window");
+        assert_eq!(
+            function_keys.propagation_phase(),
+            gtk4::PropagationPhase::Capture
+        );
+
+        let empty = gdk::ModifierType::empty();
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        // The keys GTK's own widgets would otherwise take in the capture phase: `GtkPaned` binds
+        // F6 and F8 for its handle, and the window binds F10 for its default widget.
+        for (key, state) in [
+            (gdk::Key::F6, empty),
+            (gdk::Key::F8, empty),
+            (gdk::Key::F10, empty),
+            (gdk::Key::F6, shift),
+            (gdk::Key::F8, shift),
+            (gdk::Key::F10, shift),
+            (gdk::Key::F5, empty),
+        ] {
+            assert!(
+                function_keys.emit_by_name::<bool>("key-pressed", &[&key, &0_u32, &state]),
+                "{key:?} must be taken for the terminal"
+            );
+        }
+        // Every other key is left to the bubble-phase controller and the focused widget.
+        let (key, code) = (gdk::Key::a, 0_u32);
+        assert!(!function_keys.emit_by_name::<bool>("key-pressed", &[&key, &code, &empty]));
+
+        // The presses go straight to the controller. That the capture phase really runs before
+        // GTK's bindings is a property of event dispatch, checked by hand on the desktop.
+        let expected = "^[[17~^[[19~^[[21~^[[17;2~^[[19;2~^[[21;2~^[[15~";
+        let mut text = String::new();
+        for _ in 0..60 {
+            pump(50);
+            text = ui.terminal.borrow().session().visible_text().join("\n");
+            if text.contains(expected) {
+                break;
+            }
+        }
+        assert!(
+            text.contains(expected),
+            "F5–F10 must reach the shell: {text:?}"
+        );
+        assert_eq!(
+            ui.terminal.borrow().tabs.len(),
+            1,
+            "no shortcut was performed"
+        );
+
+        ui.window.close();
+        pump(60);
     }
 
     #[test]
