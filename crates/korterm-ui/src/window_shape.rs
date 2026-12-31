@@ -136,6 +136,10 @@ mod tests {
             .env("GDK_SCALE", "1")
             .env("GDK_DPI_SCALE", "1")
             .env("LIBGL_ALWAYS_SOFTWARE", "1")
+            // GTK's Vulkan renderer runs on lavapipe under Xvfb and crashes there intermittently
+            // (SIGSEGV/SIGILL in libvulkan_lvp.so, also on v0.9.26). The shape check does not
+            // depend on the renderer, so use the GL one.
+            .env("GSK_RENDERER", "ngl")
             .env("KORTERM_SHAPE_SCREENSHOTS", &output)
             .env_remove("WAYLAND_DISPLAY")
             .status()

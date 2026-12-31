@@ -1588,7 +1588,20 @@ mod tests {
             (w, h, pixels)
         };
         for (switch, track) in [(off, 0xff5b667e), (on, 0xff81a1c1)] {
-            let (width, height, pixels) = render(switch.upcast_ref());
+            // Switch transitions may still be running after the fixed delay; render again until
+            // the final track colour appears (or the deadline passes, so the assertion reports it).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let (mut width, mut height, mut pixels) = render(switch.upcast_ref());
+            while !pixels.contains(&track) && std::time::Instant::now() < deadline {
+                let pump = gtk4::glib::MainLoop::new(None, false);
+                let quit = pump.clone();
+                gtk4::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(100),
+                    move || quit.quit(),
+                );
+                pump.run();
+                (width, height, pixels) = render(switch.upcast_ref());
+            }
             assert!(
                 width >= 48 && height >= 28,
                 "switch target {width}×{height}"

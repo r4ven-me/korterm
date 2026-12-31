@@ -35,6 +35,9 @@ pub unsafe fn prepare_gl_fallback() -> Result<(), String> {
     if std::env::var_os(VENDOR_DIRS).is_some()
         || !owns_fallback_environment(&marker, &manifest, std::process::id())
     {
+        // The marker is private to KorTerm; a stale or foreign one must not reach child shells.
+        // The vendor list may be the user's own setting and stays untouched.
+        std::env::remove_var(FALLBACK_MARKER);
         return Ok(());
     }
     FALLBACK_ATTEMPTED.store(true, Ordering::Relaxed);

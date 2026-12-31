@@ -1173,18 +1173,31 @@ mod tests {
                     *decision.borrow_mut() = Some(ok);
                 });
             }
-            let until = Instant::now() + Duration::from_millis(80);
-            while Instant::now() < until {
+            // Wait for the card to be allocated and its width to stop changing; a fixed delay
+            // sampled the width before allocation (0) on a slow desktop.
+            let find_card = || {
+                let mut active_card: Option<gtk4::Widget> = None;
+                walk(overlay.upcast_ref(), &mut |w| {
+                    if w.has_css_class("confirm-card") {
+                        active_card = Some(w.clone());
+                    }
+                });
+                active_card.map_or(0, |card| card.width())
+            };
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let (mut width, mut stable_since) = (0, Instant::now());
+            while Instant::now() < deadline {
                 glib::MainContext::default().iteration(false);
                 std::thread::sleep(Duration::from_millis(2));
-            }
-            let mut active_card: Option<gtk4::Widget> = None;
-            walk(overlay.upcast_ref(), &mut |w| {
-                if w.has_css_class("confirm-card") {
-                    active_card = Some(w.clone());
+                let current = find_card();
+                if current != width {
+                    width = current;
+                    stable_since = Instant::now();
+                } else if width > 0 && stable_since.elapsed() >= Duration::from_millis(80) {
+                    break;
                 }
-            });
-            let width = active_card.expect("confirm card overlay").width();
+            }
+            assert!(width > 0, "confirm card was never allocated");
             kor_ui::confirm_overlay::dismiss(&window);
             assert_eq!(decision.borrow_mut().take(), Some(None));
             while glib::MainContext::default().iteration(false) {}

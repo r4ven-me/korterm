@@ -3974,10 +3974,16 @@ mod tests {
         let button_bottom = button_top + f64::from(button_bounds.height());
         assert_eq!(popup.rect_anchor(), gdk::Gravity::North);
         assert_eq!(popup.surface_anchor(), gdk::Gravity::South);
-        assert!(
-            bottom <= button_top + 12.0,
-            "group popover bottom ({bottom}) should sit above button top ({button_top})"
-        );
+        // The anchors above are the placement GTK finally chose (a flipped popup reports its
+        // flipped anchors), so they prove the popover opens upwards. `position_y` is relative to
+        // the window only when the window manager put the window at the screen origin; on a real
+        // desktop it is in screen coordinates, so compare geometry only in the window-relative case.
+        if popup.position_y() < window.height() {
+            assert!(
+                bottom <= button_top + 12.0,
+                "group popover bottom ({bottom}) should sit above button top ({button_top})"
+            );
+        }
         assert!(
             bottom < button_bottom,
             "group popover must not open downwards below the bar"
