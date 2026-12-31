@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.27
+
 - Limit Maximize / Restore and split numbering to panes within each tab: split tab groups remain visible, keep independent tab numbering, and no longer enable pane zoom by themselves.
 
 - Translate `F1`–`F12` (including `Shift`/`Alt`/`Ctrl` modifiers), `Insert`, `Shift+Tab`, `KP_*` navigation keys, `Alt+<key>`, and `Ctrl+Space`/`[`/`\`/`]`/`^`/`_`/`Backspace` into xterm escape sequences so TUI programs such as `mc` and `htop` work properly.
