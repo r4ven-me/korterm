@@ -845,7 +845,7 @@ impl Terminal {
             return (false, false);
         }
         let keep_zoom = self.is_zoomed();
-        self.focus_group(next_group);
+        self.focus_split_group(next_group, keep_zoom);
         focus_pane(self, next_pane);
         (true, keep_zoom)
     }
@@ -870,8 +870,18 @@ impl Terminal {
             return (false, false);
         }
         let keep_zoom = self.is_zoomed();
-        self.focus_group(next_group);
+        self.focus_split_group(next_group, keep_zoom);
         (true, keep_zoom)
+    }
+
+    fn focus_split_group(&mut self, group: usize, keep_zoom: bool) {
+        if keep_zoom && group != self.focus && !self.is_group_zoomed() {
+            // Promote tab-local zoom when navigating across groups. Clear the source tab's
+            // local flag so restoring the workspace does not leave that tab maximized.
+            self.tabs[self.active].zoomed = false;
+            self.zoomed_group = true;
+        }
+        self.focus_group(group);
     }
 
     /// All visible `(group_id, pane_id)` pairs in layout tree order.
@@ -906,7 +916,7 @@ impl Terminal {
         let next_idx = (idx as isize + delta).rem_euclid(splits.len() as isize) as usize;
         let (next_group, next_pane) = splits[next_idx];
         let keep_zoom = self.is_zoomed();
-        self.focus_group(next_group);
+        self.focus_split_group(next_group, keep_zoom);
         focus_pane(self, next_pane);
         (true, keep_zoom)
     }
@@ -1684,6 +1694,15 @@ fn open_window(
         initial_options.cell_size = Some(cell_pixels(metrics));
     }
 
+    let renderer = match create_terminal_renderer(&area) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("korterm: cannot initialize terminal graphics: {error}");
+            window.destroy();
+            return false;
+        }
+    };
+
     // This is deliberately the first Session creation: activate runs only in the registered
     // primary application, after remote command lines have already been forwarded.
     let allow_session_restore =
@@ -1692,6 +1711,7 @@ fn open_window(
         match session_restore::initial_session(initial_options.clone(), allow_session_restore) {
             Ok(session) => session,
             Err(err) => {
+                drop(renderer);
                 window.destroy();
                 eprintln!("korterm: cannot start shell: {err}");
                 return false;
@@ -1723,7 +1743,7 @@ fn open_window(
         font: startup.font.clone(),
         palette: startup.palette.clone(),
         atlases: initial_atlases,
-        renderer: None,
+        renderer: Some(renderer),
         scale,
         blink_on: true,
         blink_started: Instant::now(),
@@ -2246,10 +2266,6 @@ fn open_window(
         let terminal = Rc::clone(&terminal);
         area.connect_realize(move |area| init_gl_area(area, &terminal));
     }
-    if area.is_realized() {
-        init_gl_area(&area, &terminal);
-    }
-
     {
         let terminal = Rc::clone(&terminal);
         area.connect_unrealize(move |area| {
@@ -3482,14 +3498,23 @@ impl Ui {
                 themes: t.themes.clone(),
             }
         };
-        open_window(
+        if !open_window(
             &self.app,
             &startup,
             &windows,
             Rc::clone(&self.tray_manager),
             false,
             false,
-        );
+        ) {
+            modal::alert(
+                Some(self.window.upcast_ref()),
+                i18n::text("Cannot open terminal", "Не удалось открыть терминал"),
+                i18n::text(
+                    "Could not initialize graphics or start the shell. See the application log for details.",
+                    "Не удалось инициализировать графику или запустить оболочку. Подробности в журнале приложения.",
+                ),
+            );
+        }
     }
 
     /// A small window with the logo, the name, the links and the license. Its own layout keeps the
@@ -7052,12 +7077,20 @@ fn window_csd_titlebar_height(window: &gtk4::ApplicationWindow, width: i32) -> i
     total
 }
 
+fn create_terminal_renderer(area: &gtk4::GLArea) -> Result<GlRenderer, String> {
+    gl_backend::bind_context(area)?;
+    GlRenderer::new().map_err(|error| error.to_string())
+}
+
 fn init_gl_area(area: &gtk4::GLArea, terminal: &Shared) {
-    area.make_current();
+    let renderer = match create_terminal_renderer(area) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("korterm: cannot reinitialize terminal graphics: {error}");
+            return;
+        }
+    };
     let mut t = terminal.borrow_mut();
-    // A GLArea may be realized again with a different context. Drop all objects while
-    // the new context is current; the old renderer must never cross that boundary.
-    t.renderer.take();
     let scale = (area.scale_factor() as f32).max(1.0);
     if scale != t.scale {
         t.scale = scale;
@@ -7066,12 +7099,8 @@ fn init_gl_area(area: &gtk4::GLArea, terminal: &Shared) {
     // The default size's atlas is made here, paying the FreeType cost during realization
     // instead of on the first keypress.
     let size = t.font.size;
-    if ensure_atlas(&mut t, size) {
-        match GlRenderer::new() {
-            Ok(renderer) => t.renderer = Some(renderer),
-            Err(err) => eprintln!("korterm: {err}"),
-        }
-    }
+    ensure_atlas(&mut t, size);
+    t.renderer = Some(renderer);
 }
 
 fn spawn_options_for_rect(t: &mut Terminal, rect: layout::Rect, points: f32) -> SessionOptions {
@@ -9614,6 +9643,35 @@ mod tests {
         assert_eq!(terminal.focus, 1);
         assert_eq!(terminal.focus_group_side(layout::Side::Top), (true, false));
         assert_eq!(terminal.focus, 0);
+    }
+
+    #[test]
+    fn crossing_split_groups_preserves_tab_local_zoom() {
+        let mut terminal = headless_terminal();
+        terminal.viewport = [800.0, 600.0];
+        terminal.tabs.push(Tab::new(99, test_session(), 12.0));
+        assert!(terminal.tabs[0].layout.split(0, true, 1));
+        terminal.tabs[0]
+            .panes
+            .push(Pane::new(1, test_session(), 12.0));
+        terminal.toggle_zoom_focused();
+        assert!(terminal.tabs[0].zoomed);
+
+        // Moving the zoomed tab to a new group leaves tab-local zoom active.
+        assert!(terminal.split_tab(0, 0, 0, layout::Side::Right));
+        let source = terminal.focus;
+        assert!(terminal.is_zoomed());
+        assert!(!terminal.is_group_zoomed());
+        let arrangement = terminal.arrangement.clone();
+
+        assert_eq!(terminal.step_split(-1), (true, true));
+        assert_eq!(terminal.focus, 0);
+        assert!(terminal.is_group_zoomed());
+        assert_eq!(terminal.group_areas().len(), 1);
+        terminal.toggle_zoom_focused();
+        assert!(!terminal.is_zoomed());
+        assert!(!terminal.tabs_ref(source).unwrap()[0].zoomed);
+        assert_eq!(terminal.arrangement, arrangement);
     }
 
     #[test]

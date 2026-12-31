@@ -69,7 +69,7 @@ fn fallback_allowed(x11: bool, attempted: bool, dirs_set: bool, files_set: bool)
 /// If an owner disappears afterwards, GTK can still start normally without this optional
 /// fallback probe. A competing new owner is resolved by normal GApplication registration.
 pub(crate) fn ensure_gl_backend(app_id: &str, quit_requested: bool) {
-    if quit_requested || existing_instance(app_id) {
+    if quit_requested {
         return;
     }
     let Some(display) = gdk::Display::default() else {
@@ -81,6 +81,9 @@ pub(crate) fn ensure_gl_backend(app_id: &str, quit_requested: bool) {
         std::env::var_os(VENDOR_DIRS).is_some(),
         std::env::var_os(VENDOR_FILES).is_some(),
     ) {
+        return;
+    }
+    if existing_instance_or_unknown(app_id) {
         return;
     }
     if let Err(error) = probe() {
@@ -119,23 +122,24 @@ pub(crate) fn ensure_gl_backend(app_id: &str, quit_requested: bool) {
     eprintln!("korterm: cannot restart with Mesa EGL: {error}");
 }
 
-fn existing_instance(app_id: &str) -> bool {
+fn existing_instance_or_unknown(app_id: &str) -> bool {
     use gtk4::{gio, glib};
 
-    let result =
-        gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>).and_then(|bus| {
-            bus.call_sync(
-                Some("org.freedesktop.DBus"),
-                "/org/freedesktop/DBus",
-                "org.freedesktop.DBus",
-                "NameHasOwner",
-                Some(&(app_id,).to_variant()),
-                Some(glib::VariantTy::new("(b)").expect("boolean tuple signature")),
-                gio::DBusCallFlags::NONE,
-                2000,
-                None::<&gio::Cancellable>,
-            )
-        });
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) else {
+        // Without a session bus GApplication starts locally rather than forwarding.
+        return false;
+    };
+    let result = bus.call_sync(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        Some(&(app_id,).to_variant()),
+        Some(glib::VariantTy::new("(b)").expect("boolean tuple signature")),
+        gio::DBusCallFlags::NONE,
+        2000,
+        None::<&gio::Cancellable>,
+    );
     match result {
         Ok(reply) => reply.get::<(bool,)>().map(|(owned,)| owned).unwrap_or(true),
         Err(error) => {
@@ -159,21 +163,26 @@ fn probe() -> Result<(), String> {
     window.set_child(Some(&area));
     WidgetExt::realize(&window);
     area.realize();
-    area.make_current();
-    let result = if let Some(error) = area.error() {
-        Err(error.to_string())
-    } else if let Some(context) = area.context() {
-        if context.is_legacy() || context.uses_es() || context.version() < (3, 3) {
-            Err("driver did not provide desktop OpenGL 3.3 core".into())
-        } else {
-            Ok(())
-        }
-    } else {
-        Err("GLArea did not create a GL context".into())
-    };
+    let result = bind_context(&area);
     gdk::GLContext::clear_current();
     window.destroy();
     result
+}
+
+/// Makes the area's desktop GL context current and validates it before issuing GL calls.
+pub(crate) fn bind_context(area: &GLArea) -> Result<(), String> {
+    area.make_current();
+    if let Some(error) = area.error() {
+        return Err(error.to_string());
+    }
+    let context = area.context().ok_or("GLArea did not create a GL context")?;
+    if gdk::GLContext::current().as_ref() != Some(&context) {
+        return Err("could not make the terminal GL context current".into());
+    }
+    if context.is_legacy() || context.uses_es() || context.version() < (3, 3) {
+        return Err("driver did not provide desktop OpenGL 3.3 core".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
